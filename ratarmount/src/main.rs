@@ -581,10 +581,10 @@ struct Args {
     #[arg(long, requires = "overlay_target", conflicts_with = "commit_overlay")]
     overlay_quota_files: Option<u64>,
 
-    /// Overlay database durability: `full` waits for the disk on every create/unlink/rename;
-    /// `relaxed` does not (about 58x faster in the measured create/unlink workload) and is meant
-    /// for throwaway overlays: an OS crash or power loss can then corrupt the overlay
-    /// (a killed process cannot), and the next use
+    /// Overlay database durability: `full` waits for the disk on every row-writing create/unlink/rename;
+    /// `relaxed` does not (about 58x faster on the original create/unlink workload, before overlay-only
+    /// creates and unlinks stopped writing rows) and is meant for throwaway overlays: an OS crash or power
+    /// loss can corrupt the overlay (a killed process cannot, where a boot ID is readable), and the next use
     /// refuses until `overlay fsck --repair`. Requires -w/--overlay-tmpfs/--sandbox; relaxed conflicts
     /// with archive commits (--commit-overlay*, --roll-every); exit 2 otherwise.
     #[arg(long, value_parser = ["full", "relaxed"], default_value = "full", requires = "overlay_target")]

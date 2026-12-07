@@ -69,7 +69,7 @@ libraries' own dependencies come from their distro packages; on Arch the
 
 Use this when cutting a version so GitHub actually has installable packages:
 
-1. Bump root `Cargo.toml` `version`, all `VERSION:` fields in `.github/workflows/packages.yml`, and README version mentions.
+1. Bump root `Cargo.toml` `version` (and the workspace crates' lock entries in `Cargo.lock`) and any README version mentions. Do not hardcode a version in `.github/workflows/packages.yml`: each job resolves it from the tag or `Cargo.toml`.
 2. Commit on `main`, push, then push an **annotated** tag `vX.Y.Z` (same as Cargo).
 3. Wait for workflow **Packages** on that tag. Confirm under
    https://github.com/hilather/ratarmount-rs/releases that the tag lists `.deb` /

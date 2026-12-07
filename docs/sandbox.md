@@ -2119,10 +2119,13 @@ live-commit archive formats. Temporary overlay data is removed after commit.
 
 ## Relaxed overlay durability
 
-By default every create, unlink, rename or chmod in a `-w` overlay is one
-SQLite transaction on the overlay database that waits for the disk (about
-7 ms on an ordinary SSD; a build that creates and deletes thousands of
-temporary files spends most of its time there). `--overlay-durability=relaxed`
+By default every mkdir, symlink, rename, chmod, copy-up or change to a name the
+base has is one SQLite transaction on the overlay database that waits for the
+disk (about 7 ms on an ordinary SSD). Creating and unlinking regular files that
+exist only in the overlay writes no row and costs about 0.1 ms even at `full`
+(#338); before that, those operations paid the 7 ms too, and a build that
+created and deleted thousands of temporary files spent most of its time there.
+`--overlay-durability=relaxed`
 runs the mount's own overlay connection with `PRAGMA synchronous=OFF`: SQLite
 still writes every transaction into the kernel page cache, so a killed or
 crashed ratarmount process loses nothing, but it no longer waits for the disk
