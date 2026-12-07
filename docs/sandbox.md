@@ -2119,10 +2119,13 @@ live-commit archive formats. Temporary overlay data is removed after commit.
 
 ## Relaxed overlay durability
 
-By default every create, unlink, rename or chmod in a `-w` overlay is one
-SQLite transaction on the overlay database that waits for the disk (about
-7 ms on an ordinary SSD; a build that creates and deletes thousands of
-temporary files spends most of its time there). `--overlay-durability=relaxed`
+By default every mkdir, symlink, rename, chmod, copy-up or change to a name the
+base has is one SQLite transaction on the overlay database that waits for the
+disk (about 7 ms on an ordinary SSD). Creating and unlinking regular files that
+exist only in the overlay writes no row and costs about 0.1 ms even at `full`
+(#338); before that, those operations paid the 7 ms too, and a build that
+created and deleted thousands of temporary files spent most of its time there.
+`--overlay-durability=relaxed`
 runs the mount's own overlay connection with `PRAGMA synchronous=OFF`: SQLite
 still writes every transaction into the kernel page cache, so a killed or
 crashed ratarmount process loses nothing, but it no longer waits for the disk
@@ -2184,13 +2187,18 @@ The sandbox supervisor takes the same option per attempt (protocol version 2
 
 Measured with `benchmarks/overlay-create-unlink.sh` on one ext4 disk
 (N=200, REPS=3; see the #328 profile in
-`docs/tasks/plans/issue-328-overlay-create-unlink-profile.md`): about **58×**
-faster for the combined create/unlink workload (2.72 s → 0.047 s).
+`docs/tasks/plans/issue-328-overlay-create-unlink-profile.md`) before overlay-only
+regular-file creates and unlinks stopped writing a `files` row (#338): about **58×**
+faster than `full` for the combined create/unlink workload (2.72 s → 0.047 s).
+With that row skip, `full` costs about 0.12 ms per create and 0.07 ms per unlink
+on the same workload (see `docs/tasks/plans/issue-328-option-a.md`), matching
+relaxed; relaxed still avoids an fsync per operation that writes a row (mkdir,
+symlinks, chmod, renames, changes to base names).
 
 | Variant | create ms/op | unlink ms/op | 200 create+unlink, s |
 |---------|-------------:|-------------:|---------------------:|
 | plain ext4 directory (no FUSE) | 0.009 | 0.007 | 0.003 |
-| `-w` disk, `full` | 7.04 | 6.55 | 2.72 |
+| `-w` disk, `full` (before #338) | 7.04 | 6.55 | 2.72 |
 | `-w` disk, `relaxed` | 0.155 | 0.078 | 0.047 |
 | `-w` disk, `relaxed` + read-only rules | 0.132 | 0.084 | 0.043 |
 | `--overlay-tmpfs` | 0.111 | 0.065 | 0.035 |

@@ -313,8 +313,9 @@ live while the mount is served for uncompressed TAR and `.tar.zst`, where only
 the last zstd frame is rewritten. `--overlay-readonly`, `--overlay-quota` and
 `--sandbox` turn an overlay into a guard rail for untrusted code.
 `--overlay-durability=relaxed` skips the overlay database's fsyncs (about 58x
-faster in the measured create/unlink workload) for throwaway overlays that an
-OS crash may cost.
+faster on the original create/unlink workload; plain creates and unlinks of
+overlay-only files no longer wait for the disk at `full` either) for throwaway
+overlays that an OS crash may cost.
 The supervisor accepts the same choice per attempt with
 `sandbox new --overlay-durability relaxed`; see [relaxed attempts](docs/sandbox.md#relaxed-attempts).
 For concurrent attempts over one base, use a separate overlay and mountpoint
