@@ -301,8 +301,8 @@ and copy state, then remove. Do not kill a raw recorded PID without cmdline conf
 
 B5a1a-1 plus B5a1a-2 provide these refinements through injected effects and the
 same-user runtime stub. They landed as separate squash commits in sequence (#324, #325).
-Real FUSE acceptance remains B5a1b, at the combined exact tip and hosted macOS
-clippy/tests. Help/about remains deferred.
+Real FUSE acceptance is still unmet: it remains B5a1b, and its gate is the
+combined exact tip plus hosted macOS clippy/tests. Help/about remains deferred.
 
 A checked Linux `getloadavg` reading measures one-minute host load against the
 strictest selected `max_load`. Failure, invalid readings and excessive load
