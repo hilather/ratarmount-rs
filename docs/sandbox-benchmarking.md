@@ -300,9 +300,9 @@ If preserving an attempt, do not Shutdown or restart: unmount if needed, inspect
 and copy state, then remove. Do not kill a raw recorded PID without cmdline confirmation.
 
 B5a1a-1 plus B5a1a-2 provide these refinements through injected effects and the
-same-user runtime stub. Real FUSE acceptance remains B5a1b. Both slices require separate
-squash commits in sequence, and neither may merge before B5a1b real acceptance
-at the combined exact tip and hosted macOS clippy/tests. Help/about remains deferred.
+same-user runtime stub. They landed as separate squash commits in sequence (#324, #325).
+Real FUSE acceptance remains B5a1b, at the combined exact tip and hosted macOS
+clippy/tests. Help/about remains deferred.
 
 A checked Linux `getloadavg` reading measures one-minute host load against the
 strictest selected `max_load`. Failure, invalid readings and excessive load
