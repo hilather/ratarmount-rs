@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixes
+
+- Dependencies: serde_json 1.0.151 → 1.0.157, fixing RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659 (deserializing `RawValue` from a `Map` skips JSON validation, parsing `Value` from untrusted input can overflow the stack, and deserializing a map with boolean keys can produce a non-UTF-8 error message). Lockfile-only; no API change.
+
 ## 0.3.0 (2026-12-07)
 
 ### Changes
