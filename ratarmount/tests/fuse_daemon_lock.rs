@@ -166,9 +166,29 @@ impl Drop for Daemon {
     }
 }
 
+/// Whether any thread of the process `pid` is still running: `/proc/{pid}`
+/// exists and some `/proc/{pid}/task/*` entry is not a zombie. `alive` reads
+/// only the thread-group leader's state, and after SIGKILL the leader can be
+/// a zombie while other threads still run and the process still holds the
+/// overlay database's lock (#378).
+fn any_thread_alive(pid: i32) -> bool {
+    fs::read_dir(format!("/proc/{pid}/task")).is_ok_and(|tasks| {
+        tasks.flatten().any(|task| {
+            fs::read_to_string(task.path().join("stat"))
+                .map(|stat| {
+                    !stat
+                        .rsplit(')')
+                        .next()
+                        .is_some_and(|rest| rest.trim_start().starts_with('Z'))
+                })
+                .unwrap_or(false)
+        })
+    })
+}
+
 fn wait_exit(pid: i32) {
     let deadline = Instant::now() + Duration::from_secs(20);
-    while alive(pid) {
+    while any_thread_alive(pid) {
         assert!(
             Instant::now() < deadline,
             "serving process {pid} did not exit"
