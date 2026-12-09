@@ -5,6 +5,7 @@
 ### Fixes
 
 - Dependencies: serde_json 1.0.151 → 1.0.157, fixing RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659 (deserializing `RawValue` from a `Map` skips JSON validation, parsing `Value` from untrusted input can overflow the stack, and deserializing a map with boolean keys can produce a non-UTF-8 error message). Lockfile-only; no API change.
+- Dependencies (CI policy driver): `packaging/internal-read-clippy/compiler/Cargo.lock` serde_json 1.0.154 → 1.0.157, together with the exact `=1.0.154` → `=1.0.157` pin that `compiler/patch.py` adds to the pinned Clippy source, so the `--locked` driver build resolves serde_json 1.0.157 (outside the ranges of RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659). CI-only tooling; follow-up to #376; no shipped dependency or API change.
 
 ## 0.3.0 (2026-12-07)
 
