@@ -18,7 +18,7 @@ shutil.copyfile(HERE/'internal_read.rs',root/'clippy_lints/src/internal_read.rs'
 if (HERE/'syntax.rs').exists():
     shutil.copyfile(HERE/'syntax.rs',root/'clippy_lints/src/internal_read_syntax.rs')
     shutil.copyfile(HERE.parent/'syntax/src/lib.rs',root/'clippy_lints/src/internal_read_grammar.rs')
-change('clippy_lints/Cargo.toml','[dependencies]\n','[dependencies]\nserde_json = "=1.0.154"\nsha2 = "=0.10.9"\nproc-macro2 = {version="=1.0.106", features=["span-locations"]}\nquote = "=1.0.45"\nsyn = {version="=2.0.117", features=["full", "extra-traits", "visit"]}\n')
+change('clippy_lints/Cargo.toml','[dependencies]\n','[dependencies]\nserde_json = "=1.0.157"\nsha2 = "=0.10.9"\nproc-macro2 = {version="=1.0.106", features=["span-locations"]}\nquote = "=1.0.45"\nsyn = {version="=2.0.117", features=["full", "extra-traits", "visit"]}\n')
 change('clippy_lints/src/lib.rs','mod disallowed_methods;','mod disallowed_methods;\npub mod internal_read;\npub mod internal_read_syntax;\npub mod internal_read_grammar;')
 change('clippy_config/src/types.rs','    pub fn path(&self) -> &str {\n        &self.path\n    }','    pub fn path(&self) -> &str {\n        &self.path\n    }\n\n    pub fn policy_reason(&self) -> Option<&str> { self.reason.as_deref() }')
 change('clippy_lints/src/disallowed_methods.rs','        if let Some(&(path, disallowed_path)) = self.disallowed.get(&id) {','        if let Some(&(path, disallowed_path)) = self.disallowed.get(&id) {\n            crate::internal_read::operation(cx, id, path, disallowed_path.policy_reason(), DISALLOWED_METHODS, expr.hir_id, span);')
