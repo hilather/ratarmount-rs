@@ -1633,6 +1633,7 @@ struct ZstdFrameReader {
 }
 
 #[derive(Clone, Copy)]
+#[allow(dead_code)] // `WillNeed` is constructed only on Linux.
 enum ReadAdvice {
     WillNeed,
     DontNeed,
