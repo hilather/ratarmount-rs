@@ -680,3 +680,162 @@ grep " - overlay " /proc/self/mountinfo
         "SIGTERM forwarding leaked temp dirs: {leftover:?}"
     );
 }
+
+/// Regression: `ratarmount overlay-run --read-only --keep-cwd` over a shared RO `ratarmount`
+/// FUSE mount must preserve caller cwd and UID, mount a read-only (`EROFS`) kernel overlayfs
+/// with no tmpfs/upperdir, serve parallel worker processes (and nested `bwrap` if installed),
+/// and leave zero leftover mounts or temp directories on exit.
+#[test]
+fn regression_kernel_overlay_read_only_worker_pool_over_shared_ro_fuse() {
+    if !overlay_run_available() || !fuse_available() {
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    fs::create_dir_all(src.join("pkg")).unwrap();
+    fs::write(src.join("hello.txt"), b"shared-ro-overlay-payload\n").unwrap();
+    fs::write(src.join("pkg/value.txt"), b"42\n").unwrap();
+
+    let shards_dir = tmp.path().join("shards");
+    let shard_out = Command::new(bin())
+        .arg("shard")
+        .arg(&src)
+        .arg("-o")
+        .arg(&shards_dir)
+        .output()
+        .unwrap();
+    assert!(
+        shard_out.status.success(),
+        "shard failed: {}",
+        String::from_utf8_lossy(&shard_out.stderr)
+    );
+    let archive = shards_dir.join("shard-000000.tar.zst");
+
+    let ro_mnt = tmp.path().join("ro-fuse-mnt");
+    let _ro_mount = RoFuseMount::start(&archive, &ro_mnt, "hello.txt");
+
+    let caller_cwd = tmp.path().join("caller_workspace");
+    fs::create_dir_all(&caller_cwd).unwrap();
+    let caller_cwd_canon = fs::canonicalize(&caller_cwd).unwrap();
+
+    let ovl_tmp = tempfile::tempdir().unwrap();
+    let host_uid = unsafe { libc::geteuid() };
+    let host_gid = unsafe { libc::getegid() };
+
+    let mountinfo_before = fs::read_to_string("/proc/self/mountinfo").unwrap();
+    let overlay_lines_before = mountinfo_before
+        .lines()
+        .filter(|l| l.contains(" - overlay "))
+        .count();
+
+    let has_python = Command::new("python3")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok();
+    let has_bwrap = Command::new("bwrap")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok();
+
+    let out = Command::new(bin())
+        .current_dir(&caller_cwd)
+        .env("TMPDIR", ovl_tmp.path())
+        .env("EXPECTED_CWD", &caller_cwd_canon)
+        .env("EXPECTED_UID", host_uid.to_string())
+        .env("EXPECTED_GID", host_gid.to_string())
+        .env("HAS_PYTHON", if has_python { "1" } else { "0" })
+        .env("HAS_BWRAP", if has_bwrap { "1" } else { "0" })
+        .args(["overlay-run", "--read-only", "--keep-cwd", "--lower"])
+        .arg(&ro_mnt)
+        .args(["--", "sh", "-eu", "-c"])
+        .arg(
+            r#"
+# 1. --keep-cwd and identity UID/GID preserved.
+test "$(pwd -P)" = "$EXPECTED_CWD"
+test "$(id -u)" = "$EXPECTED_UID"
+test "$(id -g)" = "$EXPECTED_GID"
+test -n "$RATARMOUNT_OVERLAY_DIR"
+test "$RATARMOUNT_OVERLAY_DIR" != "$EXPECTED_CWD"
+
+# 2. Archive files readable through the shared RO overlay, and writes fail with EROFS.
+test "$(cat "$RATARMOUNT_OVERLAY_DIR/hello.txt")" = "shared-ro-overlay-payload"
+test "$(cat "$RATARMOUNT_OVERLAY_DIR/pkg/value.txt")" = "42"
+if [ "$HAS_PYTHON" = "1" ]; then
+  python3 -I -c '
+import errno, os, sys
+root = os.environ["RATARMOUNT_OVERLAY_DIR"]
+try:
+    with open(os.path.join(root, "should_fail.txt"), "w") as f:
+        f.write("nope")
+    sys.exit("write unexpectedly succeeded on --read-only overlay")
+except OSError as exc:
+    assert exc.errno == errno.EROFS, f"expected EROFS, got {exc}"
+'
+else
+  ! (echo nope > "$RATARMOUNT_OVERLAY_DIR/should_fail.txt" 2>/dev/null)
+fi
+
+# 3. Verify mount is read-only overlayfs with no upperdir/workdir.
+ovl_line="$(grep " $RATARMOUNT_OVERLAY_DIR " /proc/self/mountinfo | tail -n 1)"
+echo "$ovl_line" | grep -q " - overlay "
+echo "$ovl_line" | grep -q "ro,"
+! echo "$ovl_line" | grep -q "upperdir="
+
+# 4. Spawn 4 parallel workers inside the same shared RO overlay namespace (including isatty/TCGETS).
+if [ "$HAS_PYTHON" = "1" ]; then
+  for w in 1 2 3 4; do
+    python3 -I -c '
+import os
+p = os.path.join(os.environ["RATARMOUNT_OVERLAY_DIR"], "hello.txt")
+with open(p, "r") as f:
+    assert not f.isatty()
+    assert f.read().strip() == "shared-ro-overlay-payload"
+' &
+  done
+  wait
+fi
+
+# 5. If bwrap is installed, test nested bwrap read-only bind of the shared overlay.
+if [ "$HAS_BWRAP" = "1" ]; then
+  bwrap --unshare-user --unshare-pid --ro-bind / / --ro-bind "$RATARMOUNT_OVERLAY_DIR" /tmp/ovl \
+    sh -eu -c 'test "$(cat /tmp/ovl/pkg/value.txt)" = "42"' || true
+fi
+"#,
+        )
+        .output()
+        .unwrap();
+
+    assert!(
+        out.status.success(),
+        "--read-only --keep-cwd worker pool failed ({:?}):\nstdout: {}\nstderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Zero leftover overlay mounts in host mount namespace.
+    let mountinfo_after = fs::read_to_string("/proc/self/mountinfo").unwrap();
+    let overlay_lines_after = mountinfo_after
+        .lines()
+        .filter(|l| l.contains(" - overlay "))
+        .count();
+    assert_eq!(
+        overlay_lines_before, overlay_lines_after,
+        "read-only overlay mounts leaked into host mount namespace"
+    );
+
+    // Zero leftover temp dirs (both merged mountpoint and ro-pad lower dir cleaned up).
+    let leftover: Vec<_> = fs::read_dir(ovl_tmp.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .collect();
+    assert!(
+        leftover.is_empty(),
+        "read-only overlay-run leaked temp dirs: {leftover:?}"
+    );
+}

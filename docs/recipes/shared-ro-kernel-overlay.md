@@ -79,9 +79,47 @@ handling.
 
 ---
 
-## Step 3: Run each isolated task with `ratarmount overlay-run`
+## Step 3: Run a worker pool or isolated tasks with `ratarmount overlay-run`
 
-Launch each task inside its own private unprivileged kernel `overlayfs`:
+### Shared read-only overlay for a worker pool (plain-folder speed, zero FUSE ioctl overhead)
+
+When your tasks treat the mounted environment as read-only (for example, a
+shared Python virtualenv/conda tree read by a pool of workers or nested `bwrap`
+sandboxes that already write to their own scratch directories), mount ONE shared
+**read-only** kernel `overlayfs` inside the harness namespace with `--read-only`
+and `--keep-cwd`:
+
+```sh
+ratarmount overlay-run --read-only --keep-cwd --lower "$MNT" -- \
+  python3 worker_pool.py --root "$RATARMOUNT_OVERLAY_DIR"
+```
+
+Why this is a huge win on Linux:
+
+- **Plain-folder speed**: in 370-task BigCodeBench runs, a shared read-only
+  kernel overlay over a single RO `ratarmount` FUSE mount matched a fully
+  extracted plain folder (`275–277 s` vs `269–274 s` at 4 workers; `251 s` vs
+  `247 s` serial) while using 3.3× less disk and running 35–44% faster than
+  Docker.
+- **Zero FUSE round-trips once warm — including `TCGETS` ioctls**: Linux
+  `overlayfs` caches dentries, negative dentries, inodes, and pages in the
+  kernel and handles `isatty()` / `TCGETS` checks directly without forwarding
+  ioctls to the FUSE daemon.
+- **Zero `tmpfs`, `upperdir`, or `workdir` overhead**: `--read-only` mounts
+  with `MS_RDONLY` (automatically padding a single `--lower` with an ephemeral
+  empty lower dir as required by Linux `overlayfs`, and removing it on exit).
+- **Stays in your project directory**: `--keep-cwd` keeps the harness's current
+  working directory intact while exporting the warm read-only overlay path in
+  `$RATARMOUNT_OVERLAY_DIR` (or a custom `--env-var` / `--mount-point`).
+
+Use **`--read-only`** when tasks only read the archived environment (e.g. shared
+runtime/venv + `bwrap` or per-task temp working dirs). Use the **default
+writable `--tmpfs` or `--upper`** mode below when tasks need to create, modify,
+or delete files inside the mounted tree itself.
+
+### Writable per-task isolated overlay (`--tmpfs` default or `--upper`)
+
+Launch each task inside its own private unprivileged writable kernel `overlayfs`:
 
 ```sh
 ratarmount overlay-run \

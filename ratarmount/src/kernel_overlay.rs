@@ -44,13 +44,26 @@ pub(super) struct OverlayRunArgs {
     )]
     pub tmpfs: Option<String>,
 
+    /// Mount a read-only multi-lower overlayfs (`MS_RDONLY`) with no tmpfs, upperdir, or workdir.
+    /// Useful for running a worker pool over a shared warm read-only FUSE lower with zero write/ioctl overhead.
+    #[arg(
+        long = "read-only",
+        action = ArgAction::SetTrue,
+        conflicts_with_all = ["upper", "tmpfs", "volatile", "no_volatile"]
+    )]
+    pub read_only: bool,
+
     /// Directory to mount the merged overlay on (defaults to a private temporary directory removed on exit).
     #[arg(long = "mount-point", value_name = "DIR")]
     pub mount_point: Option<PathBuf>,
 
     /// Relative path inside the merged overlay to chdir into before executing CMD (defaults to overlay root).
-    #[arg(long = "chdir", value_name = "REL")]
+    #[arg(long = "chdir", value_name = "REL", conflicts_with = "keep_cwd")]
     pub chdir: Option<PathBuf>,
+
+    /// Keep the caller's working directory instead of chdiring into the merged overlay root.
+    #[arg(long = "keep-cwd", action = ArgAction::SetTrue, conflicts_with = "chdir")]
+    pub keep_cwd: bool,
 
     /// Enable the overlayfs `volatile` mount option even with persistent `--upper`
     /// (default: enabled for ephemeral `--tmpfs`, disabled for persistent `--upper`).
@@ -81,9 +94,9 @@ pub(super) struct OverlayRunArgs {
 #[cfg(any(target_os = "linux", test))]
 impl OverlayRunArgs {
     /// Default `volatile` only for ephemeral `--tmpfs` mounts, never for persistent `--upper`
-    /// unless the caller explicitly opts in with `--volatile`.
+    /// or `--read-only`, unless the caller explicitly opts in with `--volatile`.
     pub(crate) fn use_volatile(&self) -> bool {
-        if self.no_volatile {
+        if self.read_only || self.no_volatile {
             false
         } else if self.volatile {
             true
@@ -158,6 +171,31 @@ pub(crate) fn build_overlay_mount_options(
     Ok(opts)
 }
 
+/// Build the raw NUL-free Linux kernel read-only `overlayfs` mount option byte string
+/// (`lowerdir=<l1>:<l2>[:...][,userxattr]`, with no `upperdir`, `workdir`, or `volatile`).
+/// Linux requires at least two lower layers for a read-only overlayfs without an upperdir.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn build_ro_overlay_mount_options(lowers: &[&[u8]], userxattr: bool) -> Result<Vec<u8>> {
+    if lowers.len() < 2 {
+        return Err(
+            "read-only overlayfs requires at least two lower layers (caller must pad a single --lower)"
+                .into(),
+        );
+    }
+    let mut opts = Vec::new();
+    opts.extend_from_slice(b"lowerdir=");
+    for (idx, lower) in lowers.iter().enumerate() {
+        if idx > 0 {
+            opts.push(b':');
+        }
+        opts.extend_from_slice(&escape_lowerdir_component(lower)?);
+    }
+    if userxattr {
+        opts.extend_from_slice(b",userxattr");
+    }
+    Ok(opts)
+}
+
 /// Linux `mount(2)` copies at most one page (`PAGE_SIZE`) of monolithic mount data,
 /// including the trailing NUL terminator, so options must be strictly shorter than `page_size`.
 #[cfg(any(target_os = "linux", test))]
@@ -202,7 +240,7 @@ fn validate_common_args(args: &OverlayRunArgs) -> Result<Option<u64>> {
             }
         }
     }
-    let tmpfs_bytes = if args.upper.is_none() {
+    let tmpfs_bytes = if !args.read_only && args.upper.is_none() {
         let spec = args.tmpfs.as_deref().unwrap_or(DEFAULT_TMPFS_SIZE);
         let bytes = ratarmount_fuse::parse_byte_size(spec)
             .map_err(|e| format!("invalid --tmpfs size {spec:?}: {e}"))?;
@@ -245,7 +283,10 @@ mod linux {
     use std::ptr;
     use std::sync::atomic::{AtomicI32, Ordering};
 
-    use super::{build_overlay_mount_options, validate_mount_options_len, OverlayRunArgs, Result};
+    use super::{
+        build_overlay_mount_options, build_ro_overlay_mount_options, validate_mount_options_len,
+        OverlayRunArgs, Result,
+    };
 
     fn resolve_chdir_target(merged: &Path, chdir: Option<&Path>) -> PathBuf {
         match chdir {
@@ -519,7 +560,11 @@ mod linux {
         Ok(candidates)
     }
 
-    fn build_child_env(env_var: &str, merged: &Path, chdir_target: &Path) -> Result<Vec<CString>> {
+    fn build_child_env(
+        env_var: &str,
+        merged: &Path,
+        chdir_target: Option<&Path>,
+    ) -> Result<Vec<CString>> {
         let mut entries: Vec<CString> = Vec::new();
         let target_key = env_var.as_bytes();
         let mut saw_target = false;
@@ -533,9 +578,15 @@ mod linux {
                 item.extend_from_slice(merged.as_os_str().as_bytes());
                 saw_target = true;
             } else if kb == b"PWD" {
-                item.extend_from_slice(b"PWD=");
-                item.extend_from_slice(chdir_target.as_os_str().as_bytes());
-                saw_pwd = true;
+                if let Some(target_pwd) = chdir_target {
+                    item.extend_from_slice(b"PWD=");
+                    item.extend_from_slice(target_pwd.as_os_str().as_bytes());
+                    saw_pwd = true;
+                } else {
+                    item.extend_from_slice(kb);
+                    item.push(b'=');
+                    item.extend_from_slice(v.as_bytes());
+                }
             } else {
                 item.extend_from_slice(kb);
                 item.push(b'=');
@@ -555,11 +606,13 @@ mod linux {
                     .map_err(|_| "environment variable value contains embedded NUL")?,
             );
         }
-        if !saw_pwd {
-            let mut item = Vec::with_capacity(4 + chdir_target.as_os_str().len());
-            item.extend_from_slice(b"PWD=");
-            item.extend_from_slice(chdir_target.as_os_str().as_bytes());
-            entries.push(CString::new(item).map_err(|_| "PWD value contains embedded NUL")?);
+        if let Some(target_pwd) = chdir_target {
+            if !saw_pwd {
+                let mut item = Vec::with_capacity(4 + target_pwd.as_os_str().len());
+                item.extend_from_slice(b"PWD=");
+                item.extend_from_slice(target_pwd.as_os_str().as_bytes());
+                entries.push(CString::new(item).map_err(|_| "PWD value contains embedded NUL")?);
+            }
         }
         Ok(entries)
     }
@@ -747,6 +800,16 @@ mod linux {
         CString::new(bytes).map_err(|_| "overlayfs options contain NUL".into())
     }
 
+    fn build_checked_ro_opts(
+        lowers: &[&[u8]],
+        userxattr: bool,
+        page_size: usize,
+    ) -> Result<CString> {
+        let bytes = build_ro_overlay_mount_options(lowers, userxattr)?;
+        validate_mount_options_len(&bytes, page_size)?;
+        CString::new(bytes).map_err(|_| "overlayfs options contain NUL".into())
+    }
+
     fn wait_reap(pid: libc::pid_t) -> io::Result<libc::c_int> {
         let mut status: libc::c_int = 0;
         loop {
@@ -781,7 +844,22 @@ mod linux {
             lowers.push(canon);
         }
 
-        let backing = prepare_backing(args, tmpfs_bytes)?;
+        // For --read-only with a single --lower, pad with a private empty lower directory
+        // because Linux kernel overlayfs requires at least two lowerdir entries without upperdir.
+        let _ro_pad_holder = if args.read_only && lowers.len() == 1 {
+            let holder = create_temp_dir("ratarmount-ovl-ro-pad-")
+                .map_err(|e| format!("failed to create temporary read-only lower pad dir: {e}"))?;
+            lowers.push(holder.path().to_path_buf());
+            Some(holder)
+        } else {
+            None
+        };
+
+        let backing = if args.read_only {
+            None
+        } else {
+            Some(prepare_backing(args, tmpfs_bytes)?)
+        };
 
         let (_merged_holder, merged_path) = if let Some(mp) = &args.mount_point {
             (None, ensure_directory(mp, "--mount-point")?)
@@ -793,12 +871,17 @@ mod linux {
         };
 
         let merged_c = cstring_from_os(merged_path.as_os_str(), "mountpoint")?;
-        let chdir_target = resolve_chdir_target(&merged_path, args.chdir.as_deref());
-        let chdir_c = cstring_from_os(chdir_target.as_os_str(), "--chdir target")?;
+        let chdir_target = if args.keep_cwd {
+            None
+        } else {
+            Some(resolve_chdir_target(&merged_path, args.chdir.as_deref()))
+        };
+        let chdir_c = match &chdir_target {
+            Some(target) => Some(cstring_from_os(target.as_os_str(), "--chdir target")?),
+            None => None,
+        };
 
         let lower_slices: Vec<&[u8]> = lowers.iter().map(|p| p.as_os_str().as_bytes()).collect();
-        let upper_bytes = backing.upper_path.as_os_str().as_bytes();
-        let work_bytes = backing.work_path.as_os_str().as_bytes();
 
         let page_size = match unsafe { libc::sysconf(libc::_SC_PAGESIZE) } {
             n if n > 0 => n as usize,
@@ -810,52 +893,61 @@ mod linux {
         let uid_map = format!("{uid} {uid} 1\n");
         let gid_map = format!("{gid} {gid} 1\n");
 
-        let want_volatile = args.use_volatile();
-        let opts_primary = build_checked_opts(
-            &lower_slices,
-            upper_bytes,
-            work_bytes,
-            true,
-            want_volatile,
-            page_size,
-        )?;
-        let opts_no_volatile = if want_volatile {
-            Some(build_checked_opts(
-                &lower_slices,
-                upper_bytes,
-                work_bytes,
-                true,
-                false,
-                page_size,
-            )?)
-        } else {
-            None
-        };
-        // Only fall back without `userxattr` when running as real root (uid == 0).
-        let opts_root_volatile = if uid == 0 {
-            Some(build_checked_opts(
-                &lower_slices,
-                upper_bytes,
-                work_bytes,
-                false,
-                want_volatile,
-                page_size,
-            )?)
-        } else {
-            None
-        };
-        let opts_root_plain = if uid == 0 && want_volatile {
-            Some(build_checked_opts(
-                &lower_slices,
-                upper_bytes,
-                work_bytes,
-                false,
-                false,
-                page_size,
-            )?)
-        } else {
-            None
-        };
+        let mount_flags: libc::c_ulong = if args.read_only { libc::MS_RDONLY } else { 0 };
+        let (opts_primary, opts_fallback_no_volatile, opts_fallback_no_userxattr) =
+            if args.read_only {
+                let primary = build_checked_ro_opts(&lower_slices, true, page_size)?;
+                let no_ux = build_checked_ro_opts(&lower_slices, false, page_size)?;
+                (primary, None, vec![no_ux])
+            } else {
+                let backing_ref = backing.as_ref().expect("writable backing prepared");
+                let upper_bytes = backing_ref.upper_path.as_os_str().as_bytes();
+                let work_bytes = backing_ref.work_path.as_os_str().as_bytes();
+                let want_volatile = args.use_volatile();
+                let primary = build_checked_opts(
+                    &lower_slices,
+                    upper_bytes,
+                    work_bytes,
+                    true,
+                    want_volatile,
+                    page_size,
+                )?;
+                let no_vol = if want_volatile {
+                    Some(build_checked_opts(
+                        &lower_slices,
+                        upper_bytes,
+                        work_bytes,
+                        true,
+                        false,
+                        page_size,
+                    )?)
+                } else {
+                    None
+                };
+                // Only fall back without `userxattr` on writable overlays when running as real root (uid == 0).
+                let mut root_fallbacks = Vec::new();
+                if uid == 0 {
+                    root_fallbacks.push(build_checked_opts(
+                        &lower_slices,
+                        upper_bytes,
+                        work_bytes,
+                        false,
+                        want_volatile,
+                        page_size,
+                    )?);
+                    if want_volatile {
+                        root_fallbacks.push(build_checked_opts(
+                            &lower_slices,
+                            upper_bytes,
+                            work_bytes,
+                            false,
+                            false,
+                            page_size,
+                        )?);
+                    }
+                }
+                (primary, no_vol, root_fallbacks)
+            };
 
         // Pre-build exec candidates, argv, and envp before fork() so the child performs
         // strictly async-signal-safe syscalls with zero heap allocations.
@@ -868,7 +960,7 @@ mod linux {
             argv_storage.iter().map(|c| c.as_ptr()).collect();
         argv_ptrs.push(ptr::null());
 
-        let env_storage = build_child_env(&args.env_var, &merged_path, &chdir_target)?;
+        let env_storage = build_child_env(&args.env_var, &merged_path, chdir_target.as_deref())?;
         let mut env_ptrs: Vec<*const libc::c_char> =
             env_storage.iter().map(|c| c.as_ptr()).collect();
         env_ptrs.push(ptr::null());
@@ -933,53 +1025,56 @@ mod linux {
                 report_child_err(write_fd, 5, last_errno());
             }
 
-            // 4. Mount private tmpfs and create upper/ and work/ if using tmpfs mode.
-            if let (Some(tmpfs_dir), Some(tmpfs_opts), Some(upper_c), Some(work_c)) = (
-                &backing.tmpfs_dir,
-                &backing.tmpfs_opts,
-                &backing.tmpfs_upper_c,
-                &backing.tmpfs_work_c,
-            ) {
-                if unsafe {
-                    libc::mount(
-                        FSTYPE_TMPFS.ptr(),
-                        tmpfs_dir.as_ptr(),
-                        FSTYPE_TMPFS.ptr(),
-                        0,
-                        tmpfs_opts.as_ptr().cast::<libc::c_void>(),
-                    )
-                } != 0
-                {
-                    report_child_err(write_fd, 6, last_errno());
-                }
-                if let Err(err) = mkdir_in_private_tmpfs(upper_c, 0o755) {
-                    report_child_err(write_fd, 7, err);
-                }
-                if let Err(err) = mkdir_in_private_tmpfs(work_c, 0o700) {
-                    report_child_err(write_fd, 7, err);
+            // 4. Mount private tmpfs and create upper/ and work/ if using writable tmpfs mode.
+            if let Some(backing_ref) = &backing {
+                if let (Some(tmpfs_dir), Some(tmpfs_opts), Some(upper_c), Some(work_c)) = (
+                    &backing_ref.tmpfs_dir,
+                    &backing_ref.tmpfs_opts,
+                    &backing_ref.tmpfs_upper_c,
+                    &backing_ref.tmpfs_work_c,
+                ) {
+                    if unsafe {
+                        libc::mount(
+                            FSTYPE_TMPFS.ptr(),
+                            tmpfs_dir.as_ptr(),
+                            FSTYPE_TMPFS.ptr(),
+                            0,
+                            tmpfs_opts.as_ptr().cast::<libc::c_void>(),
+                        )
+                    } != 0
+                    {
+                        report_child_err(write_fd, 6, last_errno());
+                    }
+                    if let Err(err) = mkdir_in_private_tmpfs(upper_c, 0o755) {
+                        report_child_err(write_fd, 7, err);
+                    }
+                    if let Err(err) = mkdir_in_private_tmpfs(work_c, 0o700) {
+                        report_child_err(write_fd, 7, err);
+                    }
                 }
             }
 
-            // 5. Mount kernel overlayfs with fallback chain (volatile -> non-volatile; uid==0 -> no userxattr).
+            // 5. Mount kernel overlayfs with fallback chain (volatile -> non-volatile;
+            // read-only or uid==0 -> no userxattr).
             let mut mounted = unsafe {
                 libc::mount(
                     FSTYPE_OVERLAY.ptr(),
                     merged_c.as_ptr(),
                     FSTYPE_OVERLAY.ptr(),
-                    0,
+                    mount_flags,
                     opts_primary.as_ptr().cast::<libc::c_void>(),
                 )
             } == 0;
             let mut mount_err = if mounted { 0 } else { last_errno() };
 
             if !mounted && mount_err == libc::EINVAL {
-                if let Some(opts) = &opts_no_volatile {
+                if let Some(opts) = &opts_fallback_no_volatile {
                     mounted = unsafe {
                         libc::mount(
                             FSTYPE_OVERLAY.ptr(),
                             merged_c.as_ptr(),
                             FSTYPE_OVERLAY.ptr(),
-                            0,
+                            mount_flags,
                             opts.as_ptr().cast::<libc::c_void>(),
                         )
                     } == 0;
@@ -988,18 +1083,14 @@ mod linux {
                     }
                 }
             }
-            if !mounted && uid == 0 && (mount_err == libc::EINVAL || mount_err == libc::EOPNOTSUPP)
-            {
-                for opts in [&opts_root_volatile, &opts_root_plain]
-                    .into_iter()
-                    .flatten()
-                {
+            if !mounted && (mount_err == libc::EINVAL || mount_err == libc::EOPNOTSUPP) {
+                for opts in &opts_fallback_no_userxattr {
                     mounted = unsafe {
                         libc::mount(
                             FSTYPE_OVERLAY.ptr(),
                             merged_c.as_ptr(),
                             FSTYPE_OVERLAY.ptr(),
-                            0,
+                            mount_flags,
                             opts.as_ptr().cast::<libc::c_void>(),
                         )
                     } == 0;
@@ -1013,9 +1104,11 @@ mod linux {
                 report_child_err(write_fd, 8, mount_err);
             }
 
-            // 6. Chdir into merged overlay (or relative --chdir subdir).
-            if unsafe { libc::chdir(chdir_c.as_ptr()) } != 0 {
-                report_child_err(write_fd, 9, last_errno());
+            // 6. Chdir into merged overlay (or relative --chdir subdir) unless --keep-cwd is set.
+            if let Some(target_c) = &chdir_c {
+                if unsafe { libc::chdir(target_c.as_ptr()) } != 0 {
+                    report_child_err(write_fd, 9, last_errno());
+                }
             }
 
             // 7. Harden before exec: prevent privilege escalation and clear ambient/bounding caps.
@@ -1159,6 +1252,14 @@ mod tests {
         // Linux mount(2) single-page limit check (4095 bytes max on 4 KiB pages).
         assert!(validate_mount_options_len(&vec![b'a'; 4095], 4096).is_ok());
         assert!(validate_mount_options_len(&vec![b'a'; 4096], 4096).is_err());
+
+        // Read-only multi-lower mount options omit upperdir, workdir, and volatile.
+        let ro_opts = build_ro_overlay_mount_options(&[b"/ro:1", b"/ro,2"], true).unwrap();
+        assert_eq!(ro_opts, b"lowerdir=/ro\\:1:/ro\\,2,userxattr");
+        let ro_plain = build_ro_overlay_mount_options(&[b"/ro1", b"/ro2"], false).unwrap();
+        assert_eq!(ro_plain, b"lowerdir=/ro1:/ro2");
+        assert!(build_ro_overlay_mount_options(&[b"/only-one"], true).is_err());
+        assert!(build_ro_overlay_mount_options(&[], true).is_err());
     }
 
     /// Regression: overlay-run CLI parsing must accept multiple --lower flags,
@@ -1380,5 +1481,62 @@ mod tests {
         let non_verb = crate::parse_args_from(["ratarmount", "--no-mount", "overlay-run"]).unwrap();
         assert!(non_verb.overlay_run.is_none());
         assert_eq!(non_verb.paths, [PathBuf::from("overlay-run")]);
+
+        // --read-only + --keep-cwd parse cleanly and do not allocate tmpfs or volatile.
+        let ro_pool = crate::parse_args_from([
+            "ratarmount",
+            "overlay-run",
+            "--read-only",
+            "--keep-cwd",
+            "--lower",
+            "/mnt/ro",
+            "--",
+            "python3",
+            "harness.py",
+        ])
+        .unwrap()
+        .overlay_run
+        .unwrap();
+        assert!(ro_pool.read_only);
+        assert!(ro_pool.keep_cwd);
+        assert!(!ro_pool.use_volatile());
+        assert_eq!(validate_common_args(&ro_pool).unwrap(), None);
+
+        // --read-only conflicts with --upper, --tmpfs, --volatile, and --no-volatile.
+        for bad_flag in [
+            vec!["--upper", "/tmp/up"],
+            vec!["--tmpfs"],
+            vec!["--tmpfs", "256m"],
+            vec!["--volatile"],
+            vec!["--no-volatile"],
+        ] {
+            let mut argv = vec![
+                "ratarmount",
+                "overlay-run",
+                "--read-only",
+                "--lower",
+                "/mnt/ro",
+            ];
+            argv.extend(bad_flag);
+            argv.extend(["--", "true"]);
+            assert!(
+                crate::parse_args_from(argv.clone()).is_err(),
+                "expected conflict for {argv:?}"
+            );
+        }
+
+        // --keep-cwd conflicts with --chdir.
+        assert!(crate::parse_args_from([
+            "ratarmount",
+            "overlay-run",
+            "--keep-cwd",
+            "--chdir",
+            "sub",
+            "--lower",
+            "/mnt/ro",
+            "--",
+            "true",
+        ])
+        .is_err());
     }
 }
