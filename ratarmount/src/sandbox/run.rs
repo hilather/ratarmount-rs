@@ -20,8 +20,6 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
-#[cfg(test)]
-const POLL: Duration = Duration::from_millis(25);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
 static SIGNAL: AtomicI32 = AtomicI32::new(0);
 
@@ -2022,14 +2020,14 @@ mod tests {
                 let _ = supervisor.wait();
                 panic!("child probe did not start");
             }
-            std::thread::sleep(POLL);
+            std::thread::sleep(Duration::from_millis(25));
         };
         assert!(child.alive());
         supervisor.kill().unwrap();
         supervisor.wait().unwrap();
         let start = Instant::now();
         while child.alive() && start.elapsed() < Duration::from_secs(5) {
-            std::thread::sleep(POLL);
+            std::thread::sleep(Duration::from_millis(25));
         }
         assert!(!child.alive(), "child outlived its killed supervisor");
     }
@@ -2220,7 +2218,7 @@ mod tests {
                 start.elapsed() < Duration::from_secs(5),
                 "recovery left the runtime client running"
             );
-            std::thread::sleep(POLL);
+            std::thread::sleep(Duration::from_millis(25));
         };
         assert_eq!(result.unwrap_err().to_string(), "injected-signal");
         assert!(!runtime_stopped);
@@ -2289,7 +2287,7 @@ mod tests {
                         start.elapsed() < Duration::from_secs(10),
                         "case {case}: child readiness timed out"
                     );
-                    std::thread::sleep(POLL);
+                    std::thread::sleep(Duration::from_millis(25));
                 }
             }
             let identity = ProcessIdentity::new(child.0.id());
