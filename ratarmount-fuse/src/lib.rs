@@ -866,9 +866,20 @@ pub struct RatarmountFs {
     activity: oplog::MountActivity,
     passthrough: PassthroughOptions,
     passthrough_enabled: bool,
-    /// True once `FUSE_NO_OPEN_SUPPORT` is negotiated in `init()`, enabling
-    /// stateless `fh == 0` reads in `Filesystem::read`.
+    /// True once `FUSE_NO_OPEN_SUPPORT` is negotiated in `init()`, causing
+    /// `Filesystem::open` to reply `ENOSYS` (so Linux sets `fc->no_open = 1`
+    /// with `FOPEN_KEEP_CACHE`) and enabling stateless `fh == 0` reads.
     no_open_enabled: bool,
+    /// True once `FUSE_NO_OPENDIR_SUPPORT` is negotiated in `init()`, causing
+    /// `Filesystem::opendir` to reply `ENOSYS` (so Linux sets `fc->no_opendir = 1`
+    /// with `FOPEN_KEEP_CACHE | FOPEN_CACHE_DIR`).
+    no_opendir_enabled: bool,
+    #[cfg(test)]
+    test_open_calls: Arc<AtomicU64>,
+    #[cfg(test)]
+    test_opendir_calls: Arc<AtomicU64>,
+    #[cfg(test)]
+    test_read_calls: Arc<AtomicU64>,
     #[cfg(all(test, target_os = "linux"))]
     passthrough_auto_privilege: Option<bool>,
     #[cfg(target_os = "linux")]
@@ -976,6 +987,13 @@ impl RatarmountFs {
             passthrough: PassthroughOptions::default(),
             passthrough_enabled: false,
             no_open_enabled: false,
+            no_opendir_enabled: false,
+            #[cfg(test)]
+            test_open_calls: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            test_opendir_calls: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            test_read_calls: Arc::new(AtomicU64::new(0)),
             #[cfg(all(test, target_os = "linux"))]
             passthrough_auto_privilege: None,
             #[cfg(target_os = "linux")]
@@ -3984,12 +4002,16 @@ impl Filesystem for RatarmountFs {
             {
                 self.no_open_enabled = true;
             }
+            self.no_opendir_enabled = false;
             if ro_immutable_unjournaled
                 && config
                     .capabilities()
                     .contains(fuser::InitFlags::FUSE_NO_OPENDIR_SUPPORT)
+                && config
+                    .add_capabilities(fuser::InitFlags::FUSE_NO_OPENDIR_SUPPORT)
+                    .is_ok()
             {
-                let _ = config.add_capabilities(fuser::InitFlags::FUSE_NO_OPENDIR_SUPPORT);
+                self.no_opendir_enabled = true;
             }
         }
         #[cfg(not(target_os = "linux"))]
@@ -4075,6 +4097,15 @@ impl Filesystem for RatarmountFs {
     }
 
     fn opendir(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
+        #[cfg(test)]
+        self.test_opendir_calls.fetch_add(1, Ordering::Relaxed);
+        if self.no_opendir_enabled {
+            // Linux `fs/fuse/file.c` requires an explicit `-ENOSYS` reply to the
+            // first `FUSE_OPENDIR` to latch `fc->no_opendir = 1` (which also
+            // enables `FOPEN_KEEP_CACHE | FOPEN_CACHE_DIR` in-kernel).
+            reply.error(Errno::ENOSYS);
+            return;
+        }
         if self.path_for_ino(ino.0).is_none() {
             reply.error(Errno::ENOENT);
             return;
@@ -4188,6 +4219,15 @@ impl Filesystem for RatarmountFs {
     }
 
     fn open(&self, req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
+        #[cfg(test)]
+        self.test_open_calls.fetch_add(1, Ordering::Relaxed);
+        if self.no_open_enabled {
+            // Linux `fs/fuse/file.c` requires an explicit `-ENOSYS` reply to the
+            // first `FUSE_OPEN` to latch `fc->no_open = 1` (with `FOPEN_KEEP_CACHE`)
+            // so subsequent opens and warm page-cache reads stay 100% in-kernel.
+            reply.error(Errno::ENOSYS);
+            return;
+        }
         let mut invals = Vec::new();
         match self.oplog.observe_with(
             caller(req),
@@ -4232,6 +4272,8 @@ impl Filesystem for RatarmountFs {
         _lock_owner: Option<LockOwner>,
         reply: ReplyData,
     ) {
+        #[cfg(test)]
+        self.test_read_calls.fetch_add(1, Ordering::Relaxed);
         self.read_requests.fetch_add(1, Ordering::Relaxed);
         self.read_requested_bytes
             .fetch_add(u64::from(size), Ordering::Relaxed);
@@ -10557,6 +10599,87 @@ mod tests {
                 first_ptr = Some(ptr);
             }
         }
+    }
+
+    /// Regression (alpha-GB10 profile): negotiating `FUSE_NO_OPEN_SUPPORT` and
+    /// `FUSE_NO_OPENDIR_SUPPORT` in `FUSE_INIT` is not enough on Linux — the
+    /// daemon must reply `-ENOSYS` to the first `FUSE_OPEN` / `FUSE_OPENDIR` so
+    /// the kernel latches `fc->no_open = 1` (with `FOPEN_KEEP_CACHE`) and
+    /// `fc->no_opendir = 1` (with `FOPEN_CACHE_DIR | FOPEN_KEEP_CACHE`).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn regression_real_kernel_no_open_and_no_opendir_engage() {
+        if !Path::new("/dev/fuse").exists() {
+            eprintln!("skip: /dev/fuse unavailable");
+            return;
+        }
+        if preflight_mount_backend().is_err() {
+            eprintln!("skip: libfuse3/fusermount3 unavailable");
+            return;
+        }
+        let mnt_dir = tempfile::tempdir().unwrap();
+        let mnt = mnt_dir.path().to_path_buf();
+        let base = Arc::new(ReadableMembers(vec![(
+            "hello.txt".into(),
+            stable_tar_fi(16),
+        )])) as Arc<dyn MountSource>;
+        let fs = RatarmountFs::new(base, None).with_passthrough(PassthroughOptions {
+            mode: PassthroughMode::Off,
+            ..Default::default()
+        });
+        let open_calls = Arc::clone(&fs.test_open_calls);
+        let opendir_calls = Arc::clone(&fs.test_opendir_calls);
+        let read_calls = Arc::clone(&fs.test_read_calls);
+
+        let config = mount_config(false, "");
+        let (guard, session) = match mount_session(fs, &mnt, config) {
+            Ok(pair) => pair,
+            Err(e) => {
+                eprintln!("skip: FUSE mount unavailable: {e}");
+                return;
+            }
+        };
+        let worker = thread::spawn(move || {
+            let res = fuse_session_result(session.run());
+            drop(guard);
+            res
+        });
+
+        let result = std::panic::catch_unwind(|| {
+            for _ in 0..25 {
+                let bytes = std::fs::read(mnt.join("hello.txt")).expect("read hello.txt");
+                assert_eq!(bytes, vec![b'a'; 16]);
+            }
+            for _ in 0..25 {
+                let names: Vec<String> = std::fs::read_dir(&mnt)
+                    .expect("read_dir")
+                    .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect();
+                assert_eq!(names, vec!["hello.txt"]);
+            }
+        });
+
+        let _ = unmount(&mnt).or_else(|_| unmount_lazy(&mnt));
+        worker.join().unwrap().unwrap();
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
+        }
+
+        let opens = open_calls.load(Ordering::SeqCst);
+        let opendirs = opendir_calls.load(Ordering::SeqCst);
+        let reads = read_calls.load(Ordering::SeqCst);
+        assert_eq!(
+            opens, 1,
+            "expected exactly 1 FUSE_OPEN (ENOSYS probe) across 25 opens, got {opens}"
+        );
+        assert_eq!(
+            opendirs, 1,
+            "expected exactly 1 FUSE_OPENDIR (ENOSYS probe) across 25 readdirs, got {opendirs}"
+        );
+        assert_eq!(
+            reads, 1,
+            "expected exactly 1 cold FUSE_READ (24 page-cache hits) across 25 reads, got {reads}"
+        );
     }
 }
 

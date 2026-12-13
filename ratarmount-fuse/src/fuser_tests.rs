@@ -692,7 +692,19 @@ mod protocol {
     /// Regression: typed inode/handle/offset/errno replies must retain bytes, KEEP_CACHE, and xattrs.
     #[test]
     fn fuser_read_and_xattr_replies_keep_bytes_and_errno() {
-        let mut harness = Harness::new(mount_config(false, ""), 4096);
+        let fs = RatarmountFs::with_readahead(Arc::new(Source), None, 1024).with_passthrough(
+            PassthroughOptions {
+                mode: PassthroughMode::Off,
+                ..Default::default()
+            },
+        );
+        // Simulate a kernel without FUSE_NO_OPEN_SUPPORT so the stateful OPEN/READ/RELEASE path runs.
+        let mut harness = Harness::with_capabilities(
+            mount_config(false, ""),
+            4096,
+            fs,
+            InitFlags::all() & !InitFlags::FUSE_NO_OPEN_SUPPORT,
+        );
         let entry = harness.call(1, 1, b"f\0");
         let ino = u64_at(&entry, 0);
         assert!(ino > 1);
@@ -966,14 +978,22 @@ mod protocol {
         };
 
         // 1. Immutable unjournaled RO mount: negotiates NO_OPEN + NO_OPENDIR,
-        //    serves stateless read with fh == 0, and returns -ENOTTY on ioctl.
+        //    replies -ENOSYS to OPEN and OPENDIR (so Linux latches fc->no_open /
+        //    fc->no_opendir), serves stateless read/readdir with fh == 0, and
+        //    returns -ENOTTY on ioctl.
         let mut h = Harness::new(mount_config(false, ""), 4096);
         let flags = init_flags(&h);
         assert!(flags.contains(InitFlags::FUSE_NO_OPEN_SUPPORT));
         assert!(flags.contains(InitFlags::FUSE_NO_OPENDIR_SUPPORT));
         let ino = u64_at(&h.call(1, 1, b"f\0"), 0);
+        let open_reply = h.call_as(14, ino, uid, &words(&[0, 0]));
+        assert_eq!(u32_at(&open_reply, 4) as i32, -libc::ENOSYS);
+        let opendir_reply = h.call_as(27, 1, uid, &words(&[0, 0]));
+        assert_eq!(u32_at(&opendir_reply, 4) as i32, -libc::ENOSYS);
         assert_eq!(h.call(15, ino, &read_args(0, 0, 4)), b"payl");
         assert_eq!(h.call(15, ino, &read_args(0, 4, 4)), b"oad");
+        let dir = h.call(28, 1, &read_args(0, 2, 4096));
+        assert_eq!(dir[24], b'f');
         // FUSE_IOCTL (opcode 39): fuse_ioctl_in is 32 bytes (fh, flags, cmd, arg, in_size, out_size)
         let mut ioctl_in = 0u64.to_ne_bytes().to_vec(); // fh = 0
         ioctl_in.extend(words(&[0, 0x5401])); // flags = 0, cmd = TCGETS
