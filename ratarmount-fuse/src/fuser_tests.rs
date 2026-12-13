@@ -1204,4 +1204,120 @@ mod protocol {
         assert!(h.call(10, 1, b"nod\0").is_empty());
         h.finish();
     }
+
+    /// Regression (Keystone follow-up): a `SqliteIndexedTar::open_from_reader`
+    /// (remote/streaming `ContentBackend::Shared`) mounted in FUSE must receive
+    /// the short 60s `TTL` (never 24h `IMMUTABLE_RO_TTL`) and must NOT negotiate
+    /// `FUSE_NO_OPEN_SUPPORT`, `FUSE_NO_OPENDIR_SUPPORT`, or `FUSE_EXPLICIT_INVAL_DATA`;
+    /// a local file-backed `SqliteIndexedTar` keeps the full immutable fast path.
+    #[test]
+    fn regression_fuse_tar_shared_reader_uses_short_ttl_and_no_no_open() {
+        use ratarmount_core::OpenOptions;
+        use ratarmount_formats_tar::SqliteIndexedTar;
+
+        // Build a minimal valid ustar TAR containing `hello.txt` -> `b"remote-tar\n"`.
+        let payload = b"remote-tar\n";
+        let mut hdr = [0u8; 512];
+        hdr[..9].copy_from_slice(b"hello.txt");
+        hdr[100..108].copy_from_slice(b"0000644\0");
+        hdr[108..116].copy_from_slice(b"0000000\0");
+        hdr[116..124].copy_from_slice(b"0000000\0");
+        let size_oct = format!("{:011o}\0", payload.len());
+        hdr[124..136].copy_from_slice(size_oct.as_bytes());
+        hdr[136..148].copy_from_slice(b"00000000001\0");
+        hdr[148..156].fill(b' ');
+        hdr[156] = b'0';
+        hdr[257..263].copy_from_slice(b"ustar\0");
+        hdr[263..265].copy_from_slice(b"00");
+        let cksum: u32 = hdr.iter().map(|&b| b as u32).sum();
+        hdr[148..156].copy_from_slice(format!("{cksum:06o}\0 ").as_bytes());
+        let mut tar_bytes = Vec::with_capacity(2048);
+        tar_bytes.extend_from_slice(&hdr);
+        tar_bytes.extend_from_slice(payload);
+        tar_bytes.resize(1024, 0);
+        tar_bytes.extend_from_slice(&[0u8; 1024]);
+
+        let opts = OpenOptions {
+            index_in_memory: true,
+            ..OpenOptions::default()
+        };
+        let shared_tar = Arc::new(
+            SqliteIndexedTar::open_from_reader(
+                std::io::Cursor::new(tar_bytes.clone()),
+                std::path::Path::new("https://example.invalid/remote.tar"),
+                None,
+                &opts,
+                "test",
+            )
+            .expect("open_from_reader"),
+        );
+        assert!(!shared_tar.is_immutable());
+
+        let fs = RatarmountFs::new(shared_tar, None).with_passthrough(PassthroughOptions {
+            mode: PassthroughMode::Off,
+            ..Default::default()
+        });
+        let mut h = Harness::with_fs(mount_config(false, "", false), 4096, fs);
+        let init = &h.init[16..];
+        let flags = InitFlags::from_bits_retain(
+            u32_at(init, 12) as u64 | ((u32_at(init, 32) as u64) << 32),
+        );
+        assert!(!flags.contains(InitFlags::FUSE_NO_OPEN_SUPPORT));
+        assert!(!flags.contains(InitFlags::FUSE_NO_OPENDIR_SUPPORT));
+        assert!(!flags.contains(InitFlags::FUSE_EXPLICIT_INVAL_DATA));
+
+        let pos = h.call(1, 1, b"hello.txt\0");
+        let ino = u64_at(&pos, 0);
+        assert!(ino > 1);
+        assert_eq!(u64_at(&pos, 16), TTL.as_secs());
+        assert_eq!(u64_at(&pos, 24), TTL.as_secs());
+        assert!(u64_at(&pos, 16) < IMMUTABLE_RO_TTL.as_secs());
+
+        let neg = h.call(1, 1, b"absent.txt\0");
+        assert_eq!(u64_at(&neg, 0), 0);
+        assert_eq!(u64_at(&neg, 16), TTL.as_secs());
+        assert_eq!(u64_at(&neg, 24), 0);
+
+        let opened = h.call(14, ino, &words(&[0, 0]));
+        let fh = u64_at(&opened, 0);
+        assert!(fh > 0);
+        assert_eq!(h.call(15, ino, &read_args(fh, 0, 32)), payload);
+        let rel = [fh.to_ne_bytes().to_vec(), words(&[0, 0, 0, 0])].concat();
+        h.call(18, ino, &rel);
+
+        let opened_dir = h.call(27, 1, &words(&[0, 0]));
+        let dir_fh = u64_at(&opened_dir, 0);
+        assert!(dir_fh > 0);
+        assert_eq!(u32_at(&opened_dir, 8), 0);
+        let rel_dir = [dir_fh.to_ne_bytes().to_vec(), words(&[0, 0, 0, 0])].concat();
+        h.call(29, 1, &rel_dir);
+        h.finish();
+
+        // Contrast: local file-backed SqliteIndexedTar keeps IMMUTABLE_RO_TTL + NO_OPEN.
+        let dir = tempfile::tempdir().unwrap();
+        let tar_path = dir.path().join("local.tar");
+        std::fs::write(&tar_path, &tar_bytes).unwrap();
+        let mut mat = None;
+        let local_tar = Arc::new(
+            SqliteIndexedTar::create_index(&tar_path, &tar_path, None, &opts, "test", &mut mat)
+                .expect("create_index"),
+        );
+        assert!(local_tar.is_immutable());
+        let fs_local = RatarmountFs::new(local_tar, None).with_passthrough(PassthroughOptions {
+            mode: PassthroughMode::Off,
+            ..Default::default()
+        });
+        let mut h_local = Harness::with_fs(mount_config(false, "", true), 4096, fs_local);
+        let init_local = &h_local.init[16..];
+        let flags_local = InitFlags::from_bits_retain(
+            u32_at(init_local, 12) as u64 | ((u32_at(init_local, 32) as u64) << 32),
+        );
+        assert!(flags_local.contains(InitFlags::FUSE_NO_OPEN_SUPPORT));
+        assert!(flags_local.contains(InitFlags::FUSE_NO_OPENDIR_SUPPORT));
+        assert!(flags_local.contains(InitFlags::FUSE_EXPLICIT_INVAL_DATA));
+        let pos_local = h_local.call(1, 1, b"hello.txt\0");
+        assert_eq!(u64_at(&pos_local, 16), IMMUTABLE_RO_TTL.as_secs());
+        assert_eq!(u64_at(&pos_local, 24), IMMUTABLE_RO_TTL.as_secs());
+        h_local.finish();
+    }
 }

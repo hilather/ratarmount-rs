@@ -5474,6 +5474,7 @@ dependencies = [
  "log",
  "ratarmount-compositing",
  "ratarmount-core",
+ "ratarmount-formats-tar",
  "rusqlite",
  "serde_json",
  "tempfile",

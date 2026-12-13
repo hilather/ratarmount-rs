@@ -1002,7 +1002,12 @@ __inventory_value_0
     }
 
     fn is_immutable(&self) -> bool {
-        true
+        // Local open-fd-pinned files (`File`), gzip decoders (`Gzip`), and
+        // local seekable bodies (`Body`) pin an immutable snapshot. `Shared`
+        // backs `open_from_reader*` (remote HTTP/S3/torrent or arbitrary
+        // `Read + Seek` streams), so treat it as mutable to avoid stale 24h
+        // FUSE kernel caching.
+        !matches!(self.backend, ContentBackend::Shared(_))
     }
 
     /// Xattr keys from the SQLite index: content hashes (`user.hash.*`) and archive-stored
@@ -3262,7 +3267,10 @@ impl MountSource for SingleFileMountSource {
     }
 
     fn is_immutable(&self) -> bool {
-        true
+        // `Path { _keep: None, .. }` reopens a live host path on every `open()`,
+        // so it is not pinned to an immutable inode; materialized tempfiles
+        // (`_keep: Some(_)`) and open `SeekableBody` snapshots are immutable.
+        !matches!(self.backend, SingleFileBackend::Path { _keep: None, .. })
     }
 }
 
@@ -6544,6 +6552,61 @@ mod tests {
         assert!(
             flat_names.iter().any(|n| n.ends_with("keep.txt")),
             "{flat_names:?}"
+        );
+    }
+
+    /// Regression (Keystone follow-up): `SqliteIndexedTar::open_from_reader` uses
+    /// `ContentBackend::Shared` (remote/streaming reader) and must report
+    /// `is_immutable() == false`, while local open-fd-backed archives report `true`.
+    /// Likewise `SingleFileMountSource` reports `false` for unpinned host paths
+    /// (`_keep: None`) and `true` for materialized tempfile snapshots (`_keep: Some(_)`).
+    #[test]
+    fn regression_tar_shared_reader_is_not_immutable() {
+        let tar_bytes = synthetic_ustar("hello.txt", b"hello world\n");
+        let opts = OpenOptions {
+            index_in_memory: true,
+            ..OpenOptions::default()
+        };
+        let shared = SqliteIndexedTar::open_from_reader(
+            std::io::Cursor::new(tar_bytes.clone()),
+            Path::new("https://example.invalid/remote.tar"),
+            None,
+            &opts,
+            "test",
+        )
+        .expect("open_from_reader");
+        assert!(
+            !shared.is_immutable(),
+            "shared/remote reader TAR must not report is_immutable() == true"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let tar_path = dir.path().join("local.tar");
+        std::fs::write(&tar_path, &tar_bytes).unwrap();
+        let mut mat = None;
+        let local =
+            SqliteIndexedTar::create_index(&tar_path, &tar_path, None, &opts, "test", &mut mat)
+                .expect("create_index");
+        assert!(
+            local.is_immutable(),
+            "local open-fd-pinned TAR must keep is_immutable() == true"
+        );
+
+        let plain_path = dir.path().join("plain.txt");
+        std::fs::write(&plain_path, b"live").unwrap();
+        let unpinned = SingleFileMountSource::new("plain.txt".into(), plain_path, 4, None).unwrap();
+        assert!(
+            !unpinned.is_immutable(),
+            "unpinned SingleFileMountSource reopening a host path must report is_immutable() == false"
+        );
+        let mut tmp = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        tmp.write_all(b"snap").unwrap();
+        tmp.flush().unwrap();
+        let tmp_path = tmp.path().to_path_buf();
+        let pinned = SingleFileMountSource::new("snap.txt".into(), tmp_path, 4, Some(tmp)).unwrap();
+        assert!(
+            pinned.is_immutable(),
+            "materialized tempfile SingleFileMountSource must report is_immutable() == true"
         );
     }
 }
