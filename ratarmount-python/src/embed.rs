@@ -158,25 +158,39 @@ fn to_py(err: Error) -> PyErr {
 }
 
 fn parse_recreate(recreate: Option<&str>, read_only: bool) -> PyResult<Recreate> {
-    let parsed = match recreate {
-        None | Some("if_invalid") => Recreate::IfInvalid,
-        Some("never") => Recreate::Never,
-        Some("always") => Recreate::Always,
-        Some(_) => {
-            return Err(PyValueError::new_err(
-                "recreate must be 'if_invalid', 'never', or 'always'",
-            ));
-        }
-    };
     if read_only {
-        if matches!(parsed, Recreate::Always) {
-            return Err(PyValueError::new_err(
+        return match recreate {
+            None | Some("never") => Ok(Recreate::Never),
+            Some("if_invalid") => Err(PyValueError::new_err(
+                "read_only=True conflicts with recreate='if_invalid'; pass recreate='never' or omit recreate",
+            )),
+            Some("always") => Err(PyValueError::new_err(
                 "read_only=True conflicts with recreate='always'",
-            ));
-        }
-        return Ok(Recreate::Never);
+            )),
+            Some(_) => Err(PyValueError::new_err(
+                "recreate must be 'if_invalid', 'never', or 'always'",
+            )),
+        };
     }
-    Ok(parsed)
+    match recreate {
+        None | Some("if_invalid") => Ok(Recreate::IfInvalid),
+        Some("never") => Ok(Recreate::Never),
+        Some("always") => Ok(Recreate::Always),
+        Some(_) => Err(PyValueError::new_err(
+            "recreate must be 'if_invalid', 'never', or 'always'",
+        )),
+    }
+}
+
+fn validate_index_option(index: Option<&str>, recreate: Recreate) -> PyResult<()> {
+    match index {
+        Some("") => Err(PyValueError::new_err("index path must not be empty")),
+        Some("temp") if matches!(recreate, Recreate::Never) => Err(PyValueError::new_err(
+            "index='temp' cannot be combined with recreate='never' or read_only=True; \
+             use index='sidecar' or an explicit prepared index path",
+        )),
+        _ => Ok(()),
+    }
 }
 
 fn open_request(
@@ -742,14 +756,33 @@ impl Archive {
     }
 
     /// Return the local backing path, data offset and length, or NotMappable.
-    fn extent(&self, py: Python<'_>, path: String) -> PyResult<(PathBuf, u64, u64)> {
+    ///
+    /// Immutable archive/tensor containers are mapped by default. Mutable local
+    /// sources (`Folder` / plain `SingleFile`) are refused unless
+    /// `allow_mutable=True` because truncating a mapped file triggers SIGBUS.
+    #[pyo3(signature = (path, *, allow_mutable=false))]
+    fn extent(
+        &self,
+        py: Python<'_>,
+        path: String,
+        allow_mutable: bool,
+    ) -> PyResult<(PathBuf, u64, u64)> {
         let session = self.session()?;
         let extent = py
-            .detach(move || session.member_extent(&path))
+            .detach(move || session.member_extent_with_mutability(&path))
             .map_err(to_py)?;
-        extent.map(|e| (e.file, e.offset, e.len)).ok_or_else(|| {
-            NotMappable::new_err("member is not a contiguous local payload; use read() instead")
-        })
+        match extent {
+            Some((e, false)) => Ok((e.file, e.offset, e.len)),
+            Some((e, true)) if allow_mutable => Ok((e.file, e.offset, e.len)),
+            Some((_, true)) => Err(NotMappable::new_err(
+                "refusing to mmap mutable local file without allow_mutable=True: \
+                 truncating a mapped file triggers SIGBUS and terminates Python; \
+                 use read() or pass allow_mutable=True",
+            )),
+            None => Err(NotMappable::new_err(
+                "member is not a contiguous local payload; use read() instead",
+            )),
+        }
     }
 
     /// One bounded page of newest-wins regular payloads in archive order.
@@ -836,6 +869,7 @@ fn open(
     read_only: bool,
 ) -> PyResult<Archive> {
     let recreate = parse_recreate(recreate.as_deref(), read_only)?;
+    validate_index_option(index.as_deref(), recreate)?;
     let path = path.to_string();
     let session = py
         .detach(move || {
@@ -1733,5 +1767,156 @@ mod tests {
             );
             handle.call_method0(py, "close").unwrap();
         });
+    }
+
+    /// Regression: mutable `Folder`/`SingleFile` extents are refused by default
+    /// (`allow_mutable=False`, SIGBUS guard) and permitted with `allow_mutable=True`,
+    /// while immutable plain-TAR extents succeed by default. Also verifies v1
+    /// `open()` fail-closed option validation and replaced-sidecar detection.
+    #[test]
+    fn regression_embedding_mutable_extent_guard_and_v1_open_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let tar = dir.path().join("imm.tar");
+        let mut f = std::fs::File::create(&tar).unwrap();
+        write_ustar_members(
+            &mut f,
+            &[UstarMember {
+                xattrs: &[],
+                path: "hello.txt",
+                payload: UstarPayload::File {
+                    bytes: b"hello-tar",
+                },
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                mtime: 0,
+            }],
+        )
+        .unwrap();
+        write_tar_eof(&mut f).unwrap();
+        drop(f);
+
+        let folder = dir.path().join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("item.bin"), b"folder-bytes").unwrap();
+        let single = dir.path().join("single.bin");
+        std::fs::write(&single, b"single-bytes").unwrap();
+
+        Python::initialize();
+        Python::attach(|py| -> PyResult<()> {
+            let module = pyo3::wrap_pymodule!(_native)(py);
+            let open_fn = module.getattr(py, "open")?;
+
+            // Immutable TAR extent succeeds with default allow_mutable=False.
+            let arch_tar = open_fn.call1(py, (tar.to_str().unwrap(),))?;
+            let (_, _, len): (PathBuf, u64, u64) = arch_tar
+                .call_method1(py, "extent", ("/hello.txt",))?
+                .extract(py)?;
+            assert_eq!(len, 9);
+            arch_tar.call_method0(py, "close")?;
+
+            // Mutable folder & single-file extents refuse by default, allow with allow_mutable=True.
+            for (src, member_path, expected_len) in [
+                (&folder, "/item.bin", 12u64),
+                (&single, "/single.bin", 12u64),
+            ] {
+                let arch = open_fn.call1(py, (src.to_str().unwrap(),))?;
+                let err = arch.call_method1(py, "extent", (member_path,)).unwrap_err();
+                assert!(err.is_instance_of::<NotMappable>(py), "{err}");
+                assert!(err.to_string().contains("SIGBUS"), "{err}");
+                assert!(err.to_string().contains("allow_mutable=True"), "{err}");
+                let kw = PyDict::new(py);
+                kw.set_item("allow_mutable", true)?;
+                let (_, offset, len): (PathBuf, u64, u64) = arch
+                    .call_method(py, "extent", (member_path,), Some(&kw))?
+                    .extract(py)?;
+                assert_eq!(offset, 0);
+                assert_eq!(len, expected_len);
+                arch.call_method0(py, "close")?;
+            }
+
+            // Fail-closed v1 open() option validation.
+            for (k1, v1, k2, v2) in [
+                (
+                    "read_only",
+                    true.into_pyobject(py)?.to_owned().into_any(),
+                    "recreate",
+                    "if_invalid".into_pyobject(py)?.into_any(),
+                ),
+                (
+                    "read_only",
+                    true.into_pyobject(py)?.to_owned().into_any(),
+                    "recreate",
+                    "always".into_pyobject(py)?.into_any(),
+                ),
+                (
+                    "recreate",
+                    "never".into_pyobject(py)?.into_any(),
+                    "index",
+                    "temp".into_pyobject(py)?.into_any(),
+                ),
+                (
+                    "read_only",
+                    true.into_pyobject(py)?.to_owned().into_any(),
+                    "index",
+                    "temp".into_pyobject(py)?.into_any(),
+                ),
+            ] {
+                let kw = PyDict::new(py);
+                kw.set_item(k1, v1)?;
+                kw.set_item(k2, v2)?;
+                let err = open_fn
+                    .call(py, (tar.to_str().unwrap(),), Some(&kw))
+                    .unwrap_err();
+                assert!(err.is_instance_of::<PyValueError>(py), "{k1}/{k2}: {err}");
+            }
+            let kw_empty = PyDict::new(py);
+            kw_empty.set_item("index", "")?;
+            let err_empty = open_fn
+                .call(py, (tar.to_str().unwrap(),), Some(&kw_empty))
+                .unwrap_err();
+            assert!(err_empty.is_instance_of::<PyValueError>(py));
+
+            // Replaced/mismatched sidecar in recreate="never" fails closed with RatarmountError.
+            let other_tar = dir.path().join("other.tar");
+            let mut f2 = std::fs::File::create(&other_tar).unwrap();
+            write_ustar_members(
+                &mut f2,
+                &[UstarMember {
+                    xattrs: &[],
+                    path: "other.txt",
+                    payload: UstarPayload::File {
+                        bytes: b"different-archive-payload",
+                    },
+                    mode: 0o644,
+                    uid: 0,
+                    gid: 0,
+                    mtime: 0,
+                }],
+            )
+            .unwrap();
+            write_tar_eof(&mut f2).unwrap();
+            drop(f2);
+            let kw_sidecar = PyDict::new(py);
+            kw_sidecar.set_item("index", "sidecar")?;
+            let other_arch = open_fn.call(py, (other_tar.to_str().unwrap(),), Some(&kw_sidecar))?;
+            other_arch.call_method0(py, "close")?;
+            let other_idx = dir.path().join("other.tar.index.sqlite");
+            ratarmount_index::SqliteIndex::finalize_prepared(&other_idx).unwrap();
+            let kw_mismatch = PyDict::new(py);
+            kw_mismatch.set_item("index", other_idx.to_str().unwrap())?;
+            kw_mismatch.set_item("recreate", "never")?;
+            let mismatch_err = open_fn
+                .call(py, (tar.to_str().unwrap(),), Some(&kw_mismatch))
+                .unwrap_err();
+            assert!(mismatch_err.is_instance_of::<RatarmountError>(py));
+            assert!(
+                mismatch_err.to_string().contains("corrupt or mismatched"),
+                "{mismatch_err}"
+            );
+
+            Ok(())
+        })
+        .unwrap();
     }
 }

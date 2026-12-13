@@ -642,10 +642,11 @@ fn regression_member_extent_folder_single_file_and_tensors() {
         recreate: Recreate::IfInvalid,
     })
     .unwrap();
-    let ext = session
-        .member_extent("/sub/data.bin")
+    let (ext, is_mutable) = session
+        .member_extent_with_mutability("/sub/data.bin")
         .unwrap()
         .expect("folder regular file extent");
+    assert!(is_mutable, "folder backing must be flagged mutable");
     assert_eq!(ext.file, fpath.canonicalize().unwrap());
     assert_eq!(ext.offset, 0);
     assert_eq!(ext.len, b"folder-payload-1234".len() as u64);
@@ -666,10 +667,11 @@ fn regression_member_extent_folder_single_file_and_tensors() {
         recreate: Recreate::IfInvalid,
     })
     .unwrap();
-    let ext = session
-        .member_extent("/plain.bin")
+    let (ext, is_mutable) = session
+        .member_extent_with_mutability("/plain.bin")
         .unwrap()
         .expect("single-file extent");
+    assert!(is_mutable, "single-file backing must be flagged mutable");
     assert_eq!(ext.file, single.canonicalize().unwrap());
     assert_eq!(ext.offset, 0);
     assert_eq!(ext.len, b"single-file-bytes".len() as u64);
@@ -691,10 +693,11 @@ fn regression_member_extent_folder_single_file_and_tensors() {
         std::fs::write(&st, &blob).unwrap();
 
         let session = Session::open(request(&st)).unwrap();
-        let ext = session
-            .member_extent("/layer/weight")
+        let (ext, is_mutable) = session
+            .member_extent_with_mutability("/layer/weight")
             .unwrap()
             .expect("safetensors payload extent");
+        assert!(!is_mutable, "safetensors container must be immutable");
         assert_eq!(ext.file, st.canonicalize().unwrap());
         assert_eq!(ext.offset, data_start);
         assert_eq!(ext.len, tensor_bytes.len() as u64);
@@ -761,9 +764,68 @@ fn regression_recreate_never_prepared_index_opens_and_reads() {
     .unwrap();
     assert_eq!(s2.catalog_has_mem_index(), Some(false));
     assert_eq!(read_member(&s2, "/a.txt", 32), b"prepared-ok");
+    s2.verify_sidecar_unchanged().unwrap();
+
+    // Build a second archive's sidecar and replace `idx` while `s2` is open:
+    // `verify_sidecar_unchanged` detects the replacement, and reopening with
+    // `Recreate::Never` fails closed with `CorruptIndex`.
+    let other_archive = dir.path().join("other.tar");
+    std::fs::write(
+        &other_archive,
+        tar_bytes(&[member("other.txt", b"completely-different-archive")]),
+    )
+    .unwrap();
+    let other_idx = dir.path().join("other.tar.index.sqlite");
+    let s_other = Session::open(OpenRequest {
+        source: SourceSpec::Path(other_archive),
+        index: IndexPolicy::Explicit,
+        explicit_index: Some(other_idx.clone()),
+        extra_dirs: Vec::new(),
+        password: None,
+        recursive: false,
+        recursion_depth: None,
+        parallelization: Default::default(),
+        recreate: Recreate::IfInvalid,
+    })
+    .unwrap();
+    drop(s_other);
+    ratarmount_index::SqliteIndex::finalize_prepared(&other_idx).unwrap();
+    std::fs::rename(&other_idx, &idx).unwrap();
+    assert!(matches!(
+        s2.verify_sidecar_unchanged(),
+        Err(Error::CorruptIndex(_))
+    ));
     drop(s2);
 
-    // Mutate archive size -> Recreate::Never rejects with CorruptIndex.
+    // Reopening original archive against the replaced sidecar fails closed.
+    let replaced = Session::open(OpenRequest {
+        source: SourceSpec::Path(archive.clone()),
+        index: IndexPolicy::Explicit,
+        explicit_index: Some(idx.clone()),
+        extra_dirs: Vec::new(),
+        password: None,
+        recursive: false,
+        recursion_depth: None,
+        parallelization: Default::default(),
+        recreate: Recreate::Never,
+    });
+    assert!(matches!(replaced, Err(Error::CorruptIndex(_))));
+
+    // Rebuild valid sidecar, then mutate archive size -> CorruptIndex.
+    let s3 = Session::open(OpenRequest {
+        source: SourceSpec::Path(archive.clone()),
+        index: IndexPolicy::Explicit,
+        explicit_index: Some(idx.clone()),
+        extra_dirs: Vec::new(),
+        password: None,
+        recursive: false,
+        recursion_depth: None,
+        parallelization: Default::default(),
+        recreate: Recreate::Always,
+    })
+    .unwrap();
+    drop(s3);
+    ratarmount_index::SqliteIndex::finalize_prepared(&idx).unwrap();
     std::fs::write(&archive, tar_bytes(&[member("a.txt", b"changed-length!!")])).unwrap();
     let bad = Session::open(OpenRequest {
         source: SourceSpec::Path(archive),

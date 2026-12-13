@@ -93,12 +93,22 @@ class Archive:
         return self._native.read(path, offset, size)
 
     def read_into(self, path: str, buffer: object, offset: int = 0) -> int:
-        """Read bytes from offset directly into a writable buffer object.
+        """Read bytes from offset into a C-contiguous writable buffer object.
 
-        Accepts any C-contiguous writable buffer (bytearray, memoryview, numpy
-        array, torch tensor, etc.) and releases the GIL during I/O. Returns the
-        number of bytes written.
+        v1 supported inputs:
+        - path: str archive member path (missing -> MemberNotFound, directory -> IsADirectoryError).
+        - buffer: any C-contiguous writable Python buffer-protocol object
+          (bytearray, writable memoryview/slice, numpy.ndarray, torch.Tensor,
+          array.array, writable mmap). Non-buffers or read-only buffers raise
+          TypeError; non-C-contiguous buffers raise ValueError.
+        - offset: non-negative int (bool raises TypeError; < 0 raises ValueError).
+
+        Streams in bounded Rust-owned chunks with the GIL released during I/O
+        and returns the number of bytes written.
         """
+        if isinstance(offset, bool):
+            raise TypeError("offset must be an int, not bool")
+        offset = operator.index(offset)
         return self._native.read_into(path, buffer, offset)
 
     def open(self, path: str) -> BinaryIO:
@@ -112,16 +122,27 @@ class Archive:
         handle = self._native.open_member(path)
         return cast(BinaryIO, _MemberFile(self, path, handle))
 
-    def mmap(self, path: str) -> memoryview:
+    def mmap(self, path: str, *, allow_mutable: bool = False) -> memoryview:
         """Map a local contiguous payload read-only without copying.
 
-        Reuses a bounded LRU cache of read-only whole-file mmaps per backing
-        file path on this Archive and returns a memoryview sliced to the exact
-        member range. Unsupported members raise NotMappable; use read() for
-        those members. Keep the backing file unchanged for the entire mapping
-        lifetime.
+        Reuses a bounded LRU cache (up to 64 entries) of read-only whole-file
+        mmaps per backing file path on this Archive and returns a memoryview
+        sliced to the exact member range. Unsupported members (compressed,
+        remote, split, recursive, sparse, generated, directories, symlinks)
+        raise NotMappable; use read() or read_into() for those members.
+
+        Safety (SIGBUS hazard):
+        - Immutable archive/tensor containers (plain TAR, .safetensors, .gguf)
+          are mappable by default (allow_mutable=False).
+        - Mutable local sources (local folders and plain single files) are
+          refused by default with NotMappable because truncating a mapped file
+          triggers SIGBUS and terminates the Python interpreter. Pass
+          allow_mutable=True only when you guarantee the backing file will not
+          be truncated or modified for the entire lifetime of the mapping.
         """
-        file, offset, length = self._native.extent(path)
+        if not isinstance(allow_mutable, bool):
+            raise TypeError("allow_mutable must be a bool")
+        file, offset, length = self._native.extent(path, allow_mutable=allow_mutable)
         key = os.fspath(file)
         evicted: list[_mmap.mmap] = []
         with self._mmap_lock:
@@ -295,15 +316,39 @@ def open(
 ) -> Archive:
     """Open a local archive or any URL scheme supported by Session.
 
-    index=None or 'temp' uses a temporary disk index, deleted on close() (when
-    recreate='never' or read_only=True, index=None defaults to 'sidecar');
-    'sidecar' uses the sibling index; any other path selects an explicit index.
-    recreate='never' or read_only=True opens a prepared index lock-free
-    (immutable=1) without rebuilding. recursive enables nested archives.
-    parallelization=0 uses available CPUs; the default is one codec thread.
-    Remote credentials follow Session's usual environment and configuration,
-    with password for encrypted archives.
+    v1 supported inputs:
+    - path_or_url: str or os.PathLike[str] (local path or supported URL).
+    - password: Optional[str] for encrypted archives.
+    - index: None, 'temp', 'sidecar', or an explicit non-empty filesystem path.
+      When recreate='never' or read_only=True, index=None defaults to 'sidecar'
+      and index='temp' raises ValueError.
+    - recursive: bool (default False) enables nested archives.
+    - parallelization: int in [0, 2**32-1] (0 uses available CPUs; default 1).
+    - recreate: None or one of 'if_invalid', 'never', 'always'.
+    - read_only: bool (default False). Shorthand for recreate='never'; passing
+      read_only=True with recreate='if_invalid' or recreate='always' raises
+      ValueError.
+
+    SQLite immutable=1 contract (recreate='never' / read_only=True):
+    Opening a prepared sidecar index with recreate='never' or read_only=True
+    uses SQLite `immutable=1` lock-free mode for high-concurrency multi-worker
+    reads (e.g. PyTorch DataLoader workers). SQLite skips file locking in this
+    mode, so NO process may rewrite, replace, or checkpoint the sidecar file
+    while any Archive holds it open (violating this contract causes undefined
+    results or errors). Archive-vs-sidecar tarstats identity and open-time
+    sidecar stat identity are verified on open, failing closed with
+    RatarmountError on mismatch.
     """
+    if password is not None and not isinstance(password, str):
+        raise TypeError("password must be str or None")
+    if not isinstance(recursive, bool):
+        raise TypeError("recursive must be a bool")
+    if not isinstance(read_only, bool):
+        raise TypeError("read_only must be a bool")
+    if recreate is not None and not isinstance(recreate, str):
+        raise TypeError("recreate must be None or one of 'if_invalid', 'never', 'always'")
+    if isinstance(parallelization, bool):
+        raise TypeError("parallelization must be an int, not bool")
     parallelization = operator.index(parallelization)
     if parallelization < 0 or parallelization > 2**32 - 1:
         raise ValueError("parallelization must be between 0 and 2**32-1")

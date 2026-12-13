@@ -56,6 +56,40 @@ impl Drop for TempSqliteGuard {
     }
 }
 
+/// Snapshot of a prepared sidecar's filesystem identity recorded on open for
+/// `Recreate::Never` (`immutable=1`) sessions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SidecarIdentity {
+    file_id: Option<(u64, u64)>,
+    size: u64,
+    mtime_secs: i64,
+    mtime_nsec: i64,
+}
+
+impl SidecarIdentity {
+    fn capture(path: &Path) -> Result<Self, Error> {
+        let meta = std::fs::metadata(path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                Error::NotFound
+            } else {
+                Error::CorruptIndex(format!("failed to stat sidecar {}: {e}", path.display()))
+            }
+        })?;
+        if !meta.is_file() {
+            return Err(Error::CorruptIndex(format!(
+                "prepared sidecar {} is not a regular file",
+                path.display()
+            )));
+        }
+        Ok(Self {
+            file_id: ratarmount_core::metadata_file_id(&meta),
+            size: meta.len(),
+            mtime_secs: ratarmount_core::metadata_mtime_secs(&meta),
+            mtime_nsec: ratarmount_core::metadata_mtime_nsec(&meta),
+        })
+    }
+}
+
 /// Blocking, `Send + Sync` façade over an archive.
 ///
 /// Embedders share a session with [`std::sync::Arc`]. This type does **not**
@@ -65,6 +99,7 @@ pub struct Session {
     pub(crate) catalog: Option<SqliteIndex>,
     pub(crate) loc: CatalogLoc,
     catalog_writes_allowed: bool,
+    sidecar_identity: Option<(PathBuf, SidecarIdentity)>,
 }
 
 pub(crate) enum OpenedSource {
@@ -211,9 +246,12 @@ impl Session {
         options.index_in_memory = index_in_memory;
         options.index_file_path = index_file_path;
 
-        if matches!(req.recreate, Recreate::Never) {
-            check_recreate_never(&archive_path, &loc)?;
-        }
+        let sidecar_identity = if matches!(req.recreate, Recreate::Never) {
+            let id = check_recreate_never(&archive_path, &loc)?;
+            loc.path().map(|p| (p.to_path_buf(), id))
+        } else {
+            None
+        };
 
         // Skip tarstats catalog open when nobody is listening (Session::open).
         if hooks.on_progress.is_some() && will_cold_build(req.recreate, &archive_path, &loc) {
@@ -254,6 +292,15 @@ impl Session {
         }
 
         let catalog = open_catalog_for_policy(&loc, options.read_only_index)?;
+        if let Some((ref path, expected)) = sidecar_identity {
+            let actual = SidecarIdentity::capture(path)?;
+            if actual != expected {
+                return Err(Error::CorruptIndex(format!(
+                    "prepared sidecar {} changed during open; immutable=1 requires no concurrent writer",
+                    path.display()
+                )));
+            }
+        }
         if let Some(g) = &mut temp_guard {
             g.disarm();
         }
@@ -265,6 +312,7 @@ impl Session {
             catalog_writes_allowed: options.write_index
                 && !options.read_only_index
                 && !remote_archive,
+            sidecar_identity,
         })
     }
 
@@ -357,6 +405,25 @@ impl Session {
         Ok(self.mount_source().lookup(&path, 0))
     }
 
+    /// Verify that a `Recreate::Never` (`immutable=1`) sidecar's filesystem
+    /// identity (`(dev, ino)`, size, mtime) has not changed since open.
+    ///
+    /// No-op for sessions without a prepared sidecar. Hot reads do not invoke
+    /// this check automatically; callers can run it on demand or on refresh.
+    pub fn verify_sidecar_unchanged(&self) -> Result<(), Error> {
+        let Some((ref path, expected)) = self.sidecar_identity else {
+            return Ok(());
+        };
+        let actual = SidecarIdentity::capture(path)?;
+        if actual != expected {
+            return Err(Error::CorruptIndex(format!(
+                "prepared sidecar {} was modified or replaced since open (immutable=1 contract violated)",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+
     /// Return the actual data-byte extent of a local, top-level contiguous
     /// member (plain TAR, `.safetensors`/`.gguf` tensor payload, local folder
     /// file, or plain local single file).
@@ -366,6 +433,18 @@ impl Session {
     /// [`Error::NotFound`], as in [`Self::read_range`]. The caller must keep the
     /// backing file unchanged for the lifetime of any mapping or read.
     pub fn member_extent(&self, path: &str) -> Result<Option<MemberExtent>, Error> {
+        Ok(self
+            .member_extent_with_mutability(path)?
+            .map(|(ext, _)| ext))
+    }
+
+    /// Like [`Self::member_extent`], also returning whether the backing source
+    /// is mutable (`true` for local `Folder` and plain `SingleFile` sources,
+    /// `false` for immutable archive/tensor containers).
+    pub fn member_extent_with_mutability(
+        &self,
+        path: &str,
+    ) -> Result<Option<(MemberExtent, bool)>, Error> {
         let path = query_normpath(path);
         let fi = self
             .mount_source()
@@ -407,11 +486,14 @@ impl Session {
                 {
                     return Ok(None);
                 }
-                Ok(Some(MemberExtent {
-                    file: backing.path.clone(),
-                    offset: ud.offset,
-                    len: fi.size,
-                }))
+                Ok(Some((
+                    MemberExtent {
+                        file: backing.path.clone(),
+                        offset: ud.offset,
+                        len: fi.size,
+                    },
+                    false,
+                )))
             }
             LocalExtentKind::SingleFile => {
                 let metadata =
@@ -419,11 +501,14 @@ impl Session {
                 if !metadata.is_file() || fi.size > metadata.len() {
                     return Ok(None);
                 }
-                Ok(Some(MemberExtent {
-                    file: backing.path.clone(),
-                    offset: 0,
-                    len: fi.size,
-                }))
+                Ok(Some((
+                    MemberExtent {
+                        file: backing.path.clone(),
+                        offset: 0,
+                        len: fi.size,
+                    },
+                    true,
+                )))
             }
             LocalExtentKind::Folder => {
                 let Some(vpath) = fi.userdata.iter().rev().find_map(|data| match data {
@@ -457,11 +542,14 @@ impl Session {
                 {
                     return Ok(None);
                 }
-                Ok(Some(MemberExtent {
-                    file: canon,
-                    offset: ext.offset,
-                    len: ext.len,
-                }))
+                Ok(Some((
+                    MemberExtent {
+                        file: canon,
+                        offset: ext.offset,
+                        len: ext.len,
+                    },
+                    true,
+                )))
             }
         }
     }
@@ -555,6 +643,7 @@ impl Session {
             catalog: None,
             loc: CatalogLoc::None,
             catalog_writes_allowed: false,
+            sidecar_identity: None,
         }
     }
 
@@ -580,6 +669,7 @@ impl Session {
             catalog: None,
             loc: CatalogLoc::None,
             catalog_writes_allowed: false,
+            sidecar_identity: None,
         }
     }
 
@@ -664,18 +754,17 @@ fn unlink_sqlite(path: &Path) {
 }
 
 /// `Recreate::Never`: missing sidecar → NotFound; tarstats mismatch → CorruptIndex.
-/// Never `:memory:`.
-fn check_recreate_never(archive: &Path, loc: &CatalogLoc) -> Result<(), Error> {
+/// Never `:memory:`. Captures the sidecar's filesystem identity for open-time
+/// and on-demand `immutable=1` drift detection.
+fn check_recreate_never(archive: &Path, loc: &CatalogLoc) -> Result<SidecarIdentity, Error> {
     match loc {
         CatalogLoc::Memory | CatalogLoc::None => Err(Error::NotFound),
         CatalogLoc::Path(p) | CatalogLoc::Temp(p) => {
-            if !p.exists() {
-                return Err(Error::NotFound);
-            }
+            let identity = SidecarIdentity::capture(p)?;
             let cat = SqliteIndex::open_catalog_prepared(p)
                 .map_err(|e| Error::CorruptIndex(e.to_string()))?;
             match cat.check_tarstats_matches_archive(archive) {
-                Ok(()) => Ok(()),
+                Ok(()) => Ok(identity),
                 Err(IndexError::Mismatch(msg)) => Err(Error::CorruptIndex(msg)),
                 Err(e) => Err(Error::CorruptIndex(e.to_string())),
             }

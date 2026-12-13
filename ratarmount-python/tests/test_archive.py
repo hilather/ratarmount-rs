@@ -190,16 +190,30 @@ def test_regression_read_into_bytearray_memoryview_and_recreate_never(sample):
         ratar.open(path, recreate="bogus")
 
 
-def test_regression_mmap_folder_single_file_lru_eviction_and_bounds(tmp_path):
-    # 1. FolderMountSource: LRU cap prevents unbounded VMA growth across >64 files.
+def test_regression_mmap_folder_single_file_lru_eviction_and_bounds(sample, tmp_path):
+    # 0. Immutable archive member mmap succeeds by default (allow_mutable=False).
+    tar_path, payloads = sample
+    with ratar.open(tar_path) as archive:
+        view = archive.mmap("/a/first.txt")
+        assert bytes(view) == payloads["a/first.txt"]
+        view.release()
+        with pytest.raises(TypeError):
+            archive.mmap("/a/first.txt", allow_mutable="yes")  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            archive.mmap("/a/first.txt", allow_mutable=1)  # type: ignore[arg-type]
+
+    # 1. FolderMountSource: refused by default (SIGBUS guard), allowed with allow_mutable=True,
+    #    and LRU cap prevents unbounded VMA growth across >64 files.
     folder = tmp_path / "dir"
     folder.mkdir()
     for i in range(72):
         (folder / f"f{i:03d}.bin").write_bytes(f"payload-{i:03d}".encode())
     with ratar.open(folder) as archive:
+        with pytest.raises(ratar.NotMappable, match=r"SIGBUS.*allow_mutable=True"):
+            archive.mmap("/f000.bin")
         first_backing = None
         for i in range(72):
-            view = archive.mmap(f"/f{i:03d}.bin")
+            view = archive.mmap(f"/f{i:03d}.bin", allow_mutable=True)
             assert bytes(view) == f"payload-{i:03d}".encode()
             if i == 0:
                 first_backing = view.obj
@@ -207,11 +221,13 @@ def test_regression_mmap_folder_single_file_lru_eviction_and_bounds(tmp_path):
         assert len(archive._mmaps) <= archive._mmap_cache_max
         assert first_backing is not None and first_backing.closed
 
-    # 2. Plain single file mmap works zero-copy.
+    # 2. Plain single file: refused by default (SIGBUS guard), works with allow_mutable=True.
     single = tmp_path / "single.bin"
     single.write_bytes(b"single-mmap-bytes")
     with ratar.open(single) as archive:
-        view = archive.mmap("/single.bin")
+        with pytest.raises(ratar.NotMappable, match=r"SIGBUS.*allow_mutable=True"):
+            archive.mmap("/single.bin")
+        view = archive.mmap("/single.bin", allow_mutable=True)
         assert bytes(view) == b"single-mmap-bytes"
         view.release()
 
@@ -220,12 +236,12 @@ def test_regression_mmap_folder_single_file_lru_eviction_and_bounds(tmp_path):
         archive._native = type("_Proxy", (), {
             "closed": False,
             "close": archive._native.close,
-            "extent": lambda self, p: (single, 0, len(b"single-mmap-bytes") + 100),
+            "extent": lambda self, p, *, allow_mutable=False: (single, 0, len(b"single-mmap-bytes") + 100),
         })()
         with pytest.raises(ratar.NotMappable, match=r"shorter"):
-            archive.mmap("/single.bin")
+            archive.mmap("/single.bin", allow_mutable=True)
 
-    # 4. Concurrent mmap() vs close() must leave zero leaked mappings in _mmaps.
+    # 4. Concurrent mmap(..., allow_mutable=True) vs close() leaves zero leaked mappings.
     for _ in range(10):
         archive = ratar.open(single)
         barrier = threading.Barrier(2)
@@ -233,7 +249,7 @@ def test_regression_mmap_folder_single_file_lru_eviction_and_bounds(tmp_path):
         def mapper():
             barrier.wait()
             try:
-                v = archive.mmap("/single.bin")
+                v = archive.mmap("/single.bin", allow_mutable=True)
                 v.release()
             except ValueError:
                 pass
@@ -250,6 +266,111 @@ def test_regression_mmap_folder_single_file_lru_eviction_and_bounds(tmp_path):
         t2.join()
         assert archive.closed
         assert len(archive._mmaps) == 0
+
+
+def test_regression_open_v1_validation_and_replaced_sidecar_identity(sample, tmp_path):
+    path, payloads = sample
+    # Strict v1 input/type fail-closed validation.
+    with pytest.raises(TypeError):
+        ratar.open(path, recursive="yes")  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        ratar.open(path, read_only=1)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        ratar.open(path, recreate=123)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        ratar.open(path, parallelization=True)
+    with pytest.raises(TypeError):
+        ratar.open(path, password=123)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        ratar.open(path, read_only=True, recreate="if_invalid")
+    with pytest.raises(ValueError):
+        ratar.open(path, read_only=True, recreate="always")
+    with pytest.raises(ValueError):
+        ratar.open(path, recreate="never", index="temp")
+    with pytest.raises(ValueError):
+        ratar.open(path, read_only=True, index="temp")
+    with pytest.raises(ValueError):
+        ratar.open(path, index="")
+
+    # Sidecar replaced with another archive's prepared sidecar fails closed on open.
+    other = tmp_path / "other.tar"
+    with tarfile.open(other, "w", format=tarfile.USTAR_FORMAT) as tf:
+        ti = tarfile.TarInfo("other.txt")
+        ti.size = len(b"other-archive-content")
+        tf.addfile(ti, io.BytesIO(b"other-archive-content"))
+    other_idx = tmp_path / "other.tar.index.sqlite"
+    with ratar.open(other, index=other_idx) as other_archive:
+        assert other_archive.read("/other.txt") == b"other-archive-content"
+
+    for opts in ({"index": other_idx, "recreate": "never"}, {"index": other_idx, "read_only": True}):
+        with pytest.raises(ratar.RatarmountError, match=r"corrupt or mismatched"):
+            ratar.open(path, **opts)
+
+
+def test_regression_read_into_memoryview_slice_and_bytearray_resize_safety(sample):
+    path, payloads = sample
+    with ratar.open(path) as archive:
+        # 1. memoryview slice target: exact slice overwritten, adjacent sentinel bytes untouched.
+        sentinel = 0xAA
+        buf = bytearray([sentinel] * 20)
+        mv = memoryview(buf)[4:12]
+        n = archive.read_into("/z-last-name.bin", mv, offset=100)
+        assert n == 8
+        assert buf[:4] == bytes([sentinel] * 4)
+        assert buf[4:12] == payloads["z-last-name.bin"][100:108]
+        assert buf[12:] == bytes([sentinel] * 8)
+
+        # Partial read (EOF before slice end) leaves tail untouched.
+        buf2 = bytearray([sentinel] * 32)
+        mv2 = memoryview(buf2)[4:28]
+        n2 = archive.read_into("/a/first.txt", mv2)
+        expected = payloads["a/first.txt"]
+        assert n2 == len(expected)
+        assert buf2[:4] == bytes([sentinel] * 4)
+        assert buf2[4:4 + n2] == expected
+        assert buf2[4 + n2:] == bytes([sentinel] * (32 - 4 - n2))
+
+        # Active exported view blocks resize with BufferError; releasing restores resizability.
+        with pytest.raises(BufferError):
+            buf.append(0)
+        with pytest.raises(BufferError):
+            buf.clear()
+        mv.release()
+        mv2.release()
+        buf.append(0)
+        assert len(buf) == 21
+        buf.clear()
+        assert len(buf) == 0
+
+        # 2. Multi-chunk read_into (> 512 KiB) cleanly releases internal view on return and error.
+        big = bytearray(len(payloads["z-last-name.bin"]))
+        n_big = archive.read_into("/z-last-name.bin", big)
+        assert n_big == len(payloads["z-last-name.bin"])
+        assert big == payloads["z-last-name.bin"]
+        # After read_into returns, no dangling buffer export remains: resize succeeds.
+        big.append(0x55)
+        assert big[-1] == 0x55
+        big.clear()
+        assert len(big) == 0
+
+        # Error paths (missing member, directory) also release all buffer exports cleanly.
+        err_buf = bytearray(16)
+        with pytest.raises(ratar.MemberNotFound):
+            archive.read_into("/does-not-exist", err_buf)
+        err_buf.append(1)
+        with pytest.raises(IsADirectoryError):
+            archive.read_into("/a", err_buf)
+        err_buf.clear()
+
+        # Non-contiguous slice, non-buffer, and bool offset fail closed.
+        strided = memoryview(bytearray(16))[::2]
+        with pytest.raises(ValueError, match=r"C-contiguous"):
+            archive.read_into("/a/first.txt", strided)
+        strided.release()
+        with pytest.raises(TypeError):
+            archive.read_into("/a/first.txt", "not-a-buffer")
+        with pytest.raises(TypeError):
+            archive.read_into("/a/first.txt", bytearray(8), offset=True)
 
 
 def test_regression_compressed_member_mmap_does_not_copy(sample, tmp_path):
