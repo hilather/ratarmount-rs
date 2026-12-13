@@ -27,8 +27,8 @@ use std::time::Instant;
 
 use log::warn;
 use ratarmount_core::{
-    create_root_file_info, is_dir_mode, is_lnk_mode, normpath, CheapDirent, CheapSearchHit,
-    FileInfo, ListModeResult, ListResult, MountSource, UserData,
+    create_root_file_info, is_dir_mode, is_lnk_mode, normpath, normpath_cow, CheapDirent,
+    CheapSearchHit, FileInfo, ListModeResult, ListResult, MountSource, UserData,
 };
 use ratarmount_index::DEFAULT_SEARCH_LIMIT;
 
@@ -36,6 +36,128 @@ use crate::path_intern::PathIntern;
 
 /// Max symlink hops when [`UnionMountOptions::resolve_symlinks`] is enabled.
 const MAX_SYMLINK_RESOLVE_HOPS: usize = 8;
+
+/// Stack-backed list of union source indices returned by `sources_for_path`
+/// without heap allocation for uncached paths or filtered sets <= 16 sources.
+enum SourceIndices {
+    All(std::ops::Range<usize>),
+    Inline { buf: [usize; 16], len: usize },
+    Heap(Vec<usize>),
+}
+
+impl SourceIndices {
+    fn push(&mut self, index: usize) {
+        match self {
+            Self::Inline { buf, len } if *len < buf.len() => {
+                buf[*len] = index;
+                *len += 1;
+            }
+            Self::Inline { buf, len } => {
+                let mut vec = Vec::with_capacity(*len + 1);
+                vec.extend_from_slice(&buf[..*len]);
+                vec.push(index);
+                *self = Self::Heap(vec);
+            }
+            Self::Heap(vec) => vec.push(index),
+            Self::All(_) => unreachable!("push only called on Inline/Heap"),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::All(r) => r.is_empty(),
+            Self::Inline { len, .. } => *len == 0,
+            Self::Heap(v) => v.is_empty(),
+        }
+    }
+
+    fn iter(&self) -> SourceIndicesIter<'_> {
+        match self {
+            Self::All(r) => SourceIndicesIter::Range(r.clone()),
+            Self::Inline { buf, len } => SourceIndicesIter::Slice(buf[..*len].iter()),
+            Self::Heap(v) => SourceIndicesIter::Slice(v.iter()),
+        }
+    }
+}
+
+enum SourceIndicesIter<'a> {
+    Range(std::ops::Range<usize>),
+    Slice(std::slice::Iter<'a, usize>),
+}
+
+impl Iterator for SourceIndicesIter<'_> {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Range(r) => r.next(),
+            Self::Slice(s) => s.next().copied(),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Range(r) => r.size_hint(),
+            Self::Slice(s) => s.size_hint(),
+        }
+    }
+}
+
+impl DoubleEndedIterator for SourceIndicesIter<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Range(r) => r.next_back(),
+            Self::Slice(s) => s.next_back().copied(),
+        }
+    }
+}
+
+enum SourceIndicesIntoIter {
+    Range(std::ops::Range<usize>),
+    Inline {
+        buf: [usize; 16],
+        pos: usize,
+        end: usize,
+    },
+    Heap(std::vec::IntoIter<usize>),
+}
+
+impl Iterator for SourceIndicesIntoIter {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Range(r) => r.next(),
+            Self::Inline { buf, pos, end } => {
+                if *pos < *end {
+                    let v = buf[*pos];
+                    *pos += 1;
+                    Some(v)
+                } else {
+                    None
+                }
+            }
+            Self::Heap(it) => it.next(),
+        }
+    }
+}
+
+impl IntoIterator for SourceIndices {
+    type Item = usize;
+    type IntoIter = SourceIndicesIntoIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        match self {
+            Self::All(r) => SourceIndicesIntoIter::Range(r),
+            Self::Inline { buf, len } => SourceIndicesIntoIter::Inline {
+                buf,
+                pos: 0,
+                end: len,
+            },
+            Self::Heap(v) => SourceIndicesIntoIter::Heap(v.into_iter()),
+        }
+    }
+}
 
 /// Options for building the union folder cache (Python `--union-mount-cache-*`)
 /// and optional symlink resolution (Rust `--union-resolve-symlinks`).
@@ -158,6 +280,12 @@ impl UnionMountSource {
         folder_cache.insert(root_id, root_idxs);
         let mut last: HashMap<u32, Vec<usize>> = folder_cache.clone();
         let mut depth_done = 0usize;
+        let mut time_checks: u32 = 0;
+        let mut timed_out = || {
+            let check_now = (time_checks & 0xff) == 0;
+            time_checks = time_checks.wrapping_add(1);
+            check_now && t0.elapsed().as_secs_f64() > max_seconds
+        };
 
         for depth in 1..max_cache_depth {
             let mut new_cache: HashMap<u32, Vec<usize>> = HashMap::new();
@@ -165,7 +293,7 @@ impl UnionMountSource {
             for (&folder_id, idxs) in &last {
                 let folder = intern.get(folder_id).to_string();
                 for &si in idxs {
-                    if t0.elapsed().as_secs_f64() > max_seconds || entries_left == 0 {
+                    if entries_left == 0 || timed_out() {
                         self.folder_cache = folder_cache;
                         self.folder_cache_depth = depth_done;
                         warn!(
@@ -186,7 +314,7 @@ impl UnionMountSource {
                         continue;
                     };
                     for d in dents {
-                        if t0.elapsed().as_secs_f64() > max_seconds || entries_left == 0 {
+                        if entries_left == 0 || timed_out() {
                             self.folder_cache = folder_cache;
                             self.folder_cache_depth = depth_done;
                             warn!(
@@ -234,9 +362,10 @@ impl UnionMountSource {
     }
 
     /// Sources to query for `path`, using the folder cache when possible.
-    fn sources_for_path(&self, path: &str) -> Vec<usize> {
+    /// Stack-allocated for all unions without a filtered cache hit > 16 sources.
+    fn sources_for_path(&self, path: &str) -> SourceIndices {
         if self.sources.len() <= 1 || self.folder_cache.is_empty() {
-            return (0..self.sources.len()).collect();
+            return SourceIndices::All(0..self.sources.len());
         }
 
         let cached: Option<&Vec<usize>> = self
@@ -248,30 +377,31 @@ impl UnionMountSource {
                 if self.folder_cache_depth > 0 && path.starts_with('/') {
                     let parent = parent_at_depth(path, self.folder_cache_depth);
                     self.path_intern
-                        .lookup(&parent)
+                        .lookup(parent)
                         .and_then(|id| self.folder_cache.get(&id))
                 } else {
                     None
                 }
             });
 
-        let mut out = Vec::new();
+        let Some(c) = cached else {
+            // Cache miss past cached depth: consult all sources with zero allocation.
+            return SourceIndices::All(0..self.sources.len());
+        };
+
+        let mut out = SourceIndices::Inline {
+            buf: [0; 16],
+            len: 0,
+        };
         for (i, src) in self.sources.iter().enumerate() {
             // Mutable sources always consulted (Python: not m.is_immutable() or m in cached)
-            if !src.is_immutable() {
-                out.push(i);
-            } else if let Some(c) = cached {
-                if c.contains(&i) {
-                    out.push(i);
-                }
-            } else {
-                // Cache miss past cached depth: consult all immutable sources
+            if !src.is_immutable() || c.contains(&i) {
                 out.push(i);
             }
         }
         // If filter emptied (shouldn't), fall back to all
         if out.is_empty() {
-            (0..self.sources.len()).collect()
+            SourceIndices::All(0..self.sources.len())
         } else {
             out
         }
@@ -445,10 +575,11 @@ impl UnionMountSource {
     }
 
     fn list_dirents_b4_merged(&self, path: &str) -> Option<BTreeMap<String, (CheapDirent, usize)>> {
-        let path = normpath(path);
+        let path = normpath_cow(path);
         let mut map: BTreeMap<String, (CheapDirent, usize)> = BTreeMap::new();
         let mut any = false;
-        for (si, src) in self.sources.iter().enumerate() {
+        for si in self.sources_for_path(&path) {
+            let src = &self.sources[si];
             if let Some(dents) =
                 Self::list_dirents_from_source(src.as_ref(), &path, self.resolve_symlinks)
             {
@@ -514,14 +645,16 @@ impl UnionMountSource {
 
 impl MountSource for UnionMountSource {
     fn list(&self, path: &str) -> Option<ListResult> {
-        let path = normpath(path);
+        let path = normpath_cow(path);
         let mut map: BTreeMap<String, FileInfo> = BTreeMap::new();
         let mut any = false;
-        // List merges all sources (cache is for lookup hot path, not listing).
         // Sources with a real directory *or* a followable symlink at `path` contribute.
+        // The folder cache records both (real dirs and followable symlink branches), so
+        // `sources_for_path` skips immutable sources that cannot hold `path`.
         // Children are merged first (B-4 dir>symlink), then optionally resolved so a
         // resolved file cannot clobber a real directory the way a raw symlink cannot.
-        for (si, src) in self.sources.iter().enumerate() {
+        for si in self.sources_for_path(&path) {
+            let src = &self.sources[si];
             if let Some(listing) =
                 Self::list_from_source(src.as_ref(), &path, self.resolve_symlinks)
             {
@@ -578,7 +711,7 @@ impl MountSource for UnionMountSource {
     }
 
     fn list_dirents(&self, path: &str) -> Option<Vec<CheapDirent>> {
-        let path = normpath(path);
+        let path = normpath_cow(path);
         let map = self.list_dirents_b4_merged(&path)?;
         if !self.resolve_symlinks {
             return Some(map.into_values().map(|(d, _)| d).collect());
@@ -650,7 +783,7 @@ impl MountSource for UnionMountSource {
     }
 
     fn lookup(&self, path: &str, file_version: i32) -> Option<FileInfo> {
-        let path = normpath(path);
+        let path = normpath_cow(path);
         if path == "/" {
             return Some(create_root_file_info());
         }
@@ -663,7 +796,7 @@ impl MountSource for UnionMountSource {
             // resolve_symlinks does not relax this: real dirs still win first.
             let mut rightmost_any: Option<(usize, FileInfo)> = None;
             let mut rightmost_dir: Option<(usize, FileInfo)> = None;
-            for &si in idxs.iter().rev() {
+            for si in idxs.iter().rev() {
                 if let Some(fi) = self.sources[si].lookup(&path, 0) {
                     if rightmost_any.is_none() {
                         rightmost_any = Some((si, fi.clone()));
@@ -687,7 +820,7 @@ impl MountSource for UnionMountSource {
         if file_version < 0 {
             // Negative: walk rightmost first; accumulate versions
             let mut ver = file_version;
-            for &si in idxs.iter().rev() {
+            for si in idxs.iter().rev() {
                 let src = &self.sources[si];
                 if let Some(fi) = src.lookup(&path, ver) {
                     let fi =
@@ -702,7 +835,7 @@ impl MountSource for UnionMountSource {
         } else {
             // Positive version: walk left to right
             let mut ver = file_version;
-            for &si in &idxs {
+            for si in idxs.iter() {
                 let src = &self.sources[si];
                 if let Some(fi) = src.lookup(&path, ver) {
                     let fi =
@@ -720,7 +853,7 @@ impl MountSource for UnionMountSource {
     }
 
     fn versions(&self, path: &str) -> u32 {
-        let path = normpath(path);
+        let path = normpath_cow(path);
         self.sources.iter().map(|s| s.versions(&path)).sum()
     }
 
@@ -874,21 +1007,30 @@ fn resolve_symlink_target(path: &str, linkname: &str) -> String {
 }
 
 /// Parent path at most `depth` levels deep (Python: `'/'.join(path.split('/', depth+1)[:-1])`).
-fn parent_at_depth(path: &str, depth: usize) -> String {
+/// Zero-allocation slice into normalized `path`.
+fn parent_at_depth(path: &str, depth: usize) -> &str {
     if depth == 0 || path == "/" {
-        return "/".into();
+        return "/";
     }
-    let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
-    if parts.is_empty() {
-        return "/".into();
+    let Some(rest) = path.strip_prefix('/') else {
+        return "/";
+    };
+    let mut slashes = 0usize;
+    let mut last_slash = 0usize;
+    for (i, b) in rest.bytes().enumerate() {
+        if b == b'/' {
+            slashes += 1;
+            last_slash = i + 1;
+            if slashes == depth {
+                return &path[..last_slash];
+            }
+        }
     }
-    // Keep at most `depth` path components for the parent folder of a file at greater depth.
-    // Python: split('/', folderCacheDepth + 1)[:-1] then join
-    let take = depth.min(parts.len().saturating_sub(1));
-    if take == 0 {
-        return "/".into();
+    if last_slash == 0 {
+        "/"
+    } else {
+        &path[..last_slash]
     }
-    format!("/{}", parts[..take].join("/"))
 }
 
 #[cfg(test)]

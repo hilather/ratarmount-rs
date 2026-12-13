@@ -1,6 +1,6 @@
 //! Offline diff CLI. Change detection and canonical hashes live in compositing.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::io::{self, Seek, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -179,6 +179,19 @@ fn render_changes(changes: &[core::Change], args: &DiffArgs) -> io::Result<Vec<C
 }
 
 fn detect_renames(changes: &mut Vec<Change>) {
+    let mut added_by_key: HashMap<(&'static str, Option<String>), VecDeque<usize>> = HashMap::new();
+    for (j, change) in changes.iter().enumerate() {
+        if change.old.is_none() {
+            if let Some(after) = &change.new {
+                if after.mode & S_IFMT != S_IFDIR {
+                    added_by_key
+                        .entry((after.kind(), after.hash.clone()))
+                        .or_default()
+                        .push_back(j);
+                }
+            }
+        }
+    }
     let mut pairs = Vec::new();
     let mut used = BTreeSet::new();
     for (i, change) in changes.iter().enumerate().filter(|(_, c)| c.new.is_none()) {
@@ -188,15 +201,11 @@ fn detect_renames(changes: &mut Vec<Change>) {
         if before.mode & S_IFMT == S_IFDIR {
             continue;
         }
-        if let Some((j, _)) = changes.iter().enumerate().find(|(j, c)| {
-            !used.contains(j)
-                && c.old.is_none()
-                && c.new
-                    .as_ref()
-                    .is_some_and(|after| before.kind() == after.kind() && before.hash == after.hash)
-        }) {
-            used.insert(j);
-            pairs.push((i, j));
+        if let Some(queue) = added_by_key.get_mut(&(before.kind(), before.hash.clone())) {
+            if let Some(j) = queue.pop_front() {
+                used.insert(j);
+                pairs.push((i, j));
+            }
         }
     }
     for (i, j) in pairs {
@@ -657,5 +666,101 @@ pub fn run(args: &DiffArgs, context: &crate::base_identity::OverlayRunContext) -
                 2
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod rename_perf_tests {
+    use super::*;
+    use ratarmount_core::{S_IFLNK, S_IFREG};
+
+    /// Regression: O(D + A) HashMap `detect_renames` must preserve deterministic
+    /// first-unused-match pairing across duplicate hashes, symlinks, and dirs.
+    #[test]
+    fn regression_detect_renames_hashmap_matches_exact_order() {
+        let opts = ChangeOptions::default();
+        let mk_reg =
+            |bytes: &[u8]| Entry::from_bytes(S_IFREG | 0o644, bytes.to_vec(), &opts).unwrap();
+        let mk_lnk =
+            |target: &[u8]| Entry::from_bytes(S_IFLNK | 0o777, target.to_vec(), &opts).unwrap();
+        let mk_dir = || Entry::from_bytes(S_IFDIR | 0o755, Vec::new(), &opts).unwrap();
+
+        let mut changes = vec![
+            // Deleted files with duplicate content "same"
+            Change {
+                from: "del_a".into(),
+                to: "del_a".into(),
+                old: Some(mk_reg(b"same")),
+                new: None,
+            },
+            Change {
+                from: "del_b".into(),
+                to: "del_b".into(),
+                old: Some(mk_reg(b"same")),
+                new: None,
+            },
+            // Deleted symlink with same payload bytes as regular file (must only pair with symlink)
+            Change {
+                from: "del_link".into(),
+                to: "del_link".into(),
+                old: Some(mk_lnk(b"same")),
+                new: None,
+            },
+            // Deleted dir (never paired as rename)
+            Change {
+                from: "del_dir".into(),
+                to: "del_dir".into(),
+                old: Some(mk_dir()),
+                new: None,
+            },
+            // Added regular files & symlink & dir
+            Change {
+                from: "add_1".into(),
+                to: "add_1".into(),
+                old: None,
+                new: Some(mk_reg(b"same")),
+            },
+            Change {
+                from: "add_2".into(),
+                to: "add_2".into(),
+                old: None,
+                new: Some(mk_reg(b"same")),
+            },
+            Change {
+                from: "add_3".into(),
+                to: "add_3".into(),
+                old: None,
+                new: Some(mk_reg(b"same")),
+            },
+            Change {
+                from: "add_link".into(),
+                to: "add_link".into(),
+                old: None,
+                new: Some(mk_lnk(b"same")),
+            },
+            Change {
+                from: "add_dir".into(),
+                to: "add_dir".into(),
+                old: None,
+                new: Some(mk_dir()),
+            },
+        ];
+
+        detect_renames(&mut changes);
+        let summary: Vec<_> = changes
+            .iter()
+            .map(|c| (c.status(), c.from.as_str(), c.to.as_str()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("A", "add_3", "add_3"),
+                ("A", "add_dir", "add_dir"),
+                ("R100", "del_a", "add_1"),
+                ("R100", "del_b", "add_2"),
+                ("D", "del_dir", "del_dir"),
+                ("R100", "del_link", "add_link"),
+            ]
+        );
     }
 }

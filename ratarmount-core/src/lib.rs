@@ -923,15 +923,27 @@ pub fn create_root_file_info() -> FileInfo {
     }
 }
 
+/// Normalize archive path like Python `SQLiteIndex.normpath`, borrowing `path`
+/// without allocating when it is already normalized.
+pub fn normpath_cow(path: &str) -> std::borrow::Cow<'_, str> {
+    if path == "/" {
+        return std::borrow::Cow::Borrowed(path);
+    }
+    if let Some(rest) = path.strip_prefix('/') {
+        if !rest.ends_with('/')
+            && rest
+                .split('/')
+                .all(|part| !part.is_empty() && part != "." && part != "..")
+        {
+            return std::borrow::Cow::Borrowed(path);
+        }
+    }
+    std::borrow::Cow::Owned(collapse_path(path))
+}
+
 /// Normalize archive path like Python `SQLiteIndex.normpath`.
 pub fn normpath(path: &str) -> String {
-    let with_slash = format!("/{}", path.trim_start_matches('/'));
-    let collapsed = collapse_path(&with_slash);
-    if collapsed.is_empty() {
-        "/".into()
-    } else {
-        collapsed
-    }
+    normpath_cow(path).into_owned()
 }
 
 /// Query path normalization (Python `_query_normpath`).
@@ -980,6 +992,38 @@ mod tests {
         assert_eq!(normpath("/foo/./bar"), "/foo/bar");
         assert_eq!(normpath("/"), "/");
         assert_eq!(normpath(""), "/");
+    }
+
+    /// Regression: `normpath_cow` must borrow already-normalized paths with zero
+    /// allocations while matching `normpath` on every unnormalized form.
+    #[test]
+    fn regression_normpath_cow_borrows_normalized_and_matches_normpath() {
+        use std::borrow::Cow;
+        for already in ["/", "/a", "/a/b/c", "/a/.hidden", "/a/..foo", "/foo.bar"] {
+            let cow = normpath_cow(already);
+            assert!(
+                matches!(cow, Cow::Borrowed(_)),
+                "expected Borrowed for {already:?}"
+            );
+            assert_eq!(cow.as_ref(), normpath(already));
+        }
+        for dirty in [
+            "",
+            "foo",
+            "foo/bar",
+            "//",
+            "/foo/",
+            "/foo//bar",
+            "/foo/./bar",
+            "/foo/../bar",
+            "/.",
+            "/..",
+            "../a/b",
+        ] {
+            let cow = normpath_cow(dirty);
+            assert!(matches!(cow, Cow::Owned(_)), "expected Owned for {dirty:?}");
+            assert_eq!(cow.as_ref(), normpath(dirty));
+        }
     }
 
     #[test]

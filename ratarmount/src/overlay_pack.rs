@@ -348,6 +348,70 @@ fn append_bytes<W: Write>(tar: &mut tar::Builder<W>, name: &str, bytes: &[u8]) -
     tar.append_data(&mut h, name, bytes)
 }
 
+/// Adapter that streams TAR bytes directly into fixed-size seekable Zstd frames,
+/// avoiding an uncompressed temporary TAR file on disk while preserving exact
+/// `FRAME_SIZE` frame boundaries.
+struct ChunkedZstdFrameWriter<W: Write> {
+    writer: ratarmount_compress::ZstdFrameWriter<W>,
+    buf: Vec<u8>,
+    frame_size: usize,
+}
+
+impl<W: Write> ChunkedZstdFrameWriter<W> {
+    fn new(inner: W, level: i32, frame_size: usize) -> Self {
+        Self {
+            writer: ratarmount_compress::ZstdFrameWriter::new(inner, level),
+            buf: Vec::with_capacity(frame_size.min(64 * 1024)),
+            frame_size,
+        }
+    }
+
+    fn flush_frame(&mut self) -> io::Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        self.writer
+            .write_frame(io::Cursor::new(&self.buf[..]))
+            .map_err(io::Error::other)?;
+        self.buf.clear();
+        Ok(())
+    }
+
+    fn finish(mut self) -> io::Result<()> {
+        self.flush_frame()?;
+        self.writer.finish().map_err(io::Error::other)?;
+        Ok(())
+    }
+}
+
+impl<W: Write> Write for ChunkedZstdFrameWriter<W> {
+    fn write(&mut self, mut input: &[u8]) -> io::Result<usize> {
+        let total = input.len();
+        while !input.is_empty() {
+            if self.buf.is_empty() && input.len() >= self.frame_size {
+                self.writer
+                    .write_frame(io::Cursor::new(&input[..self.frame_size]))
+                    .map_err(io::Error::other)?;
+                input = &input[self.frame_size..];
+                continue;
+            }
+            let space = self.frame_size - self.buf.len();
+            let take = space.min(input.len());
+            self.buf.extend_from_slice(&input[..take]);
+            input = &input[take..];
+            if self.buf.len() == self.frame_size {
+                self.flush_frame()?;
+            }
+        }
+        Ok(total)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        // Keep frame boundaries deterministically aligned to `frame_size`.
+        Ok(())
+    }
+}
+
 /// Pack after dropping all writers. `lower_view` must be the same composed
 /// base/lower stack used to seal the directory. Returns its recorded digest.
 pub fn pack(
@@ -403,11 +467,6 @@ pub fn pack(
     overlay_changes::write_manifest(&changes, &mut manifest)?;
     let mut paths = BTreeSet::new();
     collect(&root, "", &mut paths)?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = r###"internal-read:v1 {"id":"IR-B0056-M01","item":"ratarmount::overlay_pack::pack","disposition":"output-owner","mode_policy":"unchanged-from-e6ca64e","category":"output-owner","reason":"Preserve this reviewed output acquisition and its existing permissions.","creation":{"policy":"unchanged-from-e6ca64e","basis":"Retain the individually reviewed baseline creation and permission policy at this site."}}"###
-    )]
-    let mut plain = tempfile::tempfile()?;
     // An overlay from an earlier build may hold a credentialed base URL: export
     // a redacted copy of its database; the source is never modified.
     sweep_pack_temps(output_parent);
@@ -417,8 +476,30 @@ pub fn pack(
         None => meta.clone(),
     };
     let staged = staged_db(directory, staging.path(), &meta, &packed, required)?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = r###"internal-read:v1 {"id":"IR-B0060-M01","item":"ratarmount::overlay_pack::pack","disposition":"output-owner","mode_policy":"unchanged-from-e6ca64e","category":"output-owner","reason":"Preserve this reviewed output acquisition and its existing permissions.","creation":{"policy":"unchanged-from-e6ca64e","basis":"Retain the individually reviewed baseline creation and permission policy at this site."}}"###
+    )]
+    let encoded = tempfile::Builder::new()
+        .prefix(PACK_TEMP_PREFIX)
+        .suffix(PACK_TEMP_SUFFIX)
+        .tempfile_in(output_parent)?;
+    // Held while the file is written, so a concurrent pack's sweep never
+    // removes a live temp file. Also unlock on compression/publication failure.
+    if !try_flock(encoded.as_file()) {
+        return Err(io::Error::other(
+            "pack temp file is locked by another process",
+        ));
+    }
+    let mut encoded = LockedTempFile(Some(encoded));
+    ratarmount_compositing::overlay_meta::test_pack_hold();
     {
-        let mut tar = tar::Builder::new(BufWriter::new(&mut plain));
+        let chunked = ChunkedZstdFrameWriter::new(
+            BufWriter::new(encoded.as_file_mut()),
+            3,
+            FRAME_SIZE as usize,
+        );
+        let mut tar = tar::Builder::new(chunked);
         // Top-level members and all layer entries use bytewise sorted paths.
         if options.include_index {
             // The local archive the classified base is (None for any other kind).
@@ -493,38 +574,7 @@ pub fn pack(
             "bundle.json",
             &serde_json::to_vec(&serde_json::json!({ "bundle_format": BUNDLE_FORMAT }))?,
         )?;
-        tar.into_inner()?.flush()?;
-    }
-    plain.rewind()?;
-    let mut remaining = plain.metadata()?.len();
-    #[expect(
-        clippy::disallowed_methods,
-        reason = r###"internal-read:v1 {"id":"IR-B0060-M01","item":"ratarmount::overlay_pack::pack","disposition":"output-owner","mode_policy":"unchanged-from-e6ca64e","category":"output-owner","reason":"Preserve this reviewed output acquisition and its existing permissions.","creation":{"policy":"unchanged-from-e6ca64e","basis":"Retain the individually reviewed baseline creation and permission policy at this site."}}"###
-    )]
-    let encoded = tempfile::Builder::new()
-        .prefix(PACK_TEMP_PREFIX)
-        .suffix(PACK_TEMP_SUFFIX)
-        .tempfile_in(output_parent)?;
-    // Held while the file is written, so a concurrent pack's sweep never
-    // removes a live temp file. Also unlock on compression/publication failure.
-    if !try_flock(encoded.as_file()) {
-        return Err(io::Error::other(
-            "pack temp file is locked by another process",
-        ));
-    }
-    let mut encoded = LockedTempFile(Some(encoded));
-    ratarmount_compositing::overlay_meta::test_pack_hold();
-    {
-        let mut writer =
-            ratarmount_compress::ZstdFrameWriter::new(BufWriter::new(encoded.as_file_mut()), 3);
-        while remaining > 0 {
-            let size = remaining.min(FRAME_SIZE);
-            writer
-                .write_frame((&mut plain).take(size))
-                .map_err(io::Error::other)?;
-            remaining -= size;
-        }
-        writer.finish().map_err(io::Error::other)?;
+        tar.into_inner()?.finish()?;
     }
     encoded.as_file().sync_all()?;
     encoded.persist_noclobber(bundle)?;
@@ -5559,5 +5609,65 @@ pub(crate) mod tests {
             "included index snapshot read through a managed reader: {probes:?}"
         );
         assert!(probes.iter().all(|(_, kept)| *kept), "{probes:?}");
+    }
+
+    /// Regression: streaming TAR directly into `ChunkedZstdFrameWriter` must
+    /// produce valid multi-frame seekable bundles without an uncompressed temp TAR
+    /// and unpack/verify byte-for-byte identically across `FRAME_SIZE` boundaries.
+    #[cfg(unix)]
+    #[test]
+    fn regression_pack_streaming_multiframe_equivalence() {
+        use std::os::fd::FromRawFd;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base_dir = tmp.path().join("base");
+        let layer_dir = tmp.path().join("layer");
+        fs::create_dir(&base_dir).unwrap();
+        fs::set_permissions(&base_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(base_dir.join("orig.txt"), b"original\n").unwrap();
+        fs::set_permissions(base_dir.join("orig.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+        let base: Arc<dyn MountSource> = Arc::new(FolderMountSource::new(&base_dir).unwrap());
+        let ov = crate::base_identity::fixtures::overlay_over(
+            base.clone(),
+            &layer_dir,
+            base_dir.to_str().unwrap(),
+            Vec::new(),
+        )
+        .unwrap();
+        // > 4 MiB incompressible-ish payload to span multiple 4 MiB seekable frames.
+        let mut payload = vec![0u8; 4 * 1024 * 1024 + 131_072];
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        for b in &mut payload {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *b = (state >> 56) as u8;
+        }
+        let fd = ov.create_file("/large.bin", 0o644).unwrap();
+        let file = unsafe { File::from_raw_fd(fd) };
+        ov.write_all_at(&file, "/large.bin", 0, &payload).unwrap();
+        ov.finish_owned_write_fd(file);
+        drop(ov);
+
+        let sealed = crate::base_identity::fixtures::seal(&layer_dir, base.clone()).unwrap();
+        let bundle = tmp.path().join("streamed.tar.zst");
+        let packed_digest =
+            pack(&layer_dir, &bundle, base.clone(), &PackOptions::default()).unwrap();
+        assert_eq!(packed_digest, sealed.layer_digest);
+
+        // Verify the seekable zstd archive actually contains >= 2 frames.
+        let frames = ratarmount_compress::scan_zstd_frames_path(&bundle).unwrap();
+        assert!(
+            frames.frames.len() >= 2,
+            "expected multi-frame seekable zstd bundle, got {} frame(s)",
+            frames.frames.len()
+        );
+
+        let dest = tmp.path().join("unpacked");
+        let outcome = unpack(&bundle, &dest).unwrap();
+        assert!(outcome.ok);
+        assert!(outcome.verified);
+        assert_eq!(outcome.layer_digest, sealed.layer_digest);
+        assert_eq!(fs::read(dest.join("large.bin")).unwrap(), payload);
+
+        cleanup_dirs(&open_root(tmp.path()).unwrap());
     }
 }

@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, ThreadId};
 
@@ -109,9 +109,15 @@ pub fn parse_overlay_size(value: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("overlay size {value:?} overflows u64"))
 }
 
+enum GlobComponent {
+    AnyStar,
+    Literal(String),
+    Regex(Regex),
+}
+
 struct PathGlob {
     pattern: String,
-    parts: Vec<Option<Regex>>,
+    parts: Vec<GlobComponent>,
     literal_components: usize,
 }
 
@@ -130,9 +136,10 @@ impl PathGlob {
             ));
         }
         let mut parts = Vec::new();
+        let mut literal_components = 0usize;
         for component in pattern.split('/') {
             if component == "**" {
-                parts.push(None);
+                parts.push(GlobComponent::AnyStar);
                 continue;
             }
             if component.contains("**") {
@@ -140,6 +147,11 @@ impl PathGlob {
                     io::ErrorKind::InvalidInput,
                     "** must occupy an entire path component",
                 ));
+            }
+            if !component.contains(['*', '?']) {
+                literal_components += 1;
+                parts.push(GlobComponent::Literal(component.to_string()));
+                continue;
             }
             let mut regex = String::from("(?s)^");
             for ch in component.chars() {
@@ -150,15 +162,14 @@ impl PathGlob {
                 }
             }
             regex.push('$');
-            parts.push(Some(Regex::new(&regex).map_err(io::Error::other)?));
+            parts.push(GlobComponent::Regex(
+                Regex::new(&regex).map_err(io::Error::other)?,
+            ));
         }
         Ok(Self {
             pattern: original,
             parts,
-            literal_components: pattern
-                .split('/')
-                .filter(|part| !part.contains(['*', '?']))
-                .count(),
+            literal_components,
         })
     }
 
@@ -172,36 +183,98 @@ impl PathGlob {
         let end = self
             .parts
             .iter()
-            .rposition(Option::is_some)
+            .rposition(|part| !matches!(part, GlobComponent::AnyStar))
             .map_or(0, |i| i + 1);
         Self::matches(&self.parts[..end], path, false, false)
     }
 
-    fn matches(parts: &[Option<Regex>], path: &str, ancestors: bool, subtree: bool) -> bool {
-        let epsilon = |states: &mut HashSet<usize>| {
+    fn matches(parts: &[GlobComponent], path: &str, ancestors: bool, subtree: bool) -> bool {
+        let n = parts.len();
+        if n < 128 {
+            let accept = 1u128 << n;
+            let epsilon = |states: &mut u128| {
+                for (i, part) in parts.iter().enumerate() {
+                    if matches!(part, GlobComponent::AnyStar) && (*states & (1u128 << i)) != 0 {
+                        *states |= 1u128 << (i + 1);
+                    }
+                }
+            };
+            let mut states: u128 = 1;
+            for component in path.trim_matches('/').split('/').filter(|c| !c.is_empty()) {
+                epsilon(&mut states);
+                if subtree && (states & accept) != 0 {
+                    return true;
+                }
+                let mut next: u128 = 0;
+                let mut rem = states;
+                while rem != 0 {
+                    let i = rem.trailing_zeros() as usize;
+                    rem &= rem - 1;
+                    match parts.get(i) {
+                        Some(GlobComponent::AnyStar) => next |= 1u128 << i,
+                        Some(GlobComponent::Literal(lit)) if lit == component => {
+                            next |= 1u128 << (i + 1);
+                        }
+                        Some(GlobComponent::Regex(re)) if re.is_match(component) => {
+                            next |= 1u128 << (i + 1);
+                        }
+                        _ => {}
+                    }
+                }
+                states = next;
+                if states == 0 {
+                    return false;
+                }
+            }
+            epsilon(&mut states);
+            return (states & accept) != 0 || (ancestors && states != 0);
+        }
+
+        // Fallback for patterns with >= 128 components.
+        let mut states = vec![false; n + 1];
+        let mut next = vec![false; n + 1];
+        states[0] = true;
+        let epsilon = |states: &mut [bool]| {
             for (i, part) in parts.iter().enumerate() {
-                if part.is_none() && states.contains(&i) {
-                    states.insert(i + 1);
+                if matches!(part, GlobComponent::AnyStar) && states[i] {
+                    states[i + 1] = true;
                 }
             }
         };
-        let mut states = HashSet::from([0]);
         for component in path.trim_matches('/').split('/').filter(|c| !c.is_empty()) {
             epsilon(&mut states);
-            if subtree && states.contains(&parts.len()) {
+            if subtree && states[n] {
                 return true;
             }
-            states = states
-                .into_iter()
-                .filter_map(|i| match parts.get(i) {
-                    Some(None) => Some(i),
-                    Some(Some(re)) if re.is_match(component) => Some(i + 1),
-                    _ => None,
-                })
-                .collect();
+            next.fill(false);
+            let mut any = false;
+            for (i, part) in parts.iter().enumerate() {
+                if !states[i] {
+                    continue;
+                }
+                match part {
+                    GlobComponent::AnyStar => {
+                        next[i] = true;
+                        any = true;
+                    }
+                    GlobComponent::Literal(lit) if lit == component => {
+                        next[i + 1] = true;
+                        any = true;
+                    }
+                    GlobComponent::Regex(re) if re.is_match(component) => {
+                        next[i + 1] = true;
+                        any = true;
+                    }
+                    _ => {}
+                }
+            }
+            std::mem::swap(&mut states, &mut next);
+            if !any {
+                return false;
+            }
         }
         epsilon(&mut states);
-        states.contains(&parts.len()) || ancestors && !states.is_empty()
+        states[n] || (ancestors && states.iter().any(|&s| s))
     }
 }
 
@@ -214,6 +287,7 @@ pub struct ReadOnlyGlobs {
     allows: Vec<PathGlob>,
     overlay_root: Option<PathBuf>,
     cow: Mutex<CopyReservations>,
+    active_cow: AtomicUsize,
     erofs_denied: AtomicU64,
     denial_observer: Mutex<Option<Arc<DenialObserver>>>,
 }
@@ -252,6 +326,7 @@ impl ReadOnlyGlobs {
             allows,
             overlay_root: None,
             cow: Mutex::new(CopyReservations::default()),
+            active_cow: AtomicUsize::new(0),
             erofs_denied: AtomicU64::new(0),
             denial_observer: Mutex::new(None),
         })
@@ -373,13 +448,28 @@ impl ReadOnlyGlobs {
             op,
             OverlayMutation::Rename | OverlayMutation::Rmdir | OverlayMutation::Reset
         );
+        let check_cow =
+            op == OverlayMutation::CopyOnWrite || self.active_cow.load(Ordering::Acquire) > 0;
+        if !check_cow {
+            for path in paths {
+                let resolved = self.resolved_parent_path(path);
+                if self.denies_path(path, ancestors, anchor_roots)
+                    || resolved
+                        .as_deref()
+                        .is_some_and(|p| p != *path && self.denies_path(p, ancestors, true))
+                {
+                    return Err(self.deny(path, op, format!("protected overlay path: {path}")));
+                }
+            }
+            return Ok(());
+        }
         let mut cow = self.cow.lock().unwrap_or_else(|e| e.into_inner());
         for path in paths {
             let resolved = self.resolved_parent_path(path);
             if self.denies_path(path, ancestors, anchor_roots)
                 || resolved
                     .as_deref()
-                    .is_some_and(|p| self.denies_path(p, ancestors, anchor_roots || p != *path))
+                    .is_some_and(|p| p != *path && self.denies_path(p, ancestors, true))
             {
                 drop(cow);
                 return Err(self.deny(path, op, format!("protected overlay path: {path}")));
@@ -387,6 +477,7 @@ impl ReadOnlyGlobs {
             // COW publishes after dropping the gate to copy. Keep its parents
             // stable until accounting settles, including physical symlink targets.
             if !self.globs.is_empty()
+                && !cow.copies.is_empty()
                 && matches!(
                     op,
                     OverlayMutation::Unlink
@@ -422,11 +513,16 @@ impl ReadOnlyGlobs {
             }
         }
         cow.mutation(op, paths);
+        self.active_cow
+            .store(cow.copies.len() + cow.checks.len(), Ordering::Release);
         Ok(())
     }
 }
 
 impl OverlayPolicy for ReadOnlyGlobs {
+    fn needs_write_accounting(&self) -> bool {
+        false
+    }
     fn check_mutation(&self, op: OverlayMutation, paths: &[&str]) -> io::Result<()> {
         self.check_paths(op, paths, true)
     }
@@ -439,16 +535,22 @@ impl OverlayPolicy for ReadOnlyGlobs {
         self.check_mutation(OverlayMutation::Write, &[path])
     }
     fn bytes_changed(&self, path: &str, added: u64, removed: u64) {
-        self.cow
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .changed(path, added, removed);
+        if self.active_cow.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut cow = self.cow.lock().unwrap_or_else(|e| e.into_inner());
+        cow.changed(path, added, removed);
+        self.active_cow
+            .store(cow.copies.len() + cow.checks.len(), Ordering::Release);
     }
     fn file_created(&self, path: &str) {
-        self.cow
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .created(path);
+        if self.active_cow.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut cow = self.cow.lock().unwrap_or_else(|e| e.into_inner());
+        cow.created(path);
+        self.active_cow
+            .store(cow.copies.len() + cow.checks.len(), Ordering::Release);
     }
 }
 
@@ -488,11 +590,12 @@ struct CopyReservations {
 
 impl CopyReservations {
     fn mutation(&mut self, op: OverlayMutation, paths: &[&str]) {
-        let thread = thread::current().id();
-        if op != OverlayMutation::Write {
+        if op != OverlayMutation::Write && !self.checks.is_empty() {
+            let thread = thread::current().id();
             self.checks.retain(|(id, _)| *id != thread);
         }
         if op == OverlayMutation::CopyOnWrite {
+            let thread = thread::current().id();
             for path in paths {
                 self.checks.insert((thread, path.to_string()));
             }
@@ -500,6 +603,9 @@ impl CopyReservations {
     }
 
     fn changed(&mut self, path: &str, added: u64, removed: u64) {
+        if self.copies.is_empty() && self.checks.is_empty() {
+            return;
+        }
         let key = (thread::current().id(), path.to_string());
         if let Some(bytes) = self.copies.get_mut(&key) {
             // Includes the zero-byte refund when an empty COW copy fails.
@@ -515,6 +621,9 @@ impl CopyReservations {
     }
 
     fn created(&mut self, path: &str) {
+        if self.copies.is_empty() && self.checks.is_empty() {
+            return;
+        }
         let key = (thread::current().id(), path.to_string());
         self.copies.remove(&key);
         self.checks.remove(&key);
@@ -577,14 +686,18 @@ impl OverlayQuota {
     }
 
     fn check_file_slot(&self, path: &str, state: &QuotaState) -> io::Result<()> {
+        let Some(limit) = self.file_limit else {
+            return Ok(());
+        };
+        if state.files + (state.cow.copies.len() as u64) < limit {
+            return Ok(());
+        }
         if !self.host_exists(path)
-            && !state
-                .cow
-                .copies
-                .contains_key(&(thread::current().id(), path.to_string()))
-            && self
-                .file_limit
-                .is_some_and(|limit| state.files + state.cow.copies.len() as u64 >= limit)
+            && (state.cow.copies.is_empty()
+                || !state
+                    .cow
+                    .copies
+                    .contains_key(&(thread::current().id(), path.to_string())))
         {
             return Err(io::Error::new(
                 io::ErrorKind::QuotaExceeded,
@@ -596,6 +709,9 @@ impl OverlayQuota {
 }
 
 impl OverlayPolicy for OverlayQuota {
+    fn needs_write_accounting(&self) -> bool {
+        true
+    }
     fn check_mutation(&self, op: OverlayMutation, paths: &[&str]) -> io::Result<()> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.cow.mutation(op, paths);
@@ -628,10 +744,11 @@ impl OverlayPolicy for OverlayQuota {
                 "overlay byte quota exceeded",
             ));
         }
-        if state
-            .cow
-            .checks
-            .contains(&(thread::current().id(), path.to_string()))
+        if !state.cow.checks.is_empty()
+            && state
+                .cow
+                .checks
+                .contains(&(thread::current().id(), path.to_string()))
         {
             self.check_file_slot(path, &state)?;
         }
@@ -658,6 +775,9 @@ impl OverlayPolicy for OverlayQuota {
 pub struct CompositeOverlayPolicy(pub Vec<Arc<dyn OverlayPolicy>>);
 
 impl OverlayPolicy for CompositeOverlayPolicy {
+    fn needs_write_accounting(&self) -> bool {
+        self.0.iter().any(|policy| policy.needs_write_accounting())
+    }
     fn check_mutation(&self, op: OverlayMutation, paths: &[&str]) -> io::Result<()> {
         for policy in &self.0 {
             policy.check_mutation(op, paths)?;
@@ -673,6 +793,18 @@ impl OverlayPolicy for CompositeOverlayPolicy {
     fn check_write(&self, path: &str, offset: u64, len: u64, size: u64) -> io::Result<()> {
         for policy in &self.0 {
             policy.check_write(path, offset, len, size)?;
+        }
+        Ok(())
+    }
+    fn check_write_after_mutation(
+        &self,
+        path: &str,
+        offset: u64,
+        len: u64,
+        size: u64,
+    ) -> io::Result<()> {
+        for policy in &self.0 {
+            policy.check_write_after_mutation(path, offset, len, size)?;
         }
         Ok(())
     }
@@ -1878,5 +2010,67 @@ mod tests {
                 overlay.rmdir(parent).unwrap();
             }
         }
+    }
+
+    /// Regression: `PathGlob::matches` must handle `>= 128`-component paths and
+    /// patterns via its `Vec<bool>` fallback, consecutive `**/**` globs, and
+    /// literal components containing regex metacharacters (`a.b+c[0]`).
+    #[test]
+    fn regression_path_glob_fallback_doublestar_and_regex_metachars() {
+        let exact =
+            |glob: &PathGlob, path: &str| PathGlob::matches(&glob.parts, path, false, false);
+
+        // 1. >= 128 components exercising the `Vec<bool>` NFA fallback.
+        let deep_parts: Vec<&str> = (0..135).map(|_| "seg").collect();
+        let deep_path = format!("{}/leaf.txt", deep_parts.join("/"));
+        let deep_exact = PathGlob::new(&deep_path).unwrap();
+        assert!(exact(&deep_exact, &deep_path));
+        assert!(!exact(
+            &deep_exact,
+            &format!("{}/other.txt", deep_parts.join("/"))
+        ));
+        assert!(deep_exact.protects(&format!("{deep_path}/child"), false));
+        assert!(deep_exact.protects("seg/seg", true));
+
+        let deep_star = PathGlob::new(&format!("{}/leaf.*", deep_parts.join("/"))).unwrap();
+        assert!(exact(&deep_star, &deep_path));
+        assert!(!exact(
+            &deep_star,
+            &format!("{}/leaf", deep_parts.join("/"))
+        ));
+
+        let deep_prefix_glob = PathGlob::new(&format!(
+            "seg/**/{}/leaf.txt",
+            (0..130).map(|_| "seg").collect::<Vec<_>>().join("/")
+        ))
+        .unwrap();
+        assert!(exact(&deep_prefix_glob, &deep_path));
+        assert!(!exact(&deep_prefix_glob, "seg/seg/leaf.txt"));
+
+        // 2. Consecutive `**/**` and `**/**/**` match 0, 1, and many components.
+        let ds2 = PathGlob::new("a/**/**/z").unwrap();
+        assert!(exact(&ds2, "a/z"));
+        assert!(exact(&ds2, "a/b/z"));
+        assert!(exact(&ds2, "a/b/c/d/z"));
+        assert!(!exact(&ds2, "a/b/y"));
+
+        let ds3 = PathGlob::new("**/**/**/tail").unwrap();
+        assert!(exact(&ds3, "tail"));
+        assert!(exact(&ds3, "x/tail"));
+        assert!(exact(&ds3, "x/y/z/tail"));
+        assert!(!exact(&ds3, "x/y/tail2"));
+
+        // 3. Literal components containing regex metacharacters match literally.
+        let meta = PathGlob::new("dir/a.b+c[0](x)$^/{1,2}/foo|bar").unwrap();
+        assert!(exact(&meta, "dir/a.b+c[0](x)$^/{1,2}/foo|bar"));
+        assert!(!exact(&meta, "dir/axbbc0(x)$^/{1,2}/foo|bar"));
+        assert!(!exact(&meta, "dir/a.b+c[0](x)$^/{1,2}/foo"));
+        assert!(!exact(&meta, "dir/a.b+c[0](x)$^/{1,2}/bar"));
+
+        // Wildcard mixed with regex metacharacters in the same component.
+        let mixed = PathGlob::new("dir/a.b+c[0]*").unwrap();
+        assert!(exact(&mixed, "dir/a.b+c[0]"));
+        assert!(exact(&mixed, "dir/a.b+c[0]_suffix"));
+        assert!(!exact(&mixed, "dir/axb+c[0]_suffix"));
     }
 }

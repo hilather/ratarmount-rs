@@ -5,11 +5,12 @@
 
 #[cfg(unix)]
 use std::collections::BTreeMap;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::io::{self, Read, Write};
 #[cfg(unix)]
 use std::os::fd::OwnedFd;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -23,10 +24,8 @@ use rustix::fs::{self as host, AtFlags, Dir, Mode, OFlags, Stat};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::{
-    is_overlay_internal_path, serving_layer, Immutability, LayerIndex, ReadOnlyOverlayLayer,
-    HIDDEN_DB,
-};
+use crate::overlay_layer::serving_layer_from_info;
+use crate::{is_overlay_internal_path, Immutability, LayerIndex, ReadOnlyOverlayLayer, HIDDEN_DB};
 
 /// SHA-256 of the empty canonical stream, independent of the base or stack.
 /// Version of the canonical hash definition, recorded by `overlay seal` as
@@ -565,19 +564,41 @@ pub fn content_hash(
     normalize: Normalize,
     algo: Algorithm,
 ) -> io::Result<String> {
+    if normalize == Normalize::Exact {
+        let mut raw = ContentDigest::new(algo);
+        let mut block = [0u8; 64 * 1024];
+        loop {
+            let n = match reader.read(&mut block) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                result => result?,
+            };
+            if n == 0 {
+                break;
+            }
+            raw.update(&block[..n]);
+        }
+        return Ok(raw.finish());
+    }
     let mut prefix = Vec::with_capacity(8192);
     reader.take(8192).read_to_end(&mut prefix)?;
-    let exact = normalize == Normalize::Exact || binary(&prefix);
-    let mut raw = ContentDigest::new(algo);
-    let mut text = TextDigest::new(algo, normalize == Normalize::Loose);
-    let mut update = |bytes: &[u8]| {
-        if exact {
-            raw.update(bytes);
-        } else {
-            text.update(bytes);
+    if binary(&prefix) {
+        let mut raw = ContentDigest::new(algo);
+        raw.update(&prefix);
+        let mut block = [0u8; 64 * 1024];
+        loop {
+            let n = match reader.read(&mut block) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                result => result?,
+            };
+            if n == 0 {
+                break;
+            }
+            raw.update(&block[..n]);
         }
-    };
-    update(&prefix);
+        return Ok(raw.finish());
+    }
+    let mut text = TextDigest::new(algo, normalize == Normalize::Loose);
+    text.update(&prefix);
     let mut block = [0u8; 64 * 1024];
     loop {
         let n = match reader.read(&mut block) {
@@ -587,9 +608,9 @@ pub fn content_hash(
         if n == 0 {
             break;
         }
-        update(&block[..n]);
+        text.update(&block[..n]);
     }
-    Ok(if exact { raw.finish() } else { text.finish() })
+    Ok(text.finish())
 }
 
 /// Gitignore-style exclusion patterns. Unlike the policy matcher these support
@@ -696,6 +717,10 @@ impl Excludes {
     }
 }
 
+pub(crate) fn corrupt_row(row: &str) -> io::Error {
+    corrupt(row)
+}
+
 fn corrupt(row: &str) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
@@ -771,7 +796,7 @@ pub(crate) fn walk_host_entries(
 }
 
 #[cfg(not(unix))]
-fn walk_host_paths(top: &Path, parent: &str, paths: &mut BTreeSet<String>) -> io::Result<()> {
+fn walk_host_paths(top: &Path, parent: &str, hosts: &mut Vec<(String, bool)>) -> io::Result<()> {
     for entry in std::fs::read_dir(top)? {
         let entry = entry?;
         let name = entry.file_name().into_string().map_err(|_| {
@@ -788,10 +813,11 @@ fn walk_host_paths(top: &Path, parent: &str, paths: &mut BTreeSet<String>) -> io
         if internal_path(&path) {
             continue;
         }
-        if std::fs::symlink_metadata(entry.path())?.is_dir() {
-            walk_host_paths(&entry.path(), &path, paths)?;
+        let is_dir = std::fs::symlink_metadata(entry.path())?.is_dir();
+        if is_dir {
+            walk_host_paths(&entry.path(), &path, hosts)?;
         }
-        paths.insert(path);
+        hosts.push((path, is_dir));
     }
     Ok(())
 }
@@ -801,13 +827,49 @@ fn walk_host_paths(top: &Path, parent: &str, paths: &mut BTreeSet<String>) -> io
 /// absolute *mount* parent directories ("", "/", "/lib"), not host paths;
 /// names must be one relative component. Do not trim arbitrary leading slashes.
 pub fn mentioned_paths(top: &Path) -> io::Result<BTreeSet<String>> {
-    mentioned_paths_with_immutability(top, Immutability::Shared)
+    Ok(mentioned_paths_with_immutability(top, Immutability::Shared, None, None)?.0)
 }
 
 pub(crate) fn mentioned_paths_with_immutability(
     top: &Path,
     immutability: Immutability,
-) -> io::Result<BTreeSet<String>> {
+    layer_inner: Option<Arc<dyn MountSource>>,
+    prewalked_hosts: Option<Vec<(String, bool)>>,
+) -> io::Result<(BTreeSet<String>, Option<ReadOnlyOverlayLayer>)> {
+    let host_entries: Vec<(String, bool)> = match prewalked_hosts {
+        Some(entries) => entries,
+        None => {
+            #[cfg(unix)]
+            {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = r###"internal-read:v1 {"id":"IR-B0145-M01","item":"ratarmount_compositing::overlay_changes::mentioned_paths_with_immutability","disposition":"out-of-family","category":"directory-handle-or-durability","reason":"O_DIRECTORY handle for a descriptor-relative walk; no file content read","creation":{"policy":"none","basis":"Existing input, admitted descriptor, or descriptor handoff; this baseline site creates no pathname."}}"###
+                )]
+                let root = host::open(top, directory_flags(), Mode::empty())?;
+                let mut hosts = BTreeMap::new();
+                walk_host_entries(&root, "", &mut hosts)?;
+                hosts
+                    .into_iter()
+                    .map(|(path, stat)| (path, stat.st_mode & libc::S_IFMT == libc::S_IFDIR))
+                    .collect()
+            }
+            #[cfg(not(unix))]
+            {
+                let mut hosts = Vec::new();
+                walk_host_paths(top, "", &mut hosts)?;
+                hosts
+            }
+        }
+    };
+    if let Some(inner) = layer_inner {
+        let (layer, paths) = ReadOnlyOverlayLayer::open_with_mentioned_paths(
+            inner,
+            top,
+            immutability,
+            host_entries,
+        )?;
+        return Ok((paths, Some(layer)));
+    }
     let db = top.join(HIDDEN_DB);
     if !std::fs::symlink_metadata(&db)?.is_file() {
         return Err(io::Error::new(
@@ -871,21 +933,9 @@ pub(crate) fn mentioned_paths_with_immutability(
             paths.insert(path.to_owned());
         }
     }
-    #[cfg(unix)]
-    {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = r###"internal-read:v1 {"id":"IR-B0145-M01","item":"ratarmount_compositing::overlay_changes::mentioned_paths_with_immutability","disposition":"out-of-family","category":"directory-handle-or-durability","reason":"O_DIRECTORY handle for a descriptor-relative walk; no file content read","creation":{"policy":"none","basis":"Existing input, admitted descriptor, or descriptor handoff; this baseline site creates no pathname."}}"###
-        )]
-        let root = host::open(top, directory_flags(), Mode::empty())?;
-        let mut hosts = BTreeMap::new();
-        walk_host_entries(&root, "", &mut hosts)?;
-        paths.extend(hosts.into_keys());
-    }
-    #[cfg(not(unix))]
-    walk_host_paths(top, "", &mut paths)?;
+    paths.extend(host_entries.into_iter().map(|(path, _)| path));
     paths.retain(|path| !internal_path(path));
-    Ok(paths)
+    Ok((paths, None))
 }
 
 /// Empty lower view for base-less inspection. Prefer change_set_without_base,
@@ -911,22 +961,24 @@ pub fn change_set(
     lower_view: Arc<dyn MountSource>,
     opts: &ChangeOptions,
 ) -> io::Result<Vec<Change>> {
-    let paths = mentioned_paths(top_dir)?;
-    let top = Arc::new(ReadOnlyOverlayLayer::new(
-        lower_view.clone(),
+    let (paths, top) = mentioned_paths_with_immutability(
         top_dir,
         Immutability::Shared,
-    )?);
-    compare_paths(paths, top, Some(lower_view), opts)
+        Some(lower_view.clone()),
+        None,
+    )?;
+    let top: Arc<dyn MountSource> = Arc::new(top.expect("overlay layer"));
+    compare_paths_inner(paths, top, Some(lower_view), opts, true)
 }
 
 pub fn change_set_without_base(top_dir: &Path, opts: &ChangeOptions) -> io::Result<Vec<Change>> {
-    let paths = mentioned_paths(top_dir)?;
-    let top = Arc::new(ReadOnlyOverlayLayer::new(
-        Arc::new(EmptySource),
+    let (paths, top) = mentioned_paths_with_immutability(
         top_dir,
         Immutability::Shared,
-    )?);
+        Some(Arc::new(EmptySource)),
+        None,
+    )?;
+    let top: Arc<dyn MountSource> = Arc::new(top.expect("overlay layer"));
     // Resolve metadata-only mentions before enforcing a row limit: some are
     // time-only, ignored mode changes, or excluded directory entries.
     let mut comparison = opts.clone();
@@ -1032,19 +1084,18 @@ pub fn between(
     stack: Arc<dyn MountSource>,
     opts: &ChangeOptions,
 ) -> io::Result<Vec<Change>> {
-    let mut paths = mentioned_paths(top_dir)?;
-    paths.extend(mentioned_paths(other_dir)?);
-    let top = Arc::new(ReadOnlyOverlayLayer::new(
-        stack.clone(),
+    let (mut paths, top) = mentioned_paths_with_immutability(
         top_dir,
         Immutability::Shared,
-    )?);
-    let other = Arc::new(ReadOnlyOverlayLayer::new(
-        stack,
-        other_dir,
-        Immutability::Shared,
-    )?);
-    compare_paths(paths, top, Some(other), opts)
+        Some(stack.clone()),
+        None,
+    )?;
+    let (other_paths, other) =
+        mentioned_paths_with_immutability(other_dir, Immutability::Shared, Some(stack), None)?;
+    paths.extend(other_paths);
+    let top: Arc<dyn MountSource> = Arc::new(top.expect("top overlay layer"));
+    let other: Arc<dyn MountSource> = Arc::new(other.expect("other overlay layer"));
+    compare_paths_inner(paths, top, Some(other), opts, false)
 }
 
 // A MountSource lookup can accept paths below symlinks; diff treats links as
@@ -1056,6 +1107,39 @@ fn safe_lookup(source: &dyn MountSource, path: &str) -> Option<FileInfo> {
         }
     }
     source.lookup(&format!("/{path}"), 0)
+}
+
+fn safe_lookup_cached(
+    source: &dyn MountSource,
+    path: &str,
+    dir_cache: &mut HashMap<String, bool>,
+) -> Option<FileInfo> {
+    for (i, _) in path.match_indices('/') {
+        if i > 0 {
+            let ancestor = &path[..i];
+            let is_dir = if let Some(&cached) = dir_cache.get(ancestor) {
+                cached
+            } else {
+                let ok = source
+                    .lookup(&format!("/{ancestor}"), 0)
+                    .is_some_and(|fi| fi.mode & S_IFMT == S_IFDIR);
+                dir_cache.insert(ancestor.to_owned(), ok);
+                ok
+            };
+            if !is_dir {
+                return None;
+            }
+        }
+    }
+    source.lookup(&format!("/{path}"), 0)
+}
+
+fn top_layer_kind(fi: &FileInfo) -> Option<&str> {
+    let ratarmount_core::UserData::Other(tag) = fi.userdata.last()? else {
+        return None;
+    };
+    let rest = tag.strip_prefix("overlay-layer:")?.split_once(':')?.1;
+    Some(rest.split_once(':')?.0)
 }
 
 fn add_children(
@@ -1081,12 +1165,24 @@ fn add_children(
 /// directories so patches contain their removed descendants. Exclusion happens
 /// before any content open on either source. Suitable for live snapshot callers.
 pub fn compare_paths(
-    mut paths: BTreeSet<String>,
+    paths: BTreeSet<String>,
     top: Arc<dyn MountSource>,
     lower: Option<Arc<dyn MountSource>>,
     opts: &ChangeOptions,
 ) -> io::Result<Vec<Change>> {
+    compare_paths_inner(paths, top, lower, opts, false)
+}
+
+pub(crate) fn compare_paths_inner(
+    mut paths: BTreeSet<String>,
+    top: Arc<dyn MountSource>,
+    lower: Option<Arc<dyn MountSource>>,
+    opts: &ChangeOptions,
+    top_wraps_lower: bool,
+) -> io::Result<Vec<Change>> {
     let excludes = Excludes::new(opts)?;
+    let mut lower_dirs: HashMap<String, bool> = HashMap::new();
+    let mut top_dirs: HashMap<String, bool> = HashMap::new();
     let mut candidates = Vec::new();
     while let Some(path) = paths.pop_first() {
         if !path.is_empty() {
@@ -1095,8 +1191,10 @@ pub fn compare_paths(
         if excludes.matches(&path, false) {
             continue;
         }
-        let old = lower.as_ref().and_then(|s| safe_lookup(s.as_ref(), &path));
-        let new = safe_lookup(top.as_ref(), &path);
+        let old = lower
+            .as_ref()
+            .and_then(|s| safe_lookup_cached(s.as_ref(), &path, &mut lower_dirs));
+        let new = safe_lookup_cached(top.as_ref(), &path, &mut top_dirs);
         let is_dir =
             |fi: &Option<FileInfo>| fi.as_ref().is_some_and(|f| f.mode & S_IFMT == S_IFDIR);
         if excludes.matches(&path, is_dir(&new) || is_dir(&old)) {
@@ -1127,10 +1225,32 @@ pub fn compare_paths(
         }
         candidates.push((path, old, new));
     }
-    let mut changes = Vec::new();
-    for (path, old, new) in candidates {
+
+    let evaluate = |path: &str,
+                    old: Option<&FileInfo>,
+                    new: Option<&FileInfo>|
+     -> io::Result<Option<Change>> {
+        let base_layer = old.map(serving_layer_from_info);
+        // When `top` directly wraps `lower` and serves a regular file without a
+        // `"host"` entry (metadata-only chmod/utime/xattr), `top` serves the exact
+        // same bytes as `lower`, so we reuse `before.hash` and avoid hashing twice.
+        let same_payload_as_lower = top_wraps_lower
+            && old.zip(new).is_some_and(|(o, n)| {
+                o.mode & S_IFMT == S_IFREG
+                    && n.mode & S_IFMT == S_IFREG
+                    && o.size == n.size
+                    && matches!(top_layer_kind(n), Some("metadata" | "inner"))
+            });
         let before = old
-            .map(|fi| entry(lower.as_ref().unwrap().clone(), fi, opts, true))
+            .map(|fi| {
+                entry(
+                    lower.as_ref().unwrap().clone(),
+                    fi.clone(),
+                    opts,
+                    true,
+                    None,
+                )
+            })
             .transpose()
             .map_err(|error| {
                 io::Error::new(
@@ -1138,8 +1258,11 @@ pub fn compare_paths(
                     format!("{path}: cannot read the base entry: {error}"),
                 )
             })?;
+        let reused_hash = same_payload_as_lower
+            .then(|| before.as_ref().and_then(|e| e.hash.clone()))
+            .flatten();
         let after = new
-            .map(|fi| entry(top.clone(), fi, opts, false))
+            .map(|fi| entry(top.clone(), fi.clone(), opts, false, reused_hash))
             .transpose()?;
         let status = match (&before, &after) {
             (None, Some(_)) if lower.is_none() => Status::Written,
@@ -1147,23 +1270,111 @@ pub fn compare_paths(
             (Some(_), None) | (None, None) => Status::Deleted,
             (Some(a), Some(b)) if a.kind() != b.kind() => Status::TypeChanged,
             (Some(a), Some(b)) if a.hash == b.hash && (opts.ignore_mode || a.mode == b.mode) => {
-                continue
+                return Ok(None)
             }
             _ => Status::Modified,
         };
-        if opts.max_files.is_some_and(|max| changes.len() >= max) {
-            return Err(limit_error("change set exceeds --max-files"));
-        }
-        let base_layer = lower
-            .as_ref()
-            .and_then(|s| serving_layer(s.as_ref(), &format!("/{path}")));
-        changes.push(Change {
-            path: path.into_bytes(),
+        Ok(Some(Change {
+            path: path.as_bytes().to_vec(),
             status,
             old: before,
             new: after,
             base_layer,
-        });
+        }))
+    };
+
+    let worker_count = if candidates.len() >= 4 {
+        std::thread::available_parallelism()
+            .map(|n| n.get().min(8).min(candidates.len()))
+            .unwrap_or(1)
+    } else {
+        1
+    };
+
+    let mut changes = Vec::new();
+    if worker_count <= 1 {
+        for (path, old, new) in &candidates {
+            if let Some(change) = evaluate(path, old.as_ref(), new.as_ref())? {
+                if opts.max_files.is_some_and(|max| changes.len() >= max) {
+                    return Err(limit_error("change set exceeds --max-files"));
+                }
+                changes.push(change);
+            }
+        }
+    } else {
+        let len = candidates.len();
+        let next = AtomicUsize::new(0);
+        let found_changes = AtomicUsize::new(0);
+        let cancel = AtomicBool::new(false);
+        #[cfg(test)]
+        let worker_top_opens = AtomicUsize::new(0);
+
+        let worker_batches: Vec<Vec<(usize, io::Result<Option<Change>>)>> =
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(worker_count);
+                for _ in 0..worker_count {
+                    let candidates = &candidates;
+                    let next = &next;
+                    let found_changes = &found_changes;
+                    let cancel = &cancel;
+                    let evaluate = &evaluate;
+                    #[cfg(test)]
+                    let worker_top_opens = &worker_top_opens;
+                    handles.push(scope.spawn(move || {
+                        #[cfg(test)]
+                        TOP_OPENS.set(0);
+                        let mut local = Vec::new();
+                        loop {
+                            if cancel.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let idx = next.fetch_add(1, Ordering::Relaxed);
+                            if idx >= len {
+                                break;
+                            }
+                            let (path, old, new) = &candidates[idx];
+                            let res = evaluate(path, old.as_ref(), new.as_ref());
+                            match &res {
+                                Err(_) => cancel.store(true, Ordering::Relaxed),
+                                Ok(Some(_)) => {
+                                    if let Some(max) = opts.max_files {
+                                        if found_changes.fetch_add(1, Ordering::Relaxed) >= max {
+                                            cancel.store(true, Ordering::Relaxed);
+                                        }
+                                    }
+                                }
+                                Ok(None) => {}
+                            }
+                            local.push((idx, res));
+                        }
+                        #[cfg(test)]
+                        worker_top_opens.fetch_add(TOP_OPENS.get(), Ordering::Relaxed);
+                        local
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("overlay_changes worker"))
+                    .collect()
+            });
+        #[cfg(test)]
+        TOP_OPENS.set(TOP_OPENS.get() + worker_top_opens.load(Ordering::Relaxed));
+
+        let mut collected: Vec<(usize, io::Result<Option<Change>>)> =
+            Vec::with_capacity(worker_batches.iter().map(Vec::len).sum());
+        for batch in worker_batches {
+            collected.extend(batch);
+        }
+        collected.sort_unstable_by_key(|(idx, _)| *idx);
+
+        for (_, res) in collected {
+            if let Some(change) = res? {
+                if opts.max_files.is_some_and(|max| changes.len() >= max) {
+                    return Err(limit_error("change set exceeds --max-files"));
+                }
+                changes.push(change);
+            }
+        }
     }
     changes.sort_by(|a, b| a.path.cmp(&b.path));
     changes.dedup_by(|a, b| a.path == b.path);
@@ -1181,7 +1392,7 @@ pub(crate) fn base_entry(
 ) -> io::Result<Option<Entry>> {
     validate_relative_path(path)?;
     safe_lookup(lower.as_ref(), path)
-        .map(|fi| entry(lower.clone(), fi, opts, true))
+        .map(|fi| entry(lower.clone(), fi, opts, true, None))
         .transpose()
 }
 
@@ -1190,6 +1401,7 @@ fn entry(
     fi: FileInfo,
     opts: &ChangeOptions,
     lower: bool,
+    reused_hash: Option<String>,
 ) -> io::Result<Entry> {
     let kind = fi.mode & S_IFMT;
     if !matches!(kind, S_IFREG | S_IFLNK | S_IFDIR) {
@@ -1208,7 +1420,7 @@ fn entry(
         } else {
             fi.size
         },
-        hash: None,
+        hash: reused_hash,
         target,
         source,
         info: fi,
@@ -1223,7 +1435,8 @@ fn entry(
         matches!(data, ratarmount_core::UserData::Other(tag)
             if tag.strip_prefix("overlay-layer:").and_then(|s| s.split_once(':')).is_some_and(|(_, rest)| rest.starts_with("host:")))
     });
-    if lower
+    if result.hash.is_none()
+        && lower
         // A metadata-only lower can override this xattr while its bytes still
         // come from a mutable directory. Such a claim is not a preimage read.
         && result.source.is_immutable()
@@ -2665,5 +2878,109 @@ mod tests {
             "blake3:eedfb3fac8a025c6d7c9bd57349f8bf714206fc2802c88df4aacd79e704cb7f7",
         ];
         assert_eq!(got, want, "canonical hash definition drifted");
+    }
+
+    /// Regression: exact-mode `content_hash` skips text buffers, metadata-only chmod
+    /// reuses `before.hash` without re-reading `top`, and parallel hashing produces
+    /// deterministic sorted output across repeated runs.
+    #[cfg(unix)]
+    #[test]
+    fn regression_changes_exact_metadata_only_and_parallel_equivalence() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let base_dir = tmp.path().join("base");
+        fs::create_dir(&base_dir).unwrap();
+        for i in 0..16 {
+            let name = format!("f{i:02}.txt");
+            fs::write(base_dir.join(&name), format!("line {i}  \r\n\n")).unwrap();
+            fs::set_permissions(base_dir.join(&name), fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let base: Arc<dyn MountSource> = Arc::new(FolderMountSource::new(&base_dir).unwrap());
+        let ov_dir = tmp.path().join("ov");
+        let ov = WriteOverlay::new_for_tests(base.clone(), &ov_dir).unwrap();
+        // Metadata-only chmod on f00: must not open top payload.
+        ov.set_metadata(
+            "/f00.txt",
+            &OverlayMetadata {
+                mode: Some(0o755),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // Modify, add, and delete multiple files to exercise parallel hashing.
+        for i in 1..10 {
+            cow_write(
+                &ov,
+                &format!("/f{i:02}.txt"),
+                format!("changed {i}\n").as_bytes(),
+            );
+        }
+        for i in 10..14 {
+            ov.unlink(&format!("/f{i:02}.txt")).unwrap();
+        }
+        for i in 0..6 {
+            put(&ov, &format!("/added_{i:02}.bin"), &[0u8, i as u8, 255]);
+        }
+        drop(ov);
+
+        // Verify metadata-only single path does 0 top opens.
+        let meta_only_dir = tmp.path().join("meta_only");
+        let mov = WriteOverlay::new_for_tests(base.clone(), &meta_only_dir).unwrap();
+        mov.set_metadata(
+            "/f00.txt",
+            &OverlayMetadata {
+                mode: Some(0o755),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        drop(mov);
+        TOP_OPENS.set(0);
+        let meta_changes =
+            change_set(&meta_only_dir, base.clone(), &ChangeOptions::default()).unwrap();
+        assert_eq!(meta_changes.len(), 1);
+        assert_eq!(meta_changes[0].status, Status::Modified);
+        assert_eq!(
+            meta_changes[0].old.as_ref().unwrap().hash,
+            meta_changes[0].new.as_ref().unwrap().hash
+        );
+        assert_eq!(
+            TOP_OPENS.get(),
+            0,
+            "metadata-only file must reuse lower hash without opening top"
+        );
+
+        // Verify exact vs strict vs loose and deterministic parallel output.
+        for (norm, algo) in [
+            (Normalize::Exact, Algorithm::Sha256),
+            (Normalize::Strict, Algorithm::Sha256),
+            (Normalize::Loose, Algorithm::Sha256),
+            (Normalize::Exact, Algorithm::Blake3),
+        ] {
+            let opts = ChangeOptions {
+                normalize: norm,
+                algo,
+                ..Default::default()
+            };
+            let run1 = change_set(&ov_dir, base.clone(), &opts).unwrap();
+            let run2 = change_set(&ov_dir, base.clone(), &opts).unwrap();
+            assert_eq!(run1.len(), 20);
+            assert_eq!(
+                canonical_hash(&run1, &opts).unwrap(),
+                canonical_hash(&run2, &opts).unwrap()
+            );
+            let paths: Vec<_> = run1.iter().map(|c| c.path.clone()).collect();
+            let mut sorted = paths.clone();
+            sorted.sort();
+            assert_eq!(paths, sorted, "parallel change_set output must stay sorted");
+        }
+
+        // Verify max_files limit still returns LimitExceeded under parallel execution.
+        let limited = ChangeOptions {
+            max_files: Some(3),
+            ..Default::default()
+        };
+        let err = change_set(&ov_dir, base, &limited).unwrap_err();
+        assert!(is_limit_error(&err), "expected LimitExceeded, got {err}");
     }
 }

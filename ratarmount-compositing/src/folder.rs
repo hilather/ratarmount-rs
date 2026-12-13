@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use ratarmount_core::{
     create_root_file_info, metadata_gid, metadata_mode, metadata_mtime_secs, metadata_uid,
-    normpath, CheapDirent, CheapSearchHit, FileInfo, ListModeResult, ListResult, MountSource,
+    normpath_cow, CheapDirent, CheapSearchHit, FileInfo, ListModeResult, ListResult, MountSource,
     UserData, S_IFDIR, S_IFLNK, S_IFMT,
 };
 use ratarmount_index::{locate_pattern_matches, DEFAULT_SEARCH_LIMIT};
@@ -29,7 +29,7 @@ impl FolderMountSource {
     }
 
     fn realpath(&self, path: &str) -> PathBuf {
-        let path = normpath(path);
+        let path = normpath_cow(path);
         if path == "/" {
             return self.root.clone();
         }
@@ -60,21 +60,6 @@ impl FolderMountSource {
         })
     }
 
-    /// True when `parent`'s canonical path stays under [`Self::root`].
-    ///
-    /// Checks the parent, not the final component: `open` follows a final
-    /// symlink today. Used so locate does not walk names that escaped via an
-    /// intermediate `..` / parent symlink.
-    fn parent_stays_under_root(&self, host_path: &Path) -> bool {
-        let Some(parent) = host_path.parent() else {
-            return false;
-        };
-        match fs::canonicalize(parent) {
-            Ok(canon) => canon.starts_with(&self.root),
-            Err(_) => false,
-        }
-    }
-
     /// Host-tree glob. `read_dir` + `symlink_metadata` on hits; never [`Self::list`].
     fn walk_search(
         &self,
@@ -97,6 +82,8 @@ impl FolderMountSource {
         if metadata_mode(&meta) & S_IFMT != S_IFDIR {
             return;
         }
+        // Check once per directory rather than re-canonicalizing `host_dir` for
+        // every child entry (`child_host.parent() == Some(host_dir)`).
         match fs::canonicalize(host_dir) {
             Ok(canon) if canon.starts_with(&self.root) => {}
             _ => return,
@@ -114,9 +101,6 @@ impl FolderMountSource {
                 continue;
             }
             let child_host = host_dir.join(&name);
-            if !self.parent_stays_under_root(&child_host) {
-                continue;
-            }
             let child_mount = if mount_dir == "/" {
                 format!("/{name}")
             } else {
@@ -147,15 +131,20 @@ impl FolderMountSource {
 
 impl MountSource for FolderMountSource {
     fn list(&self, path: &str) -> Option<ListResult> {
-        let real = self.realpath(path);
+        let norm = normpath_cow(path);
+        let real = if norm == "/" {
+            self.root.clone()
+        } else {
+            self.root.join(norm.trim_start_matches('/'))
+        };
         let rd = fs::read_dir(&real).ok()?;
         let mut map = std::collections::BTreeMap::new();
         for ent in rd.flatten() {
             let name = ent.file_name().to_string_lossy().into_owned();
-            let child_v = if normpath(path) == "/" {
+            let child_v = if norm == "/" {
                 format!("/{name}")
             } else {
-                format!("{}/{name}", normpath(path))
+                format!("{norm}/{name}")
             };
             if let Ok(fi) = Self::file_info_for(&ent.path(), &child_v) {
                 map.insert(name, fi);
@@ -191,11 +180,11 @@ impl MountSource for FolderMountSource {
     }
 
     fn lookup(&self, path: &str, _file_version: i32) -> Option<FileInfo> {
-        let path = normpath(path);
+        let path = normpath_cow(path);
         if path == "/" {
             return Some(create_root_file_info());
         }
-        let real = self.realpath(&path);
+        let real = self.root.join(path.trim_start_matches('/'));
         Self::file_info_for(&real, &path).ok()
     }
 

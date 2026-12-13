@@ -11875,6 +11875,7 @@ fn restore_pending_front_keeps_older_rows_ahead() {
         to: "/x".to_string(),
         mode: ratarmount_core::S_IFREG | 0o644,
         hides_from: true,
+        reset_to_xattrs: false,
         xattrs: BTreeMap::new(),
     }];
     let newer = PendingFilesOp::Rename {
@@ -11882,6 +11883,7 @@ fn restore_pending_front_keeps_older_rows_ahead() {
         to: "/y".to_string(),
         mode: ratarmount_core::S_IFREG | 0o644,
         hides_from: true,
+        reset_to_xattrs: false,
         xattrs: BTreeMap::new(),
     };
     let mut queued = vec![newer.clone()];
@@ -13024,7 +13026,11 @@ fn regression_328_overlay_only_create_unlink_write_no_rows() {
     assert_eq!(regression_328_rows(&ov, "/d/inner"), (0, 0, 0));
     ov.unlink("/d/inner").unwrap();
     ov.rmdir("/d").unwrap();
-    assert_eq!(regression_328_rows(&ov, "/d"), (0, 0, 1), "rmdir as before");
+    assert_eq!(
+        regression_328_rows(&ov, "/d"),
+        (0, 0, 0),
+        "rmdir leaves no orphan xattrs reset row"
+    );
     assert!(ov.lookup("/d", 0).is_none());
     // Symlinks keep their row.
     ov.create_symlink("/link", "target").unwrap();
@@ -13172,7 +13178,11 @@ fn regression_328_probe_error_queues_create_and_unlink() {
                 .open_overlay_fd_with_mode("/new", libc::O_CREAT | libc::O_RDWR, 0o751)
                 .unwrap();
             ov.close_overlay_fd(fd);
-            assert_eq!(ov.pending_row_count(), 2, "Present then ClearDeleted");
+            assert_eq!(
+                ov.pending_row_count(),
+                1,
+                "Present queued without redundant ClearDeleted"
+            );
         } else {
             ov.unlink("/gone").unwrap();
             assert_eq!(ov.pending_row_count(), 1, "Deleted must not be elided");
@@ -13186,7 +13196,7 @@ fn regression_328_probe_error_queues_create_and_unlink() {
         assert_eq!(ov.pending_row_count(), 0);
     }
     assert_eq!(regression_328_rows(&ov, "/new"), (1, 0, 0));
-    assert_eq!(regression_328_rows(&ov, "/gone"), (0, 0, 1));
+    assert_eq!(regression_328_rows(&ov, "/gone"), (0, 0, 0));
     assert_eq!(ov.lookup("/new", 0).unwrap().mode & 0o7777, 0o751);
     assert!(ov.lookup("/gone", 0).is_none());
     drop(ov);
@@ -14000,4 +14010,709 @@ fn regression_255_first_directory_survives_child_removal() {
         assert_eq!(read_member(&warm, "/keep"), keep);
         assert_eq!(read_member(&warm, "/tail"), tail);
     }
+}
+
+/// Regression: `open_overlay_fd_with_mode` must skip `ClearDeleted` when live
+/// with no pending rows, skip write-policy/CoW/ClearDeleted on `O_RDONLY` opens
+/// of existing overlay files, and reuse the created fd (even with mode 0o444).
+#[cfg(unix)]
+#[test]
+fn regression_open_overlay_fd_skips_clear_deleted_and_rdonly_no_write() {
+    use std::os::unix::io::FromRawFd;
+    let td = tempfile::tempdir().unwrap();
+    let ov_dir = td.path().join("ov");
+    let mut ov = WriteOverlay::new_for_tests(Arc::new(MemBase::with(&[])), &ov_dir).unwrap();
+    let rules = Arc::new(crate::ReadOnlyGlobs::new(["protected/**"]).unwrap());
+    ov.set_policy(Some(rules.clone()));
+
+    // Create a new file with mode 0o444 via O_WRONLY|O_CREAT: reusing the created fd
+    // must succeed and write bytes without failing on reopen with EACCES.
+    let fd = ov
+        .open_overlay_fd_with_mode("/ro-created", libc::O_WRONLY | libc::O_CREAT, 0o444)
+        .unwrap();
+    let file = unsafe { File::from_raw_fd(fd) };
+    ov.write_all_at(&file, "/ro-created", 0, b"written-once")
+        .unwrap();
+    ov.finish_owned_write_fd(file);
+    assert_eq!(
+        fs::read(ov_dir.join("ro-created")).unwrap(),
+        b"written-once"
+    );
+
+    // Pre-existing overlay file under a protected path: O_RDONLY open must skip
+    // write-policy checks and ClearDeleted (0 EROFS denials, 0 SQLite row writes).
+    fs::create_dir_all(ov_dir.join("protected")).unwrap();
+    fs::write(ov_dir.join("protected/item"), b"secret").unwrap();
+    let db_before = fs::read(ov_dir.join(HIDDEN_DB)).unwrap();
+    let rfd = ov
+        .open_overlay_fd("/protected/item", libc::O_RDONLY)
+        .unwrap();
+    let mut rfile = unsafe { File::from_raw_fd(rfd) };
+    let mut data = Vec::new();
+    rfile.read_to_end(&mut data).unwrap();
+    ov.finish_owned_write_fd(rfile);
+    assert_eq!(data, b"secret");
+    assert_eq!(rules.erofs_denied(), 0);
+    assert_eq!(fs::read(ov_dir.join(HIDDEN_DB)).unwrap(), db_before);
+
+    // Writing to an already-live overlay file must skip ClearDeleted SQLite TX.
+    let wfd = ov
+        .open_overlay_fd_with_mode("/live.txt", libc::O_RDWR | libc::O_CREAT, 0o644)
+        .unwrap();
+    ov.close_overlay_fd(wfd);
+    let db_after_create = fs::read(ov_dir.join(HIDDEN_DB)).unwrap();
+    let wfd2 = ov.open_overlay_fd("/live.txt", libc::O_RDWR).unwrap();
+    let f2 = unsafe { File::from_raw_fd(wfd2) };
+    ov.write_all_at(&f2, "/live.txt", 0, b"payload").unwrap();
+    ov.finish_owned_write_fd(f2);
+    assert_eq!(
+        fs::read(ov_dir.join(HIDDEN_DB)).unwrap(),
+        db_after_create,
+        "opening an already-live overlay file must not dirty SQLite with ClearDeleted"
+    );
+}
+
+/// Regression: in-memory `overlay_metadata` and `xattrs_cache` must stay 100%
+/// consistent across create, set_metadata, set_xattr, remove_xattr, rename,
+/// unlink, reset, and reopen recovery, and `get_xattr` must fast-return `None`
+/// for non-`user.*` keys on overlay-only files.
+#[cfg(unix)]
+#[test]
+fn regression_in_memory_metadata_and_xattrs_cache_consistency() {
+    let td = tempfile::tempdir().unwrap();
+    let ov_dir = td.path().join("ov");
+    let base: Arc<dyn MountSource> = Arc::new(MemBase::with(&[("/base.txt", b"base")]));
+    let ov = WriteOverlay::new_for_tests(base.clone(), &ov_dir).unwrap();
+
+    // Create + chmod + xattr on overlay-only file
+    let fd = ov.create_file("/a.txt", 0o644).unwrap();
+    ov.close_overlay_fd(fd);
+    ov.set_metadata(
+        "/a.txt",
+        &OverlayMetadata {
+            mode: Some(0o751),
+            mtime: Some(1234.0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    ov.set_xattr("/a.txt", "user.k1", b"v1", 0).unwrap();
+    ov.set_xattr("/a.txt", "user.k2", b"v2", 0).unwrap();
+    let fi_a = ov.lookup("/a.txt", 0).unwrap();
+    assert_eq!(fi_a.mode & 0o7777, 0o751);
+    assert_eq!(ov.get_xattr(&fi_a, "user.k1"), Some(b"v1".to_vec()));
+    assert_eq!(ov.get_xattr(&fi_a, "security.capability"), None);
+    ov.remove_xattr("/a.txt", "user.k2").unwrap();
+    assert_eq!(ov.get_xattr(&fi_a, "user.k2"), None);
+    assert_eq!(ov.list_xattr(&fi_a), vec!["user.k1".to_string()]);
+
+    // Rename transfers metadata and xattrs in memory too.
+    ov.rename("/a.txt", "/b.txt").unwrap();
+    assert!(ov.lookup("/a.txt", 0).is_none());
+    let fi_b = ov.lookup("/b.txt", 0).unwrap();
+    assert_eq!(fi_b.mode & 0o7777, 0o751);
+    assert_eq!(ov.get_xattr(&fi_b, "user.k1"), Some(b"v1".to_vec()));
+
+    // Metadata-only override on base file works through lookup, list, list_dirents.
+    ov.set_metadata(
+        "/base.txt",
+        &OverlayMetadata {
+            mode: Some(0o700),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let fi_base = ov.lookup("/base.txt", 0).unwrap();
+    assert_eq!(fi_base.mode & 0o7777, 0o700);
+    assert_eq!(ov.get_xattr(&fi_base, "security.capability"), None);
+    let dents = ov.list_dirents("/").unwrap();
+    let base_dent = dents.iter().find(|d| d.name == "base.txt").unwrap();
+    assert_eq!(base_dent.mode & 0o7777, 0o700);
+
+    // Reopen recovers exact same metadata and xattrs from SQLite into caches.
+    drop(ov);
+    let reopened = WriteOverlay::new_for_tests(base, &ov_dir).unwrap();
+    let fi_b2 = reopened.lookup("/b.txt", 0).unwrap();
+    assert_eq!(fi_b2.mode & 0o7777, 0o751);
+    assert_eq!(reopened.get_xattr(&fi_b2, "user.k1"), Some(b"v1".to_vec()));
+    assert_eq!(
+        reopened.lookup("/base.txt", 0).unwrap().mode & 0o7777,
+        0o700
+    );
+
+    // Unlink clears caches; reset clears all remaining caches.
+    reopened.unlink("/b.txt").unwrap();
+    assert!(reopened.metadata_for_path("/b.txt").is_none());
+    reopened.reset_overlay_contents().unwrap();
+    assert!(reopened.metadata_for_path("/base.txt").is_none());
+    assert_eq!(
+        reopened.lookup("/base.txt", 0).unwrap().mode & 0o7777,
+        0o644
+    );
+}
+
+/// Regression (Profile A2): create/unlink loops on overlay-only files must not
+/// grow the `xattrs` table with unnecessary `('', NULL)` reset rows, while
+/// unlinking a base file with xattrs still masks inherited base xattrs.
+#[cfg(unix)]
+#[test]
+fn regression_profile_a2_create_delete_loop_no_xattrs_growth() {
+    struct XattrBase(MemBase);
+    impl MountSource for XattrBase {
+        fn list(&self, p: &str) -> Option<ListResult> {
+            self.0.list(p)
+        }
+        fn lookup(&self, p: &str, v: i32) -> Option<FileInfo> {
+            self.0.lookup(p, v)
+        }
+        fn open(&self, fi: &FileInfo, b: i32) -> io::Result<Box<dyn ratarmount_core::ArchiveRead>> {
+            self.0.open(fi, b)
+        }
+        fn is_immutable(&self) -> bool {
+            true
+        }
+        fn list_xattr(&self, fi: &FileInfo) -> Vec<String> {
+            if fi
+                .userdata
+                .iter()
+                .any(|u| matches!(u, UserData::Other(s) if s == "/with_xattr"))
+            {
+                vec!["user.orig".into()]
+            } else {
+                Vec::new()
+            }
+        }
+        fn get_xattr(&self, fi: &FileInfo, key: &str) -> Option<Vec<u8>> {
+            if key == "user.orig"
+                && fi
+                    .userdata
+                    .iter()
+                    .any(|u| matches!(u, UserData::Other(s) if s == "/with_xattr"))
+            {
+                Some(b"old".to_vec())
+            } else {
+                None
+            }
+        }
+    }
+
+    let td = tempfile::tempdir().unwrap();
+    let ov_dir = td.path().join("ov");
+    let base: Arc<dyn MountSource> = Arc::new(XattrBase(MemBase::with(&[
+        ("/with_xattr", b"base"),
+        ("/plain_base", b"plain"),
+    ])));
+    let ov = WriteOverlay::new_for_tests(base, &ov_dir).unwrap();
+
+    for i in 0..50 {
+        let p = format!("/tmp_{i}.o");
+        let fd = ov.create_file(&p, 0o644).unwrap();
+        ov.close_overlay_fd(fd);
+        ov.unlink(&p).unwrap();
+    }
+    ov.unlink("/plain_base").unwrap();
+    let xattr_rows: i64 = ov
+        .db
+        .lock()
+        .unwrap()
+        .query_row("SELECT count(*) FROM xattrs", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        xattr_rows, 0,
+        "create/delete loop and no-xattr base unlink must not insert reset rows into xattrs"
+    );
+
+    // Deleting a base file WITH xattrs MUST insert the reset row so recreating it
+    // does not inherit `user.orig`.
+    ov.unlink("/with_xattr").unwrap();
+    let fd = ov.create_file("/with_xattr", 0o644).unwrap();
+    ov.close_overlay_fd(fd);
+    let fi = ov.lookup("/with_xattr", 0).unwrap();
+    assert_eq!(ov.get_xattr(&fi, "user.orig"), None);
+    assert!(ov.list_xattr(&fi).is_empty());
+}
+
+/// Regression: `write_at` with read-only globs skips write accounting without
+/// bypassing glob protection, while `CompositeOverlayPolicy` with `OverlayQuota`
+/// still enforces both byte quota and read-only rules without double denials.
+#[cfg(unix)]
+#[test]
+fn regression_write_at_policy_no_accounting_and_quota_enforced() {
+    use std::os::unix::io::FromRawFd;
+    let td = tempfile::tempdir().unwrap();
+
+    // 1) ReadOnlyGlobs alone: needs_write_accounting() == false.
+    let ro_dir = td.path().join("ro");
+    let mut ov_ro = WriteOverlay::new_for_tests(Arc::new(MemBase::with(&[])), &ro_dir).unwrap();
+    let rules = Arc::new(crate::ReadOnlyGlobs::new(["protected/**"]).unwrap());
+    assert!(!rules.needs_write_accounting());
+    ov_ro.set_policy(Some(rules.clone()));
+
+    let fd = ov_ro.create_file("/ok.txt", 0o644).unwrap();
+    let file = unsafe { File::from_raw_fd(fd) };
+    assert_eq!(ov_ro.write_at(&file, "/ok.txt", 0, b"hello").unwrap(), 5);
+    let err = ov_ro
+        .write_at(&file, "/protected/x", 0, b"nope")
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::ReadOnlyFilesystem);
+    assert_eq!(rules.erofs_denied(), 1);
+    ov_ro.finish_owned_write_fd(file);
+
+    // 2) CompositeOverlayPolicy([ReadOnlyGlobs, OverlayQuota]): needs_write_accounting() == true.
+    let comp_dir = td.path().join("comp");
+    let mut ov_comp = WriteOverlay::new_for_tests(Arc::new(MemBase::with(&[])), &comp_dir).unwrap();
+    let rules2 = Arc::new(crate::ReadOnlyGlobs::new(["protected/**"]).unwrap());
+    let quota = Arc::new(crate::OverlayQuota::new(&comp_dir, Some(10), Some(2)).unwrap());
+    let composite = Arc::new(crate::CompositeOverlayPolicy(vec![
+        rules2.clone(),
+        quota.clone(),
+    ]));
+    assert!(composite.needs_write_accounting());
+    ov_comp.set_policy(Some(composite));
+
+    let fd = ov_comp.create_file("/data.txt", 0o644).unwrap();
+    let file = unsafe { File::from_raw_fd(fd) };
+    assert_eq!(
+        ov_comp.write_at(&file, "/data.txt", 0, b"123456").unwrap(),
+        6
+    );
+    assert_eq!(quota.usage().bytes, 6);
+    // Exceeding byte quota fails with QuotaExceeded.
+    let qerr = ov_comp
+        .write_at(&file, "/data.txt", 6, b"12345")
+        .unwrap_err();
+    assert_eq!(qerr.kind(), io::ErrorKind::QuotaExceeded);
+    // Protected path fails with ReadOnlyFilesystem and increments denial counter ONCE.
+    let perr = ov_comp
+        .write_at(&file, "/protected/x", 0, b"a")
+        .unwrap_err();
+    assert_eq!(perr.kind(), io::ErrorKind::ReadOnlyFilesystem);
+    assert_eq!(rules2.erofs_denied(), 1);
+    ov_comp.finish_owned_write_fd(file);
+}
+
+/// Regression: unpoliced `open_overlay_fd(..., O_TRUNC)` on a base file must
+/// honor the truncate hint and copy 0 bytes instead of reading the whole member.
+#[cfg(unix)]
+#[test]
+fn regression_cow_unpoliced_o_trunc_zero_copy() {
+    struct CountingOpenBase {
+        inner: MemBase,
+        opens: AtomicU64,
+    }
+    impl MountSource for CountingOpenBase {
+        fn list(&self, p: &str) -> Option<ListResult> {
+            self.inner.list(p)
+        }
+        fn lookup(&self, p: &str, v: i32) -> Option<FileInfo> {
+            self.inner.lookup(p, v)
+        }
+        fn open(&self, fi: &FileInfo, b: i32) -> io::Result<Box<dyn ratarmount_core::ArchiveRead>> {
+            self.opens.fetch_add(1, Ordering::SeqCst);
+            self.inner.open(fi, b)
+        }
+        fn is_immutable(&self) -> bool {
+            true
+        }
+    }
+
+    let td = tempfile::tempdir().unwrap();
+    let ov_dir = td.path().join("ov");
+    let big = vec![b'x'; 128 * 1024];
+    let base = Arc::new(CountingOpenBase {
+        inner: MemBase::with(&[("/big.bin", &big)]),
+        opens: AtomicU64::new(0),
+    });
+    let ov = WriteOverlay::new_for_tests(base.clone(), &ov_dir).unwrap();
+    let fd = ov
+        .open_overlay_fd("/big.bin", libc::O_WRONLY | libc::O_TRUNC)
+        .unwrap();
+    ov.close_overlay_fd(fd);
+    assert_eq!(
+        base.opens.load(Ordering::SeqCst),
+        0,
+        "unpoliced O_TRUNC CoW must not open or copy base payload bytes"
+    );
+    assert_eq!(fs::read(ov_dir.join("big.bin")).unwrap(), b"");
+}
+
+/// Regression: relaxed durability CoW skips `sync_all` while preserving
+/// staging-file + atomic `persist_noclobber` SIGKILL crash safety (#126).
+#[cfg(unix)]
+#[test]
+fn regression_cow_relaxed_keeps_sigkill_staging_safety() {
+    let td = tempfile::tempdir().unwrap();
+    let ov_dir = td.path().join("ov");
+    let base = Arc::new(MemBase::with(&[("/item.txt", b"complete-payload")]));
+    let ov = WriteOverlay::new_for_tests(base, &ov_dir).unwrap();
+    ov.set_durability(crate::OverlayDurability::Relaxed)
+        .unwrap();
+
+    let saw_staging_without_final = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&saw_staging_without_final);
+    let check_dir = ov_dir.clone();
+    *ov.cow_before_persist_hook.lock().unwrap() = Some(Box::new(move || {
+        let final_absent = !check_dir.join("item.txt").exists();
+        let has_staging = fs::read_dir(&check_dir).unwrap().flatten().any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(COW_STAGING_PREFIX)
+        });
+        flag.store(final_absent && has_staging, Ordering::SeqCst);
+    }));
+    ov.ensure_modifiable("/item.txt").unwrap();
+    assert!(
+        saw_staging_without_final.load(Ordering::SeqCst),
+        "relaxed CoW must still stage into COW_STAGING_PREFIX before atomic rename"
+    );
+    assert_eq!(
+        fs::read(ov_dir.join("item.txt")).unwrap(),
+        b"complete-payload"
+    );
+}
+
+/// Regression: `rmdir` using cheap `has_any_child` must refuse non-empty dirs
+/// from either base or overlay and allow removal once emptied.
+#[cfg(unix)]
+#[test]
+fn regression_rmdir_has_any_child_matches_union_view() {
+    let td = tempfile::tempdir().unwrap();
+    let base_dir = td.path().join("base");
+    fs::create_dir_all(base_dir.join("dir")).unwrap();
+    fs::write(base_dir.join("dir/base_file"), b"hello").unwrap();
+    let ov_dir = td.path().join("ov");
+    let base: Arc<dyn MountSource> = Arc::new(crate::FolderMountSource::new(&base_dir).unwrap());
+    let ov = WriteOverlay::new_for_tests(base, &ov_dir).unwrap();
+
+    // Base child blocks rmdir.
+    let err = ov.rmdir("/dir").unwrap_err();
+    assert!(
+        matches!(&err, OverlayError::Io(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty),
+        "expected DirectoryNotEmpty, got {err}"
+    );
+    // Add overlay child, unlink base child -> overlay child still blocks rmdir.
+    let fd = ov.create_file("/dir/ov_file", 0o644).unwrap();
+    ov.close_overlay_fd(fd);
+    ov.unlink("/dir/base_file").unwrap();
+    let err = ov.rmdir("/dir").unwrap_err();
+    assert!(
+        matches!(&err, OverlayError::Io(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty),
+        "expected DirectoryNotEmpty, got {err}"
+    );
+    // Unlink overlay child -> now empty and rmdir succeeds.
+    ov.unlink("/dir/ov_file").unwrap();
+    ov.rmdir("/dir").unwrap();
+    assert!(ov.lookup("/dir", 0).is_none());
+}
+
+/// Regression: concurrent `WriteOverlay` mutations (`create_file`, `unlink`,
+/// `rename`, `set_metadata`, `set_xattr`, `remove_xattr`, `open_overlay_fd`)
+/// must update in-memory caches in the exact SQLite commit order under
+/// `pending_rows -> db -> caches`, with zero cache-vs-DB divergence.
+#[cfg(unix)]
+#[test]
+fn regression_concurrent_cache_matches_sqlite() {
+    let td = tempfile::tempdir().unwrap();
+    let base_dir = td.path().join("base");
+    let ov_dir = td.path().join("ov");
+    fs::create_dir(&base_dir).unwrap();
+    for i in 0..8 {
+        fs::write(base_dir.join(format!("base{i}")), format!("base-data-{i}")).unwrap();
+    }
+    let base: Arc<dyn MountSource> = Arc::new(crate::FolderMountSource::new(&base_dir).unwrap());
+    let ov = Arc::new(WriteOverlay::new_for_tests(base.clone(), &ov_dir).unwrap());
+
+    std::thread::scope(|scope| {
+        for tid in 0..4usize {
+            let ov = Arc::clone(&ov);
+            scope.spawn(move || {
+                for step in 0..40usize {
+                    let b_idx = (tid * 7 + step) % 8;
+                    let o_idx = (tid * 5 + step * 3) % 8;
+                    let b_path = format!("/base{b_idx}");
+                    let o_path = format!("/ov{o_idx}");
+                    let o_dst = format!("/ov{}", (o_idx + 1) % 8);
+                    match (tid + step) % 7 {
+                        0 => {
+                            if let Ok(fd) = ov.create_file(&o_path, 0o644) {
+                                ov.close_overlay_fd(fd);
+                            }
+                        }
+                        1 => {
+                            let _ = ov.unlink(&b_path);
+                        }
+                        2 => {
+                            let _ = ov.unlink(&o_path);
+                        }
+                        3 => {
+                            let _ = ov.rename(&o_path, &o_dst);
+                        }
+                        4 => {
+                            let mode = if step % 2 == 0 { 0o600 } else { 0o644 };
+                            let _ = ov.set_metadata(
+                                &b_path,
+                                &OverlayMetadata {
+                                    mode: Some(mode),
+                                    mtime: Some(1_700_000_000.0 + step as f64),
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                        5 => {
+                            if step % 3 == 0 {
+                                let _ = ov.remove_xattr(&b_path, "user.tag");
+                            } else {
+                                let val = format!("t{tid}-s{step}");
+                                let _ = ov.set_xattr(&b_path, "user.tag", val.as_bytes(), 0);
+                            }
+                        }
+                        _ => {
+                            if let Ok(fd) =
+                                ov.open_overlay_fd(&b_path, libc::O_RDWR | libc::O_CREAT)
+                            {
+                                ov.close_overlay_fd(fd);
+                            }
+                            if let Ok(fd) = ov.open_overlay_fd(&o_path, libc::O_RDONLY) {
+                                ov.close_overlay_fd(fd);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    // Verify in-memory caches match SQLite row-for-row.
+    let (db_tombstones, db_meta, db_xattrs) = {
+        let db = ov.db.lock().unwrap();
+        (
+            tombstone_set_from_conn(&db).unwrap(),
+            overlay_metadata_from_conn(&db).unwrap(),
+            xattrs_cache_from_conn(&db).unwrap(),
+        )
+    };
+    assert_eq!(ov.load_tombstone_paths(), db_tombstones);
+    type MetaTuple = (
+        Option<u32>,
+        Option<u32>,
+        Option<u32>,
+        Option<f64>,
+        Option<f64>,
+    );
+    let normalize_meta = |m: &HashMap<String, OverlayMetadata>| -> BTreeMap<String, MetaTuple> {
+        let mut out = BTreeMap::new();
+        for (k, v) in m {
+            out.insert(k.clone(), (v.mode, v.uid, v.gid, v.atime, v.mtime));
+        }
+        out
+    };
+    assert_eq!(
+        normalize_meta(&ov.overlay_metadata.read().unwrap()),
+        normalize_meta(&db_meta)
+    );
+    assert_eq!(*ov.xattrs_cache.read().unwrap(), db_xattrs);
+
+    // Reopen fresh WriteOverlay and verify identical visible state across all paths.
+    let mut mem_snapshot = Vec::new();
+    for i in 0..8 {
+        for p in [format!("/base{i}"), format!("/ov{i}")] {
+            mem_snapshot.push((
+                p.clone(),
+                ov.is_deleted(&p),
+                ov.lookup(&p, 0).map(|fi| (fi.mode, fi.size, fi.mtime)),
+                ov.xattrs_for_path(&p).ok(),
+            ));
+        }
+    }
+    drop(ov);
+
+    let reopened = WriteOverlay::new_for_tests(base, &ov_dir).unwrap();
+    for (p, del, info, xattrs) in mem_snapshot {
+        assert_eq!(reopened.is_deleted(&p), del, "tombstone mismatch on {p}");
+        assert_eq!(
+            reopened
+                .lookup(&p, 0)
+                .map(|fi| (fi.mode, fi.size, fi.mtime)),
+            info,
+            "lookup mismatch on {p}"
+        );
+        assert_eq!(
+            reopened.xattrs_for_path(&p).ok(),
+            xattrs,
+            "xattr mismatch on {p}"
+        );
+    }
+}
+
+/// Regression: `clear_deleted_if_needed` with non-empty `pending_rows` must
+/// either replay or queue `ClearDeleted` behind pending ops under `pending_rows`,
+/// and `O_RDONLY` must refuse a tombstoned path even if a lingering host file exists.
+#[cfg(unix)]
+#[test]
+fn regression_clear_deleted_with_nonempty_pending_rows() {
+    let td = tempfile::tempdir().unwrap();
+    let ov_dir = td.path().join("ov");
+    let base = Arc::new(MemBase::with(&[
+        ("/a.txt", b"alpha"),
+        ("/b.txt", b"beta"),
+        ("/lingering.txt", b"stale"),
+    ]));
+    let ov = WriteOverlay::new_for_tests(base, &ov_dir).unwrap();
+
+    // Case 1: pending Deleted on /a.txt + replay failure -> ClearDeleted queued behind it.
+    ov.set_rename_tx_failures(1);
+    ov.unlink("/a.txt").unwrap();
+    assert_eq!(ov.pending_row_count(), 1);
+    assert!(ov.is_deleted("/a.txt"));
+
+    // Replay attempts will fail; clear_deleted_if_needed must queue ClearDeleted behind Deleted.
+    ov.set_rename_tx_failures(RENAME_TX_ATTEMPTS as u64 + 2);
+    ov.clear_deleted_if_needed("/a.txt").unwrap();
+    assert_eq!(ov.pending_row_count(), 2);
+    assert!(!ov.is_deleted("/a.txt"));
+
+    // Once DB recovers, replaying both ops in order leaves /a.txt live (deleted = 0).
+    ov.set_rename_tx_failures(0);
+    ov.replay_pending_rows().unwrap();
+    assert_eq!(ov.pending_row_count(), 0);
+    assert_eq!(ov.files_deleted_flag("/a.txt").unwrap(), Some(0));
+    assert!(!ov.is_deleted("/a.txt"));
+
+    // Case 2: pending Deleted on /b.txt + replay succeeds -> ClearDeleted commits cleanly.
+    ov.set_rename_tx_failures(1);
+    ov.unlink("/b.txt").unwrap();
+    assert_eq!(ov.pending_row_count(), 1);
+    assert!(ov.is_deleted("/b.txt"));
+    ov.set_rename_tx_failures(0);
+    ov.clear_deleted_if_needed("/b.txt").unwrap();
+    assert_eq!(ov.pending_row_count(), 0);
+    assert_eq!(ov.files_deleted_flag("/b.txt").unwrap(), Some(0));
+    assert!(!ov.is_deleted("/b.txt"));
+
+    // Case 3: tombstoned path with a lingering host file must still fail O_RDONLY with ENOENT.
+    ov.unlink("/lingering.txt").unwrap();
+    assert!(ov.is_deleted("/lingering.txt"));
+    fs::write(ov_dir.join("lingering.txt"), b"planted-lingering").unwrap();
+    let err = ov
+        .open_overlay_fd("/lingering.txt", libc::O_RDONLY)
+        .unwrap_err();
+    assert!(
+        matches!(&err, OverlayError::Io(e) if e.kind() == io::ErrorKind::NotFound),
+        "expected NotFound for tombstoned O_RDONLY, got {err}"
+    );
+}
+
+/// Regression: CoW `backing_extent` fast path must honor `truncate < fi.size`
+/// and `truncate > fi.size`, and must reject a growing mutable base file
+/// (`ext.len > fi.size`) with `cow_length_mismatch` instead of silently truncating.
+#[cfg(unix)]
+#[test]
+fn regression_cow_backing_extent_truncate_and_growing_base() {
+    struct GrowingBase {
+        inner: crate::FolderMountSource,
+        reported_size: u64,
+    }
+    impl MountSource for GrowingBase {
+        fn list(&self, path: &str) -> Option<ListResult> {
+            self.inner.list(path)
+        }
+        fn list_mode(&self, path: &str) -> Option<ListModeResult> {
+            self.inner.list_mode(path)
+        }
+        fn lookup(&self, path: &str, file_version: i32) -> Option<FileInfo> {
+            let mut fi = self.inner.lookup(path, file_version)?;
+            if fi.mode & ratarmount_core::S_IFMT == ratarmount_core::S_IFREG {
+                fi.size = self.reported_size;
+            }
+            Some(fi)
+        }
+        fn open(
+            &self,
+            fi: &FileInfo,
+            buffering: i32,
+        ) -> io::Result<Box<dyn ratarmount_core::ArchiveRead>> {
+            self.inner.open(fi, buffering)
+        }
+        fn versions(&self, path: &str) -> u32 {
+            self.inner.versions(path)
+        }
+        fn is_immutable(&self) -> bool {
+            false
+        }
+        fn supports_backing_extents(&self) -> bool {
+            self.inner.supports_backing_extents()
+        }
+        fn backing_extent(&self, fi: &FileInfo) -> Option<BackingExtent> {
+            self.inner.backing_extent(fi)
+        }
+    }
+
+    let td = tempfile::tempdir().unwrap();
+    let base_dir = td.path().join("base");
+    fs::create_dir(&base_dir).unwrap();
+    let payload: Vec<u8> = (0..1024).map(|i| (i % 251) as u8).collect();
+    fs::write(base_dir.join("file.bin"), &payload).unwrap();
+    let folder_base: Arc<dyn MountSource> =
+        Arc::new(crate::FolderMountSource::new(&base_dir).unwrap());
+
+    // 1. Truncate strictly below fi.size copies prefix via backing_extent.
+    let ov_shrink =
+        WriteOverlay::new_for_tests(folder_base.clone(), td.path().join("ov_shrink")).unwrap();
+    ov_shrink.truncate("/file.bin", 100).unwrap();
+    assert_eq!(
+        fs::read(td.path().join("ov_shrink/file.bin")).unwrap(),
+        &payload[..100]
+    );
+
+    // 2. Truncate above fi.size copies exact fi.size via backing_extent and zero-extends.
+    let ov_extend = WriteOverlay::new_for_tests(folder_base, td.path().join("ov_extend")).unwrap();
+    ov_extend.truncate("/file.bin", 1500).unwrap();
+    let extended = fs::read(td.path().join("ov_extend/file.bin")).unwrap();
+    assert_eq!(extended.len(), 1500);
+    assert_eq!(&extended[..1024], &payload[..]);
+    assert!(extended[1024..].iter().all(|&b| b == 0));
+
+    // 3. Growing mutable base (lookup reports 512, actual backing_extent & file are 1024):
+    //    both unpoliced and policed CoW must reject with cow_length_mismatch instead of
+    //    silently truncating to 512.
+    let growing: Arc<dyn MountSource> = Arc::new(GrowingBase {
+        inner: crate::FolderMountSource::new(&base_dir).unwrap(),
+        reported_size: 512,
+    });
+    let ov_unpoliced_dir = td.path().join("ov_growing_unpoliced");
+    let ov_unpoliced = WriteOverlay::new_for_tests(growing.clone(), &ov_unpoliced_dir).unwrap();
+    let err = ov_unpoliced.ensure_modifiable("/file.bin").unwrap_err();
+    assert!(
+        err.to_string().contains("copy-on-write"),
+        "expected cow_length_mismatch error, got {err}"
+    );
+    assert!(!ov_unpoliced_dir.join("file.bin").exists());
+
+    // Extending above stale fi.size also rejects growing base.
+    let err = ov_unpoliced.truncate("/file.bin", 1500).unwrap_err();
+    assert!(
+        err.to_string().contains("copy-on-write"),
+        "expected cow_length_mismatch on extending truncate, got {err}"
+    );
+    assert!(!ov_unpoliced_dir.join("file.bin").exists());
+
+    // Truncating strictly below stale fi.size succeeds with exact prefix.
+    ov_unpoliced.truncate("/file.bin", 200).unwrap();
+    assert_eq!(
+        fs::read(ov_unpoliced_dir.join("file.bin")).unwrap(),
+        &payload[..200]
+    );
+
+    // Policed (`copy_with_reservation`) also rejects growing mutable base.
+    let ov_policed_dir = td.path().join("ov_growing_policed");
+    let mut ov_policed = WriteOverlay::new_for_tests(growing, &ov_policed_dir).unwrap();
+    let quota =
+        Arc::new(crate::OverlayQuota::new(&ov_policed_dir, Some(1024 * 1024), Some(100)).unwrap());
+    ov_policed.set_policy(Some(quota));
+    let err = ov_policed.ensure_modifiable("/file.bin").unwrap_err();
+    assert!(
+        err.to_string().contains("copy-on-write"),
+        "expected cow_length_mismatch in copy_with_reservation, got {err}"
+    );
+    assert!(!ov_policed_dir.join("file.bin").exists());
 }
