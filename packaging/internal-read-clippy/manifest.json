@@ -2208,34 +2208,6 @@
       "rule_reason": "inventory-op:File::open"
     },
     {
-      "configured_path": "std::fs::File::open",
-      "item": "<ratarmount_compress::zstd_seek::ZstdBackend>::open_compressed",
-      "leaf_digest": "d43ec1421262847fe976545312786ad7ca65da9f803bd87be7bc3bc1b8d46e97",
-      "lint": "clippy::disallowed_methods",
-      "metadata": {
-        "category": "factory-and-format-readers",
-        "creation": {
-          "basis": "Existing input, admitted descriptor, or descriptor handoff; this baseline site creates no pathname.",
-          "policy": "none"
-        },
-        "disposition": "residual",
-        "family": "factory-and-format-readers",
-        "id": "IR-B0274-M01",
-        "issue": "#196",
-        "item": "<ratarmount_compress::zstd_seek::ZstdBackend>::open_compressed",
-        "reason": "zstd backend reader of a mounted base; broader backend migration is excluded"
-      },
-      "multiplicity": 1,
-      "native_observed": true,
-      "profiles": [
-        "all-features",
-        "default"
-      ],
-      "reason": "internal-read:v1 {\"id\":\"IR-B0274-M01\",\"item\":\"<ratarmount_compress::zstd_seek::ZstdBackend>::open_compressed\",\"disposition\":\"residual\",\"reason\":\"zstd backend reader of a mounted base; broader backend migration is excluded\",\"family\":\"factory-and-format-readers\",\"issue\":\"#196\",\"category\":\"factory-and-format-readers\",\"creation\":{\"policy\":\"none\",\"basis\":\"Existing input, admitted descriptor, or descriptor handoff; this baseline site creates no pathname.\"}}",
-      "resolved": "<std::fs::File>::open",
-      "rule_reason": "inventory-op:File::open"
-    },
-    {
       "configured_path": "tempfile::tempfile",
       "item": "<ratarmount_compress::zstd_seek::ZstdFrameReader>::ensure_frame",
       "leaf_digest": "7287190de9e98a12d3c1f47ffb7c46f283b868198bb1e4769726260b438ade28",
@@ -2261,34 +2233,6 @@
       "reason": "internal-read:v1 {\"id\":\"IR-B0276-M01\",\"item\":\"<ratarmount_compress::zstd_seek::ZstdFrameReader>::ensure_frame\",\"disposition\":\"output-owner\",\"mode_policy\":\"unchanged-from-e6ca64e\",\"category\":\"output-owner\",\"reason\":\"Preserve this reviewed output acquisition and its existing permissions.\",\"creation\":{\"policy\":\"unchanged-from-e6ca64e\",\"basis\":\"Retain the individually reviewed baseline creation and permission policy at this site.\"}}",
       "resolved": "tempfile::file::tempfile",
       "rule_reason": "inventory-op:tempfile"
-    },
-    {
-      "configured_path": "std::fs::File::open",
-      "item": "<ratarmount_compress::zstd_seek::ZstdFrameReader>::prefetch",
-      "leaf_digest": "0d6d66407596d0643998660ae7d5193f734f5e0b1bbbb45163d09c9287a6f5c0",
-      "lint": "clippy::disallowed_methods",
-      "metadata": {
-        "category": "factory-and-format-readers",
-        "creation": {
-          "basis": "Existing input, admitted descriptor, or descriptor handoff; this baseline site creates no pathname.",
-          "policy": "none"
-        },
-        "disposition": "residual",
-        "family": "factory-and-format-readers",
-        "id": "IR-B0275-M01",
-        "issue": "#196",
-        "item": "<ratarmount_compress::zstd_seek::ZstdFrameReader>::prefetch",
-        "reason": "archive/format backend or probe reader of a mounted base; broader backend migration is excluded and SQLAR's own probes do not protect earlier probes"
-      },
-      "multiplicity": 1,
-      "native_observed": true,
-      "profiles": [
-        "all-features",
-        "default"
-      ],
-      "reason": "internal-read:v1 {\"id\":\"IR-B0275-M01\",\"item\":\"<ratarmount_compress::zstd_seek::ZstdFrameReader>::prefetch\",\"disposition\":\"residual\",\"reason\":\"archive/format backend or probe reader of a mounted base; broader backend migration is excluded and SQLAR's own probes do not protect earlier probes\",\"family\":\"factory-and-format-readers\",\"issue\":\"#196\",\"category\":\"factory-and-format-readers\",\"creation\":{\"policy\":\"none\",\"basis\":\"Existing input, admitted descriptor, or descriptor handoff; this baseline site creates no pathname.\"}}",
-      "resolved": "<std::fs::File>::open",
-      "rule_reason": "inventory-op:File::open"
     },
     {
       "configured_path": "std::fs::read",

@@ -17,10 +17,10 @@
 //! pair is an EOF sentinel (totals). Import skips seek-table / multi-frame rescan.
 //! Export via [`export_zstd_blocks`] / [`SeekableZstd::zstd_blocks`].
 //!
-//! **Density:** the live map is a sealed `Vec<FrameInfo>` (parallel offset/size
-//! fields, no per-frame `HashMap`). `Vec<(u64, u64)>` exists only at the
-//! import/export API to match Python/SQLite `zstdblocks`; it is converted into
-//! `FrameInfo` rows on open and is not the hot-path store.
+//! **Density:** the live map is a sealed `Arc<[FrameInfo]>` (parallel offset/size
+//! fields, no per-frame `HashMap`), shared O(1) across readers. `Vec<(u64, u64)>`
+//! exists only at the import/export API to match Python/SQLite `zstdblocks`; it
+//! is converted into `FrameInfo` rows on open and is not the hot-path store.
 //!
 //! Thread hint (`open_seekable_zstd_with_threads` / Python `-P` zstd backend):
 //! * Multi-frame maps keep **per-frame** random access; frames are independent, so
@@ -31,17 +31,18 @@
 //!   parallel **decode** is implemented here instead).
 //!
 //! Open paths:
-//! * **Path-based** — reopen independent FDs per reader (`File::open`).
+//! * **Path-based** — open the file once into a shared `Arc<File>` and use
+//!   positional reads (`pread` / `seek_read`) across readers and decode-ahead workers.
 //! * **Reader-based** — any `Read + Seek + Send` (e.g. HTTP Range / in-memory
 //!   `Cursor`); shared under a mutex so random Range reads drive frame decode.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
-    mpsc, Arc, Mutex,
+    mpsc, Arc, Condvar, Mutex,
 };
 
 #[path = "zstd_decode_ahead.rs"]
@@ -382,6 +383,7 @@ fn scan_zstd_frames_walk<R: Read + Seek>(reader: &mut R) -> Result<ZstdFrameMap>
     let mut pos = 0u64;
     let mut uncomp = 0u64;
     let mut seek_table = None;
+    let mut scratch = Vec::new();
 
     while pos + 4 <= file_len {
         reader.seek(SeekFrom::Start(pos))?;
@@ -424,7 +426,10 @@ fn scan_zstd_frames_walk<R: Read + Seek>(reader: &mut R) -> Result<ZstdFrameMap>
             break;
         }
 
-        let (comp, frame_uncomp) = measure_frame_at(reader, pos, file_len)?;
+        let (comp, frame_uncomp) = measure_frame_at(reader, pos, file_len, &mut scratch)?;
+        if scratch.capacity() > SCAN_FRAME_WINDOW_START * 4 {
+            scratch = Vec::new();
+        }
         frames.push(ZstdFrameInfo {
             compressed_offset: pos,
             uncompressed_offset: uncomp,
@@ -443,11 +448,17 @@ fn scan_zstd_frames_walk<R: Read + Seek>(reader: &mut R) -> Result<ZstdFrameMap>
 
 /// Compressed + uncompressed size of the frame at `pos`.
 ///
-/// Grows a buffer from 256 KiB (double, no 64 MiB cap) until
-/// `find_frame_compressed_size` succeeds. Uncompressed size uses
-/// [`measure_frame_slice`] on that buffer — never a live file decoder
-/// (the Rust zstd decoder over-reads past the frame end).
-fn measure_frame_at<R: Read + Seek>(reader: &mut R, pos: u64, file_len: u64) -> Result<(u64, u64)> {
+/// Incrementally grows a buffer from 256 KiB (doubling, no 64 MiB cap) without
+/// re-reading already-buffered bytes until `find_frame_compressed_size` succeeds.
+/// Uncompressed size uses [`measure_frame_with_comp_size`] on that exact frame
+/// slice — never a live file decoder (the Rust zstd decoder over-reads past the
+/// frame end).
+fn measure_frame_at<R: Read + Seek>(
+    reader: &mut R,
+    pos: u64,
+    file_len: u64,
+    buf: &mut Vec<u8>,
+) -> Result<(u64, u64)> {
     let remaining = file_len.saturating_sub(pos);
     if remaining == 0 {
         return Err(CompressError::Msg(
@@ -455,23 +466,29 @@ fn measure_frame_at<R: Read + Seek>(reader: &mut R, pos: u64, file_len: u64) -> 
         ));
     }
     let mut window = SCAN_FRAME_WINDOW_START;
+    let mut have = 0usize;
+    reader.seek(SeekFrom::Start(pos))?;
     loop {
-        let to_read = window.min(remaining as usize);
-        reader.seek(SeekFrom::Start(pos))?;
-        let mut buf = vec![0u8; to_read];
-        reader.read_exact(&mut buf).map_err(|e| {
-            if e.kind() == io::ErrorKind::UnexpectedEof {
-                CompressError::Msg("zstd frame compressed size unknown".into())
-            } else {
-                CompressError::from(e)
-            }
-        })?;
-        match zstd::zstd_safe::find_frame_compressed_size(&buf) {
-            Ok(comp) if comp > 0 && comp <= buf.len() => {
-                return measure_frame_slice(&buf);
+        let to_read = usize::try_from(remaining).map_or(window, |r| window.min(r));
+        if buf.len() < to_read {
+            buf.resize(to_read, 0);
+        }
+        if to_read > have {
+            reader.read_exact(&mut buf[have..to_read]).map_err(|e| {
+                if e.kind() == io::ErrorKind::UnexpectedEof {
+                    CompressError::Msg("zstd frame compressed size unknown".into())
+                } else {
+                    CompressError::from(e)
+                }
+            })?;
+            have = to_read;
+        }
+        match zstd::zstd_safe::find_frame_compressed_size(&buf[..have]) {
+            Ok(comp) if comp > 0 && comp <= have => {
+                return measure_frame_with_comp_size(&buf[..comp], comp);
             }
             _ => {
-                if (to_read as u64) >= remaining {
+                if (have as u64) >= remaining {
                     return Err(CompressError::Msg(
                         "zstd frame compressed size unknown".into(),
                     ));
@@ -506,11 +523,16 @@ struct FrameInfo {
     uncompressed_size: Option<u64>,
 }
 
-/// How compressed bytes are re-opened for independent frame readers.
+/// How compressed bytes are read for independent frame readers.
 #[derive(Clone)]
 enum ZstdBackend {
-    /// Local path: each reader opens its own `File`.
-    Path(PathBuf),
+    /// Local file opened once on [`SeekableZstd`] creation; positional reads
+    /// (`pread` / `seek_read`) share the descriptor across readers and workers.
+    File {
+        file: Arc<File>,
+        #[cfg(test)]
+        path: PathBuf,
+    },
     /// Shared seekable stream (HTTP Range, Cursor, etc.).
     Shared(Arc<Mutex<Box<dyn SeekRead>>>),
 }
@@ -538,13 +560,25 @@ enum ZstdPlan {
     FullDecode,
 }
 
+/// Max decoded frames retained in the per-[`SeekableZstd`] shared LRU cache.
+const SHARED_FRAME_CACHE_MAX_ENTRIES: usize = 32;
+/// Total decoded bytes retained in the shared LRU cache (subject to `MemoryBudget`).
+const SHARED_FRAME_CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// Per-entry ceiling so 8 MiB (+ TAR record boundary) frames cache cleanly while
+/// giant frames do not evict everything in the cache.
+const SHARED_FRAME_CACHE_MAX_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
+/// Default upper bound a concurrent cold-miss waiter blocks on a single-flight
+/// leader before falling back to a local decode.
+const DEFAULT_INFLIGHT_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Shared seekable zstd file.
 pub struct SeekableZstd {
     /// Label for logs / index metadata (filesystem path, URL, or virtual name).
     path: PathBuf,
     backend: ZstdBackend,
     options: ZstdReadOptions,
-    frames: Vec<FrameInfo>,
+    frames: Arc<[FrameInfo]>,
+    cache: Arc<SharedFrameCache>,
     uncompressed_size: u64,
     /// When only one large frame (or scan failed), fall back to full decode.
     fallback: Option<Arc<DecodedBody>>,
@@ -559,8 +593,8 @@ impl SeekableZstd {
 
     /// Open with a thread hint. See [`open_seekable_zstd_with_threads`].
     ///
-    /// Path openers open a `File` for map/seek-table import, then keep a path
-    /// backend so each reader reopens an independent FD.
+    /// Path openers open a `File` once for map/seek-table import and share it via
+    /// `Arc<File>` using positional reads (`pread` / `seek_read`) across readers.
     pub fn open_with_threads(
         path: impl AsRef<Path>,
         threads: u32,
@@ -593,9 +627,14 @@ impl SeekableZstd {
                 source,
             } => Ok(Arc::new(Self {
                 path: path.clone(),
-                backend: ZstdBackend::Path(path),
+                backend: ZstdBackend::File {
+                    file: Arc::new(file),
+                    #[cfg(test)]
+                    path,
+                },
                 options,
-                frames,
+                frames: Arc::from(frames),
+                cache: Arc::new(SharedFrameCache::new()),
                 uncompressed_size,
                 fallback: None,
                 map_source: source,
@@ -642,7 +681,8 @@ impl SeekableZstd {
                         threads,
                         ..Default::default()
                     },
-                    frames,
+                    frames: Arc::from(frames),
+                    cache: Arc::new(SharedFrameCache::new()),
                     uncompressed_size,
                     fallback: None,
                     map_source: source,
@@ -692,9 +732,14 @@ impl SeekableZstd {
         validate_zstd_blocks_terminal(&mut file, blocks)?;
         Ok(Arc::new(Self {
             path: path.clone(),
-            backend: ZstdBackend::Path(path),
+            backend: ZstdBackend::File {
+                file: Arc::new(file),
+                #[cfg(test)]
+                path,
+            },
             options,
-            frames,
+            frames: Arc::from(frames),
+            cache: Arc::new(SharedFrameCache::new()),
             uncompressed_size,
             fallback: None,
             map_source: FrameMapSource::ZstdBlocks,
@@ -725,7 +770,8 @@ impl SeekableZstd {
                 threads,
                 ..Default::default()
             },
-            frames,
+            frames: Arc::from(frames),
+            cache: Arc::new(SharedFrameCache::new()),
             uncompressed_size,
             fallback: None,
             map_source: FrameMapSource::ZstdBlocks,
@@ -1021,15 +1067,497 @@ impl SeekableBody for SeekableZstd {
     }
 }
 
-/// Compressed-stream handle used during frame decode (path FD or shared mutex stream).
+fn zstd_frame_memory_pool() -> ratarmount_core::budget::MemoryPool {
+    ratarmount_core::budget::MemoryPool::global(
+        "zstd-frame",
+        64 * 1024 * 1024,
+        ratarmount_core::budget::Priority::Cache,
+    )
+}
+
+struct CachedFrame {
+    // Field order matters: `data` drops before `_memory` so its heap allocation
+    // is freed before its `MemoryBudget` reservation is released.
+    data: Vec<u8>,
+    _memory: Option<ratarmount_core::budget::Reservation>,
+}
+
+impl CachedFrame {
+    fn accounted_bytes(&self) -> u64 {
+        self.data.capacity().max(self.data.len()) as u64
+    }
+}
+
+enum InFlightOutcome {
+    Cached(Arc<CachedFrame>),
+    Uncached,
+    Failed(io::ErrorKind, String),
+}
+
+enum WaitResult {
+    Completed(InFlightOutcome),
+    TimedOut,
+}
+
+struct InFlightSlot {
+    outcome: Mutex<Option<InFlightOutcome>>,
+    ready: Condvar,
+    #[cfg(test)]
+    waiters: std::sync::atomic::AtomicUsize,
+}
+
+impl InFlightSlot {
+    fn new() -> Self {
+        Self {
+            outcome: Mutex::new(None),
+            ready: Condvar::new(),
+            #[cfg(test)]
+            waiters: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn wait(&self, timeout: std::time::Duration) -> WaitResult {
+        #[cfg(test)]
+        self.waiters.fetch_add(1, Ordering::AcqRel);
+        let deadline = std::time::Instant::now() + timeout;
+        let Ok(mut guard) = self.outcome.lock() else {
+            return WaitResult::Completed(InFlightOutcome::Uncached);
+        };
+        while guard.is_none() {
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return WaitResult::TimedOut;
+            };
+            if remaining.is_zero() {
+                return WaitResult::TimedOut;
+            }
+            let (next_guard, wait_res) = match self.ready.wait_timeout(guard, remaining) {
+                Ok(pair) => pair,
+                Err(_) => return WaitResult::Completed(InFlightOutcome::Uncached),
+            };
+            guard = next_guard;
+            if guard.is_none() && wait_res.timed_out() {
+                return WaitResult::TimedOut;
+            }
+        }
+        let outcome = match guard.as_ref().unwrap() {
+            InFlightOutcome::Cached(frame) => InFlightOutcome::Cached(Arc::clone(frame)),
+            InFlightOutcome::Uncached => InFlightOutcome::Uncached,
+            InFlightOutcome::Failed(kind, msg) => InFlightOutcome::Failed(*kind, msg.clone()),
+        };
+        WaitResult::Completed(outcome)
+    }
+
+    fn complete(&self, outcome: InFlightOutcome) {
+        if let Ok(mut guard) = self.outcome.lock() {
+            *guard = Some(outcome);
+        }
+        self.ready.notify_all();
+    }
+}
+
+struct InFlightGuard {
+    cache: Arc<SharedFrameCache>,
+    frame_idx: usize,
+    slot: Arc<InFlightSlot>,
+    completed: bool,
+}
+
+impl InFlightGuard {
+    fn finish(mut self, outcome: InFlightOutcome) {
+        self.completed = true;
+        if let Ok(mut state) = self.cache.state.lock() {
+            if state
+                .in_flight
+                .get(&self.frame_idx)
+                .is_some_and(|s| Arc::ptr_eq(s, &self.slot))
+            {
+                state.in_flight.remove(&self.frame_idx);
+            }
+        }
+        self.slot.complete(outcome);
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            if let Ok(mut state) = self.cache.state.lock() {
+                if state
+                    .in_flight
+                    .get(&self.frame_idx)
+                    .is_some_and(|s| Arc::ptr_eq(s, &self.slot))
+                {
+                    state.in_flight.remove(&self.frame_idx);
+                }
+            }
+            self.slot.complete(InFlightOutcome::Uncached);
+        }
+    }
+}
+
+enum CacheAcquire {
+    Hit(Arc<CachedFrame>),
+    Wait(Arc<InFlightSlot>),
+    Leader(InFlightGuard),
+}
+
+#[derive(Default)]
+struct CacheState {
+    /// Least-recently-used at the front, most-recently-used at the back.
+    entries: VecDeque<(usize, Arc<CachedFrame>)>,
+    total_bytes: u64,
+    /// Active single-flight cold-miss leaders keyed by `frame_idx`.
+    in_flight: HashMap<usize, Arc<InFlightSlot>>,
+}
+
+/// Bounded thread-safe decoded-frame LRU cache with single-flight cold-miss
+/// deduplication, shared across all [`ZstdFrameReader`]s opened from the same
+/// [`SeekableZstd`].
+struct SharedFrameCache {
+    state: Arc<Mutex<CacheState>>,
+    max_entries: usize,
+    max_bytes: u64,
+    max_entry_bytes: u64,
+    in_flight_wait_timeout: std::time::Duration,
+    _pressure: Option<ratarmount_core::budget::PressureHook>,
+    #[cfg(test)]
+    hits: AtomicU64,
+}
+
+impl SharedFrameCache {
+    fn new() -> Self {
+        Self::with_limits(
+            SHARED_FRAME_CACHE_MAX_ENTRIES,
+            SHARED_FRAME_CACHE_MAX_BYTES,
+            SHARED_FRAME_CACHE_MAX_ENTRY_BYTES,
+            DEFAULT_INFLIGHT_WAIT_TIMEOUT,
+        )
+    }
+
+    fn with_limits(
+        max_entries: usize,
+        max_bytes: u64,
+        max_entry_bytes: u64,
+        in_flight_wait_timeout: std::time::Duration,
+    ) -> Self {
+        let state = Arc::new(Mutex::new(CacheState {
+            entries: VecDeque::with_capacity(max_entries),
+            total_bytes: 0,
+            in_flight: HashMap::new(),
+        }));
+        let pool = zstd_frame_memory_pool();
+        let pressure = pool.enabled().then(|| {
+            let weak = Arc::downgrade(&state);
+            pool.on_pressure(move || {
+                if let Some(state) = weak.upgrade() {
+                    if let Ok(mut guard) = state.try_lock() {
+                        let evicted = std::mem::take(&mut guard.entries);
+                        guard.total_bytes = 0;
+                        drop(guard);
+                        drop(evicted);
+                    }
+                }
+            })
+        });
+        Self {
+            state,
+            max_entries,
+            max_bytes,
+            max_entry_bytes,
+            in_flight_wait_timeout,
+            _pressure: pressure,
+            #[cfg(test)]
+            hits: AtomicU64::new(0),
+        }
+    }
+
+    fn effective_max_bytes(&self, pool: &ratarmount_core::budget::MemoryPool) -> u64 {
+        if pool.enabled() {
+            self.max_bytes.min(pool.cap())
+        } else {
+            self.max_bytes
+        }
+    }
+
+    fn get(&self, frame_idx: usize) -> Option<Arc<CachedFrame>> {
+        let mut guard = self.state.lock().ok()?;
+        let pos = guard
+            .entries
+            .iter()
+            .position(|(idx, _)| *idx == frame_idx)?;
+        let (idx, frame) = guard.entries.remove(pos)?;
+        let result = Arc::clone(&frame);
+        guard.entries.push_back((idx, frame));
+        #[cfg(test)]
+        self.hits.fetch_add(1, Ordering::Relaxed);
+        Some(result)
+    }
+
+    /// Atomically look up `frame_idx` in the LRU or join/claim a single-flight
+    /// cold-miss slot so concurrent readers decode a cold frame only once.
+    fn acquire_or_get(self: &Arc<Self>, frame_idx: usize) -> CacheAcquire {
+        let Ok(mut guard) = self.state.lock() else {
+            return CacheAcquire::Leader(InFlightGuard {
+                cache: Arc::clone(self),
+                frame_idx,
+                slot: Arc::new(InFlightSlot::new()),
+                completed: true,
+            });
+        };
+        if let Some(pos) = guard.entries.iter().position(|(idx, _)| *idx == frame_idx) {
+            let (idx, frame) = guard.entries.remove(pos).unwrap();
+            let result = Arc::clone(&frame);
+            guard.entries.push_back((idx, frame));
+            #[cfg(test)]
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            return CacheAcquire::Hit(result);
+        }
+        if let Some(slot) = guard.in_flight.get(&frame_idx) {
+            return CacheAcquire::Wait(Arc::clone(slot));
+        }
+        let slot = Arc::new(InFlightSlot::new());
+        guard.in_flight.insert(frame_idx, Arc::clone(&slot));
+        CacheAcquire::Leader(InFlightGuard {
+            cache: Arc::clone(self),
+            frame_idx,
+            slot,
+            completed: false,
+        })
+    }
+
+    fn contains(&self, frame_idx: usize) -> bool {
+        self.state
+            .lock()
+            .map(|guard| {
+                guard.entries.iter().any(|(idx, _)| *idx == frame_idx)
+                    || guard.in_flight.contains_key(&frame_idx)
+            })
+            .unwrap_or(false)
+    }
+
+    /// Evict oldest LRU entries down to `effective_max_bytes - needed` before
+    /// reserving from `MemoryPool`, so routine LRU replacement does not trigger
+    /// process-wide `on_pressure` shrink hooks.
+    fn evict_for_budget(&self, needed: u64) {
+        let pool = zstd_frame_memory_pool();
+        if !pool.enabled() || needed > pool.cap() {
+            return;
+        }
+        let target = self.effective_max_bytes(&pool).saturating_sub(needed);
+        let mut evicted = Vec::new();
+        if let Ok(mut guard) = self.state.lock() {
+            while guard.total_bytes > target {
+                let Some((_, old)) = guard.entries.pop_front() else {
+                    break;
+                };
+                guard.total_bytes = guard.total_bytes.saturating_sub(old.accounted_bytes());
+                evicted.push(old);
+            }
+        }
+        drop(evicted);
+    }
+
+    /// Insert a decoded frame into the shared LRU cache (and optionally finish
+    /// its single-flight guard atomically under the same lock).
+    ///
+    /// On success, returns `(cached_frame, optional_evicted_buffer_for_recycling)`.
+    /// On ineligible frame (empty, > `max_entry_bytes`, or > `effective_max_bytes`),
+    /// returns `Err((data, memory))` untouched.
+    #[allow(clippy::type_complexity)]
+    fn insert(
+        &self,
+        frame_idx: usize,
+        mut data: Vec<u8>,
+        memory: Option<ratarmount_core::budget::Reservation>,
+        leader: Option<InFlightGuard>,
+    ) -> std::result::Result<
+        (Arc<CachedFrame>, Vec<u8>),
+        (Vec<u8>, Option<ratarmount_core::budget::Reservation>),
+    > {
+        // Never cache over-allocated 2x-capacity recycled buffers.
+        if data.capacity() > data.len() {
+            data.shrink_to_fit();
+        }
+        let bytes = data.capacity().max(data.len()) as u64;
+        let pool = zstd_frame_memory_pool();
+        let budgeted = pool.enabled();
+        let effective_max_bytes = self.effective_max_bytes(&pool);
+        if data.is_empty() || bytes > self.max_entry_bytes || bytes > effective_max_bytes {
+            if let Some(guard) = leader {
+                guard.finish(InFlightOutcome::Uncached);
+            }
+            return Err((data, memory));
+        }
+
+        let mut evicted = Vec::new();
+        let mut completed_slot: Option<Arc<InFlightSlot>> = None;
+        let (result, dropped_duplicate) = {
+            let Ok(mut guard) = self.state.lock() else {
+                if let Some(guard) = leader {
+                    guard.finish(InFlightOutcome::Uncached);
+                }
+                return Err((data, memory));
+            };
+            if let Some(mut lg) = leader {
+                lg.completed = true;
+                if guard
+                    .in_flight
+                    .get(&frame_idx)
+                    .is_some_and(|s| Arc::ptr_eq(s, &lg.slot))
+                {
+                    guard.in_flight.remove(&frame_idx);
+                }
+                completed_slot = Some(Arc::clone(&lg.slot));
+            }
+            if let Some(pos) = guard.entries.iter().position(|(idx, _)| *idx == frame_idx) {
+                let (idx, existing) = guard.entries.remove(pos).unwrap();
+                let result = Arc::clone(&existing);
+                guard.entries.push_back((idx, existing));
+                (result, Some((data, memory)))
+            } else {
+                while guard.entries.len() >= self.max_entries
+                    || guard.total_bytes.saturating_add(bytes) > effective_max_bytes
+                {
+                    let Some((_, old)) = guard.entries.pop_front() else {
+                        break;
+                    };
+                    guard.total_bytes = guard.total_bytes.saturating_sub(old.accounted_bytes());
+                    evicted.push(old);
+                }
+                let entry = Arc::new(CachedFrame {
+                    data,
+                    _memory: memory,
+                });
+                guard.entries.push_back((frame_idx, Arc::clone(&entry)));
+                guard.total_bytes = guard.total_bytes.saturating_add(bytes);
+                (entry, None)
+            }
+        };
+        if let Some(slot) = completed_slot {
+            slot.complete(InFlightOutcome::Cached(Arc::clone(&result)));
+        }
+        // Drop duplicate/evicted entries outside the state lock; when unbudgeted,
+        // hand back the largest exclusively-owned evicted buffer for recycling.
+        drop(dropped_duplicate);
+        let recycled = if budgeted {
+            drop(evicted);
+            Vec::new()
+        } else {
+            let mut best_buf = Vec::new();
+            for old in evicted {
+                if let Ok(inner) = Arc::try_unwrap(old) {
+                    if inner.data.capacity() > best_buf.capacity() {
+                        best_buf = inner.data;
+                    }
+                }
+            }
+            best_buf
+        };
+        Ok((result, recycled))
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.state.lock().unwrap().entries.len()
+    }
+
+    #[cfg(test)]
+    fn cached_indices(&self) -> Vec<usize> {
+        self.state
+            .lock()
+            .unwrap()
+            .entries
+            .iter()
+            .map(|(idx, _)| *idx)
+            .collect()
+    }
+
+    #[cfg(test)]
+    fn in_flight_waiters(&self, frame_idx: usize) -> usize {
+        self.state
+            .lock()
+            .unwrap()
+            .in_flight
+            .get(&frame_idx)
+            .map_or(0, |slot| slot.waiters.load(Ordering::Acquire))
+    }
+
+    #[cfg(test)]
+    fn has_in_flight(&self, frame_idx: usize) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .in_flight
+            .contains_key(&frame_idx)
+    }
+}
+
+enum FrameBuf {
+    Empty,
+    Owned(Vec<u8>),
+    Shared(Arc<CachedFrame>),
+}
+
+impl FrameBuf {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Empty => &[],
+            Self::Owned(data) => data.as_slice(),
+            Self::Shared(cached) => cached.data.as_slice(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    fn take_reusable(&mut self) -> Vec<u8> {
+        match std::mem::replace(self, Self::Empty) {
+            Self::Empty => Vec::new(),
+            Self::Owned(data) => data,
+            Self::Shared(cached) => match Arc::try_unwrap(cached) {
+                Ok(inner) => inner.data,
+                Err(_) => Vec::new(),
+            },
+        }
+    }
+}
+
+/// Positional read on an open `File` without touching the shared OS seek cursor.
+fn file_read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_at(buf, offset)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        // seek_read changes the OS cursor, but every reader supplies its
+        // own offset and never relies on that shared cursor.
+        file.seek_read(buf, offset)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (file, buf, offset);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "positional file reads are unavailable on this platform",
+        ))
+    }
+}
+
+/// Compressed-stream handle used during streaming frame decode (shared `Arc<File>`
+/// via positional reads or shared mutex stream).
 ///
-/// Shared holds a private compressed offset so concurrent [`ZstdFrameReader`]s
-/// (nested AutoMount / multi-open FUSE) do not interleave `seek` + `read` on the
-/// shared cursor. That race previously produced truncated / wrong frame data only
-/// on the embedded (from-reader) path — host files use a private FD per open and
-/// were fine.
+/// Both variants hold a private logical compressed offset so concurrent
+/// [`ZstdFrameReader`]s (nested AutoMount / multi-open FUSE / decode-ahead
+/// workers) never interleave `seek` + `read` on a shared cursor.
 enum CompressedHandle {
-    File(File),
+    File {
+        file: Arc<File>,
+        pos: u64,
+    },
     Shared {
         inner: Arc<Mutex<Box<dyn SeekRead>>>,
         /// Logical position in the compressed stream for *this* handle.
@@ -1040,7 +1568,11 @@ enum CompressedHandle {
 impl Read for CompressedHandle {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
-            CompressedHandle::File(f) => f.read(buf),
+            CompressedHandle::File { file, pos } => {
+                let n = file_read_at(file, buf, *pos)?;
+                *pos += n as u64;
+                Ok(n)
+            }
             CompressedHandle::Shared { inner, pos } => {
                 let mut guard = inner
                     .lock()
@@ -1057,7 +1589,21 @@ impl Read for CompressedHandle {
 impl Seek for CompressedHandle {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         match self {
-            CompressedHandle::File(f) => f.seek(pos),
+            CompressedHandle::File { file, pos: logical } => {
+                let new = match pos {
+                    SeekFrom::Start(o) => Some(o),
+                    SeekFrom::Current(o) => logical.checked_add_signed(o),
+                    SeekFrom::End(o) => file.metadata()?.len().checked_add_signed(o),
+                }
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "seek before start of compressed stream",
+                    )
+                })?;
+                *logical = new;
+                Ok(*logical)
+            }
             CompressedHandle::Shared {
                 inner,
                 pos: logical,
@@ -1109,12 +1655,13 @@ struct PendingFrame {
 
 struct ZstdFrameReader {
     backend: ZstdBackend,
-    frames: Vec<FrameInfo>,
+    frames: Arc<[FrameInfo]>,
+    cache: Arc<SharedFrameCache>,
     options: ZstdReadOptions,
     size: u64,
     pos: u64,
     frame_idx: Option<usize>,
-    frame_data: Vec<u8>,
+    frame_data: FrameBuf,
     frame_reservation: Option<Reservation>,
     frame_memory: Option<ratarmount_core::budget::Reservation>,
     frame_spool: Option<File>,
@@ -1128,69 +1675,237 @@ struct ZstdFrameReader {
     reserved_slots: Arc<AtomicU64>,
     #[cfg(test)]
     decode_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    sync_decode_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+#[derive(Clone, Copy)]
+#[allow(dead_code)] // `WillNeed` is constructed only on Linux.
+enum ReadAdvice {
+    WillNeed,
+    DontNeed,
 }
 
 impl ZstdBackend {
     fn open_compressed(&self) -> io::Result<CompressedHandle> {
         match self {
-            Self::Path(p) => Ok(CompressedHandle::File({
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = r###"internal-read:v1 {"id":"IR-B0274-M01","item":"<ratarmount_compress::zstd_seek::ZstdBackend>::open_compressed","disposition":"residual","reason":"zstd backend reader of a mounted base; broader backend migration is excluded","family":"factory-and-format-readers","issue":"#196","category":"factory-and-format-readers","creation":{"policy":"none","basis":"Existing input, admitted descriptor, or descriptor handoff; this baseline site creates no pathname."}}"###
-                )]
-                let __inventory_value_0 = File::open(p);
-                __inventory_value_0
-            }?)),
+            Self::File { file, .. } => Ok(CompressedHandle::File {
+                file: Arc::clone(file),
+                pos: 0,
+            }),
             Self::Shared(shared) => Ok(CompressedHandle::Shared {
                 inner: Arc::clone(shared),
                 pos: 0,
             }),
         }
     }
-}
 
-/// Advisory only: unsupported descriptors/platforms leave reads unchanged.
-fn advise(file: &CompressedHandle, offset: u64, len: u64, sequential: bool) {
-    #[cfg(target_os = "linux")]
-    if let CompressedHandle::File(file) = file {
-        use std::os::fd::AsRawFd;
-        if let (Ok(offset), Ok(len)) = (libc::off_t::try_from(offset), libc::off_t::try_from(len)) {
-            // SAFETY: this File owns a live descriptor; advice never changes file contents.
-            unsafe {
-                libc::posix_fadvise(
-                    file.as_raw_fd(),
-                    offset,
-                    len,
-                    if sequential {
-                        libc::POSIX_FADV_SEQUENTIAL
-                    } else {
-                        libc::POSIX_FADV_DONTNEED
-                    },
-                );
+    fn read_exact_at(&self, mut offset: u64, mut buf: &mut [u8]) -> io::Result<()> {
+        match self {
+            Self::File { file, .. } => {
+                while !buf.is_empty() {
+                    match file_read_at(file, buf, offset) {
+                        Ok(0) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "unexpected EOF reading zstd frame",
+                            ));
+                        }
+                        Ok(n) => {
+                            offset += n as u64;
+                            buf = &mut buf[n..];
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(())
+            }
+            Self::Shared(inner) => {
+                let mut guard = inner
+                    .lock()
+                    .map_err(|_| io::Error::other("zstd backend mutex poisoned"))?;
+                guard.seek(SeekFrom::Start(offset))?;
+                guard.read_exact(buf)
             }
         }
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = (file, offset, len, sequential);
+
+    /// Advisory only: unsupported descriptors/platforms leave reads unchanged.
+    fn advise(&self, offset: u64, len: u64, advice: ReadAdvice) {
+        #[cfg(target_os = "linux")]
+        if let Self::File { file, .. } = self {
+            use std::os::fd::AsRawFd;
+            let flag = match advice {
+                ReadAdvice::WillNeed => libc::POSIX_FADV_WILLNEED,
+                ReadAdvice::DontNeed => libc::POSIX_FADV_DONTNEED,
+            };
+            if let (Ok(offset), Ok(len)) =
+                (libc::off_t::try_from(offset), libc::off_t::try_from(len))
+            {
+                // SAFETY: `file` owns a live descriptor; advice never changes file contents.
+                unsafe {
+                    libc::posix_fadvise(file.as_raw_fd(), offset, len, flag);
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (offset, len, advice);
+    }
+}
+
+/// Frames up to this compressed size decode via the thread-local one-shot
+/// `DCtx::decompress` fast path; larger or unknown-size frames stream instead.
+const MAX_BULK_COMPRESSED_BYTES: u64 = 16 * 1024 * 1024;
+/// Upper bound on compressed scratch buffer retained per thread in TLS when
+/// unbudgeted (covers lightly compressible 8 MiB frames without reallocation).
+const MAX_TLS_SCRATCH_BYTES: usize = 10 * 1024 * 1024;
+
+struct TlsZstdDecoder {
+    dctx: zstd::zstd_safe::DCtx<'static>,
+    scratch: Vec<u8>,
+}
+
+thread_local! {
+    static TLS_ZSTD_DECODER: std::cell::RefCell<TlsZstdDecoder> =
+        std::cell::RefCell::new(TlsZstdDecoder {
+            dctx: zstd::zstd_safe::DCtx::create(),
+            scratch: Vec::new(),
+        });
+}
+
+fn take_tls_scratch() -> Vec<u8> {
+    if ratarmount_core::budget::MemoryBudget::global().enabled() {
+        return Vec::new();
+    }
+    TLS_ZSTD_DECODER.with(|cell| {
+        cell.try_borrow_mut()
+            .map(|mut tls| std::mem::take(&mut tls.scratch))
+            .unwrap_or_default()
+    })
+}
+
+fn return_tls_scratch(scratch: Vec<u8>) {
+    if ratarmount_core::budget::MemoryBudget::global().enabled() {
+        return;
+    }
+    if scratch.capacity() <= MAX_TLS_SCRATCH_BYTES {
+        TLS_ZSTD_DECODER.with(|cell| {
+            if let Ok(mut tls) = cell.try_borrow_mut() {
+                if scratch.capacity() > tls.scratch.capacity() {
+                    tls.scratch = scratch;
+                }
+            }
+        });
+    }
+}
+
+fn decode_frame_bulk(
+    backend: &ZstdBackend,
+    info: &FrameInfo,
+    c_size: usize,
+    len: usize,
+    direct_io: bool,
+    mut data: Vec<u8>,
+) -> io::Result<Vec<u8>> {
+    // Take TLS scratch before reading so nested zstd-inside-zstd readers on the
+    // same thread never contend on the RefCell borrow during backend I/O.
+    let mut scratch = take_tls_scratch();
+    if scratch.len() < c_size {
+        if let Err(err) = scratch.try_reserve_exact(c_size - scratch.len()) {
+            return_tls_scratch(scratch);
+            return Err(io::Error::other(err));
+        }
+        scratch.resize(c_size, 0);
+    }
+    if let Err(err) = backend.read_exact_at(info.compressed_offset, &mut scratch[..c_size]) {
+        return_tls_scratch(scratch);
+        return Err(err);
+    }
+
+    if direct_io && c_size != 0 {
+        backend.advise(info.compressed_offset, c_size as u64, ReadAdvice::DontNeed);
+    }
+
+    let compressed = &scratch[..c_size];
+    let frame_len = match zstd::zstd_safe::find_frame_compressed_size(compressed) {
+        Ok(n) if n > 0 && n <= compressed.len() => n,
+        Ok(_) => {
+            return_tls_scratch(scratch);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid zstd frame compressed size",
+            ));
+        }
+        Err(code) => {
+            return_tls_scratch(scratch);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                zstd::zstd_safe::get_error_name(code),
+            ));
+        }
+    };
+    let frame_src = &compressed[..frame_len];
+
+    data.clear();
+    if data.capacity() < len {
+        if let Err(err) = data.try_reserve_exact(len) {
+            return_tls_scratch(scratch);
+            return Err(io::Error::other(err));
+        }
+    }
+
+    // Write directly into `data`'s spare capacity via `WriteBuf` without
+    // zero-filling or allocating a per-frame `DCtx` / `BufReader`.
+    let decompress_res = TLS_ZSTD_DECODER.with(|cell| {
+        if let Ok(mut tls) = cell.try_borrow_mut() {
+            tls.dctx.decompress(&mut data, frame_src)
+        } else {
+            let mut dctx = zstd::zstd_safe::DCtx::create();
+            dctx.decompress(&mut data, frame_src)
+        }
+    });
+    return_tls_scratch(scratch);
+
+    let written = decompress_res.map_err(|code| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            zstd::zstd_safe::get_error_name(code),
+        )
+    })?;
+    if written != len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "zstd frame size differs from frame map",
+        ));
+    }
+    Ok(data)
 }
 
 fn decode_frame(
     backend: &ZstdBackend,
     info: &FrameInfo,
     expected: u64,
-    sequential: bool,
     direct_io: bool,
     mut data: Vec<u8>,
 ) -> io::Result<Vec<u8>> {
-    let mut file = backend.open_compressed()?;
-    if sequential {
-        advise(&file, 0, 0, true);
+    let len = usize::try_from(expected).map_err(|_| io::Error::other("zstd frame too large"))?;
+    let max_bulk = if ratarmount_core::budget::MemoryBudget::global().enabled() {
+        MAX_BULK_COMPRESSED_BYTES.min(zstd_frame_memory_pool().cap() / 2)
+    } else {
+        MAX_BULK_COMPRESSED_BYTES
+    };
+    if let Some(c_size) = info.compressed_size.filter(|&n| n > 0 && n <= max_bulk) {
+        if let Ok(c_size) = usize::try_from(c_size) {
+            return decode_frame_bulk(backend, info, c_size, len, direct_io, data);
+        }
     }
+
+    let mut file = backend.open_compressed()?;
     file.seek(SeekFrom::Start(info.compressed_offset))?;
-    // Streaming input avoids retaining a second frame-sized compressed buffer.
+    // Streaming input avoids retaining a second frame-sized compressed buffer for huge frames.
     let input = (&mut file).take(info.compressed_size.unwrap_or(u64::MAX));
     let mut decoder = zstd::stream::read::Decoder::new(input)?.single_frame();
-    let len = usize::try_from(expected).map_err(|_| io::Error::other("zstd frame too large"))?;
     if data.capacity() < len {
         data.try_reserve_exact(len - data.len())
             .map_err(io::Error::other)?;
@@ -1206,7 +1921,7 @@ fn decode_frame(
     if direct_io {
         if let Some(len) = info.compressed_size {
             if len != 0 {
-                advise(&file, info.compressed_offset, len, false);
+                backend.advise(info.compressed_offset, len, ReadAdvice::DontNeed);
             }
         }
     }
@@ -1217,12 +1932,13 @@ impl ZstdFrameReader {
     fn open(z: &SeekableZstd) -> io::Result<Self> {
         Ok(Self {
             backend: z.backend.clone(),
-            frames: z.frames.clone(),
+            frames: Arc::clone(&z.frames),
+            cache: Arc::clone(&z.cache),
             options: z.options,
             size: z.uncompressed_size,
             pos: 0,
             frame_idx: None,
-            frame_data: Vec::new(),
+            frame_data: FrameBuf::Empty,
             frame_reservation: None,
             frame_memory: None,
             frame_spool: None,
@@ -1236,6 +1952,8 @@ impl ZstdFrameReader {
             reserved_slots: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
             decode_hook: None,
+            #[cfg(test)]
+            sync_decode_hook: None,
         })
     }
 
@@ -1335,54 +2053,51 @@ impl ZstdFrameReader {
         let Some(current) = self.frame_idx else {
             return;
         };
+        let max_slots = (self.options.threads as usize).min(16);
         let budget = self.options.readahead_bytes.min(64 * 1024 * 1024);
         let mut next = self.pending.back().map_or(current + 1, |p| p.index + 1);
-        // Queue contiguous disk I/O before workers race to decode independent
-        // frames. Independent FD readahead otherwise follows worker order,
-        // causing cold sequential reads to behave like scattered small reads.
-        #[cfg(target_os = "linux")]
-        if let ZstdBackend::Path(path) = &self.backend {
-            if let Some((offset, len)) = self.compressed_prefetch_range(next, budget) {
-                if let (Ok(file), Ok(offset), Ok(len)) = (
-                    {
-                        #[expect(
-                            clippy::disallowed_methods,
-                            reason = r###"internal-read:v1 {"id":"IR-B0275-M01","item":"<ratarmount_compress::zstd_seek::ZstdFrameReader>::prefetch","disposition":"residual","reason":"archive/format backend or probe reader of a mounted base; broader backend migration is excluded and SQLAR's own probes do not protect earlier probes","family":"factory-and-format-readers","issue":"#196","category":"factory-and-format-readers","creation":{"policy":"none","basis":"Existing input, admitted descriptor, or descriptor handoff; this baseline site creates no pathname."}}"###
-                        )]
-                        let __inventory_value_0 = File::open(path);
-                        __inventory_value_0
-                    },
-                    libc::off_t::try_from(offset),
-                    libc::off_t::try_from(len),
-                ) {
-                    use std::os::fd::AsRawFd;
-                    // SAFETY: owned live fd and checked nonnegative range.
-                    unsafe {
-                        libc::posix_fadvise(
-                            file.as_raw_fd(),
-                            offset,
-                            len,
-                            libc::POSIX_FADV_WILLNEED,
-                        );
-                    }
-                }
-            }
+        if next >= self.frames.len() || self.pending.len() >= max_slots {
+            return;
         }
-        while next < self.frames.len()
-            && self.pending.len() < (self.options.threads as usize).min(16)
-        {
+        // Compute contiguous backing range lazily, and only issue `WILLNEED`
+        // once we actually reserve and submit a new prefetch frame.
+        #[cfg(target_os = "linux")]
+        let mut pending_advise: Option<(u64, u64)> = None;
+        #[cfg(target_os = "linux")]
+        let mut advised = false;
+
+        while next < self.frames.len() && self.pending.len() < max_slots {
+            if self.cache.contains(next) {
+                next += 1;
+                continue;
+            }
             let bytes = self.frame_size(next);
             // A frame larger than the budget stays on the synchronous path.
             if bytes == 0 || bytes > budget {
                 break;
             }
+            #[cfg(target_os = "linux")]
+            if !advised && pending_advise.is_none() {
+                pending_advise = self.compressed_prefetch_range(next, budget);
+            }
             let Some(reservation) = self.reserve_frame(bytes, budget) else {
                 break;
             };
-            // Hand the consumed buffer back to a decoder. Repeated allocation,
-            // zero-fill and cross-thread frees otherwise cost more than decoding
-            // cheap frames. Oversized buffers cannot escape the reservation cap.
-            let buffer = if reusable.capacity() as u64 == bytes {
+            // Queue contiguous disk I/O via the shared descriptor right before
+            // the first newly submitted worker starts reading.
+            #[cfg(target_os = "linux")]
+            if !advised {
+                advised = true;
+                if let Some((offset, len)) = pending_advise.take() {
+                    self.backend.advise(offset, len, ReadAdvice::WillNeed);
+                }
+            }
+            // Hand the consumed buffer back to a decoder when its capacity fits
+            // within [bytes, 2*bytes]. Repeated allocation and cross-thread frees
+            // otherwise cost more than decoding cheap variable-size frames.
+            let buffer = if reusable.capacity() as u64 >= bytes
+                && reusable.capacity() as u64 <= bytes.saturating_mul(2)
+            {
                 self.stats.reused += 1;
                 std::mem::take(&mut reusable)
             } else {
@@ -1408,7 +2123,7 @@ impl ZstdFrameReader {
                     if cancelled.load(Ordering::Acquire) {
                         return;
                     }
-                    let data = decode_frame(&backend, &info, bytes, true, direct_io, buffer);
+                    let data = decode_frame(&backend, &info, bytes, direct_io, buffer);
                     let _ = tx.send((data, reservation));
                 }),
             ) {
@@ -1445,6 +2160,20 @@ impl ZstdFrameReader {
             .frames
             .partition_point(|f| f.uncompressed_offset <= target)
             .saturating_sub(1);
+
+        let budgeted = ratarmount_core::budget::MemoryBudget::global().enabled();
+        let mut reusable = if budgeted {
+            // Free the active buffer before releasing its budget reservation
+            // so allocated memory is never uncounted.
+            self.frame_data = FrameBuf::Empty;
+            Vec::new()
+        } else {
+            self.frame_data.take_reusable()
+        };
+        self.frame_idx = None;
+        self.frame_spool = None;
+
+        let mut cached_hit: Option<Arc<CachedFrame>> = None;
         let prefetched = if self.pending.front().is_some_and(|p| p.index == best) {
             // Only the frame at the requested offset can deliver an error. Retry a
             // failed speculative decode synchronously (transient I/O may recover).
@@ -1455,11 +2184,17 @@ impl ZstdFrameReader {
                     Some(value)
                 }
                 Err(mpsc::TryRecvError::Empty) => {
-                    self.stats.waited += 1;
-                    let start = std::time::Instant::now();
-                    let value = pending.result.recv().ok();
-                    self.stats.wait_ns += start.elapsed().as_nanos() as u64;
-                    value
+                    // Check shared cache before blocking on the background worker.
+                    if let Some(cached) = self.cache.get(best) {
+                        cached_hit = Some(cached);
+                        None
+                    } else {
+                        self.stats.waited += 1;
+                        let start = std::time::Instant::now();
+                        let value = pending.result.recv().ok();
+                        self.stats.wait_ns += start.elapsed().as_nanos() as u64;
+                        value
+                    }
                 }
                 Err(mpsc::TryRecvError::Disconnected) => None,
             };
@@ -1467,73 +2202,213 @@ impl ZstdFrameReader {
         } else {
             None
         };
-        let mut reusable = std::mem::take(&mut self.frame_data);
-        if ratarmount_core::budget::MemoryBudget::global().enabled() {
-            reusable = Vec::new();
+
+        if let Some(cached) = cached_hit {
+            if budgeted {
+                self.frame_reservation = None;
+                self.frame_memory = None;
+            }
+            self.frame_data = FrameBuf::Shared(cached);
+            self.frame_idx = Some(best);
+            self.frame_start = self.frames[best].uncompressed_offset;
+            self.prefetch(reusable);
+            return Ok(());
+        }
+
+        if let Some((data, reservation)) = prefetched {
+            let shared_cache_active = Arc::strong_count(&self.cache) > 1;
+            if budgeted {
+                self.frame_memory = None;
+                let frame_mem = if shared_cache_active {
+                    let bytes = data.len() as u64;
+                    let pool = zstd_frame_memory_pool();
+                    if bytes > 0 && bytes <= self.cache.max_entry_bytes && bytes <= pool.cap() {
+                        self.cache.evict_for_budget(bytes);
+                        pool.reserve(bytes)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(frame_mem) = frame_mem {
+                    match self.cache.insert(best, data, Some(frame_mem), None) {
+                        Ok((cached, _)) => {
+                            self.frame_data = FrameBuf::Shared(cached);
+                            self.frame_reservation = None;
+                            drop(reservation);
+                        }
+                        Err((data, memory)) => {
+                            self.frame_data = FrameBuf::Owned(data);
+                            self.frame_memory = memory;
+                            self.frame_reservation = None;
+                            drop(reservation);
+                        }
+                    }
+                } else {
+                    self.frame_data = FrameBuf::Owned(data);
+                    self.frame_reservation = Some(reservation);
+                }
+            } else {
+                self.frame_reservation = None;
+                drop(reservation);
+                if shared_cache_active {
+                    match self.cache.insert(best, data, None, None) {
+                        Ok((cached, evicted_buf)) => {
+                            self.frame_data = FrameBuf::Shared(cached);
+                            if evicted_buf.capacity() > reusable.capacity() {
+                                reusable = evicted_buf;
+                            }
+                        }
+                        Err((data, _)) => {
+                            self.frame_data = FrameBuf::Owned(data);
+                        }
+                    }
+                } else {
+                    self.frame_data = FrameBuf::Owned(data);
+                }
+            }
+            self.frame_idx = Some(best);
+            self.frame_start = self.frames[best].uncompressed_offset;
+            self.prefetch(reusable);
+            return Ok(());
+        }
+
+        if budgeted {
             self.frame_reservation = None;
             self.frame_memory = None;
-            self.frame_spool = None;
-            if prefetched.is_none() {
-                let pool = ratarmount_core::budget::MemoryPool::global(
-                    "zstd-frame",
-                    64 * 1024 * 1024,
-                    ratarmount_core::budget::Priority::Cache,
-                );
-                self.frame_memory = pool.reserve(self.frame_size(best));
-                if self.frame_memory.is_none() {
-                    let mut input = self.backend.open_compressed()?;
-                    let info = &self.frames[best];
-                    input.seek(SeekFrom::Start(info.compressed_offset))?;
-                    let decoder = zstd::stream::read::Decoder::new(
-                        input.take(info.compressed_size.unwrap_or(u64::MAX)),
-                    )?
-                    .single_frame();
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = r###"internal-read:v1 {"id":"IR-B0276-M01","item":"<ratarmount_compress::zstd_seek::ZstdFrameReader>::ensure_frame","disposition":"output-owner","mode_policy":"unchanged-from-e6ca64e","category":"output-owner","reason":"Preserve this reviewed output acquisition and its existing permissions.","creation":{"policy":"unchanged-from-e6ca64e","basis":"Retain the individually reviewed baseline creation and permission policy at this site."}}"###
-                    )]
-                    let mut spool = tempfile::tempfile()?;
-                    let expected = self.frame_size(best);
-                    let size = io::copy(&mut decoder.take(expected.saturating_add(1)), &mut spool)?;
-                    if size != expected {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "zstd frame size differs from frame map",
-                        ));
-                    }
-                    self.frame_spool = Some(spool);
+        }
+
+        // Fast path + single-flight deduplication: concurrent cold misses on the
+        // same frame coordinate so only one thread decodes it. If a leader stalls
+        // past `in_flight_wait_timeout`, the waiter falls back to a local decode
+        // without disturbing the leader's slot or inserting a duplicate entry.
+        enum SyncDecodeMode {
+            Leader(InFlightGuard),
+            Uncached,
+            TimedOutFallback,
+        }
+        let decode_mode = match self.cache.acquire_or_get(best) {
+            CacheAcquire::Hit(cached) => {
+                self.frame_data = FrameBuf::Shared(cached);
+                self.frame_idx = Some(best);
+                self.frame_start = self.frames[best].uncompressed_offset;
+                self.prefetch(reusable);
+                return Ok(());
+            }
+            CacheAcquire::Wait(slot) => match slot.wait(self.cache.in_flight_wait_timeout) {
+                WaitResult::Completed(InFlightOutcome::Cached(cached)) => {
+                    #[cfg(test)]
+                    self.cache.hits.fetch_add(1, Ordering::Relaxed);
+                    self.frame_data = FrameBuf::Shared(cached);
                     self.frame_idx = Some(best);
-                    self.frame_start = info.uncompressed_offset;
-                    self.stats.synchronous += 1;
-                    self.prefetch(Vec::new());
+                    self.frame_start = self.frames[best].uncompressed_offset;
+                    self.prefetch(reusable);
                     return Ok(());
+                }
+                WaitResult::Completed(InFlightOutcome::Failed(kind, msg)) => {
+                    return Err(io::Error::new(kind, msg));
+                }
+                WaitResult::Completed(InFlightOutcome::Uncached) => SyncDecodeMode::Uncached,
+                WaitResult::TimedOut => SyncDecodeMode::TimedOutFallback,
+            },
+            CacheAcquire::Leader(guard) => SyncDecodeMode::Leader(guard),
+        };
+        let (leader, skip_cache_insert) = match decode_mode {
+            SyncDecodeMode::Leader(guard) => (Some(guard), false),
+            SyncDecodeMode::Uncached => (None, false),
+            SyncDecodeMode::TimedOutFallback => (None, true),
+        };
+
+        let expected = self.frame_size(best);
+        let mut frame_memory = None;
+        if budgeted {
+            let pool = zstd_frame_memory_pool();
+            // Evict only the oldest LRU entries needed to stay within pool cap
+            // before calling `reserve`, avoiding a process-wide pressure cascade.
+            self.cache.evict_for_budget(expected);
+            frame_memory = pool.reserve(expected);
+            if frame_memory.is_none() {
+                if let Some(guard) = leader {
+                    guard.finish(InFlightOutcome::Uncached);
+                }
+                let mut input = self.backend.open_compressed()?;
+                let info = &self.frames[best];
+                input.seek(SeekFrom::Start(info.compressed_offset))?;
+                let decoder = zstd::stream::read::Decoder::new(
+                    input.take(info.compressed_size.unwrap_or(u64::MAX)),
+                )?
+                .single_frame();
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = r###"internal-read:v1 {"id":"IR-B0276-M01","item":"<ratarmount_compress::zstd_seek::ZstdFrameReader>::ensure_frame","disposition":"output-owner","mode_policy":"unchanged-from-e6ca64e","category":"output-owner","reason":"Preserve this reviewed output acquisition and its existing permissions.","creation":{"policy":"unchanged-from-e6ca64e","basis":"Retain the individually reviewed baseline creation and permission policy at this site."}}"###
+                )]
+                let mut spool = tempfile::tempfile()?;
+                let size = io::copy(&mut decoder.take(expected.saturating_add(1)), &mut spool)?;
+                if size != expected {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "zstd frame size differs from frame map",
+                    ));
+                }
+                self.frame_spool = Some(spool);
+                self.frame_idx = Some(best);
+                self.frame_start = info.uncompressed_offset;
+                self.stats.synchronous += 1;
+                self.prefetch(Vec::new());
+                return Ok(());
+            }
+        }
+
+        #[cfg(test)]
+        if let Some(hook) = &self.sync_decode_hook {
+            hook();
+        }
+        self.stats.synchronous += 1;
+        let start = std::time::Instant::now();
+        let decode_buf = if (reusable.capacity() as u64) >= expected
+            && (reusable.capacity() as u64) <= expected.saturating_mul(2)
+        {
+            std::mem::take(&mut reusable)
+        } else {
+            Vec::new()
+        };
+        let result = decode_frame(
+            &self.backend,
+            &self.frames[best],
+            expected,
+            self.options.direct_io,
+            decode_buf,
+        );
+        self.stats.synchronous_ns += start.elapsed().as_nanos() as u64;
+        let data = match result {
+            Ok(data) => data,
+            Err(err) => {
+                if let Some(guard) = leader {
+                    guard.finish(InFlightOutcome::Failed(err.kind(), err.to_string()));
+                }
+                return Err(err);
+            }
+        };
+
+        if skip_cache_insert {
+            self.frame_data = FrameBuf::Owned(data);
+            self.frame_memory = frame_memory;
+        } else {
+            match self.cache.insert(best, data, frame_memory, leader) {
+                Ok((cached, evicted_buf)) => {
+                    self.frame_data = FrameBuf::Shared(cached);
+                    self.frame_memory = None;
+                    if evicted_buf.capacity() > reusable.capacity() {
+                        reusable = evicted_buf;
+                    }
+                }
+                Err((data, memory)) => {
+                    self.frame_data = FrameBuf::Owned(data);
+                    self.frame_memory = memory;
                 }
             }
         }
-        self.frame_data = match prefetched {
-            Some((data, reservation)) => {
-                if ratarmount_core::budget::MemoryBudget::global().enabled() {
-                    self.frame_reservation = Some(reservation);
-                }
-                data
-            }
-            None => {
-                self.stats.synchronous += 1;
-                let start = std::time::Instant::now();
-                let result = decode_frame(
-                    &self.backend,
-                    &self.frames[best],
-                    self.frame_size(best),
-                    self.options.threads > 1
-                        && self.options.readahead_bytes > 0
-                        && self.progress >= 128 * 1024,
-                    self.options.direct_io,
-                    std::mem::take(&mut reusable),
-                );
-                self.stats.synchronous_ns += start.elapsed().as_nanos() as u64;
-                result?
-            }
-        };
         self.frame_idx = Some(best);
         self.frame_start = self.frames[best].uncompressed_offset;
         self.prefetch(reusable);
@@ -1578,7 +2453,7 @@ impl Read for ZstdFrameReader {
             spool.seek(SeekFrom::Start(into as u64))?;
             spool.read_exact(&mut buf[..n])?;
         } else {
-            buf[..n].copy_from_slice(&self.frame_data[into..into + n]);
+            buf[..n].copy_from_slice(&self.frame_data.as_slice()[into..into + n]);
         }
         self.pos += n as u64;
         self.progress = self.progress.saturating_add(n as u64);
@@ -1704,12 +2579,25 @@ fn try_load_seek_table_from_reader<R: Read + Seek>(
     Ok((frames, d_off))
 }
 
-/// Scan zstd frames from a seekable reader; returns (frames, total uncompressed size).
+/// Scan zstd frames from a seekable reader without slurping the whole file;
+/// returns (frames, total uncompressed size).
 fn build_frame_map_from_reader<R: Read + Seek>(reader: &mut R) -> Result<(Vec<FrameInfo>, u64)> {
-    reader.seek(SeekFrom::Start(0))?;
-    let mut data = Vec::new();
-    reader.read_to_end(&mut data)?;
-    build_frame_map_from_bytes(&data)
+    let map = scan_zstd_frames_walk(reader)?;
+    let total_uncomp = map
+        .frames
+        .last()
+        .map_or(0, |f| f.uncompressed_offset + f.uncompressed_size);
+    let frames = map
+        .frames
+        .into_iter()
+        .map(|f| FrameInfo {
+            compressed_offset: f.compressed_offset,
+            uncompressed_offset: f.uncompressed_offset,
+            compressed_size: Some(f.compressed_size),
+            uncompressed_size: Some(f.uncompressed_size),
+        })
+        .collect();
+    Ok((frames, total_uncomp))
 }
 
 /// Exact compressed size + uncompressed size for the first zstd frame in `src`.
@@ -1721,7 +2609,12 @@ fn measure_frame_slice(src: &[u8]) -> Result<(u64, u64)> {
             "invalid frame compressed size {comp}"
         )));
     }
-    let frame = &src[..comp];
+    measure_frame_with_comp_size(&src[..comp], comp)
+}
+
+/// Measure uncompressed size for an exact single-frame slice whose compressed
+/// size `comp` has already been determined.
+fn measure_frame_with_comp_size(frame: &[u8], comp: usize) -> Result<(u64, u64)> {
     let frame_uncomp = match zstd::zstd_safe::get_frame_content_size(frame) {
         Ok(Some(n)) => n,
         Ok(None) | Err(_) => {
@@ -2225,7 +3118,9 @@ mod tests {
         );
         drop(reservation);
         let mut reader = reader;
-        reader.frames[1].compressed_size = Some(0);
+        let mut frames = reader.frames.to_vec();
+        frames[1].compressed_size = Some(0);
+        reader.frames = Arc::from(frames);
         assert_eq!(reader.compressed_prefetch_range(1, 128 * 1024), None);
     }
 
@@ -2296,7 +3191,9 @@ mod tests {
     #[test]
     fn regression_decode_ahead_wrong_frame_size_returns_error() {
         let (_dir, mut reader, _) = ahead_fixture(4, 512 * 1024);
-        reader.frames[1].uncompressed_offset -= 1;
+        let mut frames = reader.frames.to_vec();
+        frames[1].uncompressed_offset -= 1;
+        reader.frames = Arc::from(frames);
         assert_eq!(
             reader.read(&mut [0; 1]).unwrap_err().kind(),
             io::ErrorKind::InvalidData
@@ -2454,7 +3351,7 @@ mod tests {
         assert_eq!(got, data[128 * 1024..256 * 1024]);
         reader.cancel();
         // Corrupt a later frame on disk; earlier valid bytes must still be returned.
-        let ZstdBackend::Path(path) = &reader.backend else {
+        let ZstdBackend::File { path, .. } = &reader.backend else {
             unreachable!()
         };
         let mut file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
@@ -3351,5 +4248,942 @@ mod tests {
                 assert_eq!(&last, &data[data.len() - 5..]);
             }
         }
+    }
+
+    /// Regression: sibling members packed into the same zstd frame (WebDataset
+    /// `--frame-per-sample`) must hit the shared decoded-frame cache with decode
+    /// count == 1 across multiple readers and share `Arc<[FrameInfo]>` O(1).
+    #[test]
+    fn regression_shared_frame_cache_hits_and_concurrent_readers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("webdataset.zst");
+
+        // Build 10 frames (exceeds 8-entry LRU so we also test eviction).
+        let mut frames_plain: Vec<Vec<u8>> = Vec::new();
+        let mut compressed = Vec::new();
+        let mut blocks = Vec::new();
+        let mut plain_off = 0u64;
+        for f in 0..10usize {
+            let mut payload = Vec::new();
+            // Simulate 4 sibling members (.bin, .json, .txt, .cls) in one frame.
+            for m in 0..4usize {
+                let tag = format!("frame{f:02}-member{m}-");
+                for k in 0..256usize {
+                    payload.extend_from_slice(tag.as_bytes());
+                    payload.push(((f * 37 + m * 13 + k) % 251) as u8);
+                }
+            }
+            blocks.push((compressed.len() as u64, plain_off));
+            let enc = encode_frame(&payload);
+            compressed.extend_from_slice(&enc);
+            plain_off += payload.len() as u64;
+            frames_plain.push(payload);
+        }
+        blocks.push((compressed.len() as u64, plain_off));
+        std::fs::write(&path, &compressed).unwrap();
+
+        let body = SeekableZstd::open_with_zstd_blocks(&path, 1, &blocks).unwrap();
+        let mut r0 = ZstdFrameReader::open(&body).unwrap();
+        let mut r1 = ZstdFrameReader::open(&body).unwrap();
+        let mut r2 = ZstdFrameReader::open(&body).unwrap();
+        let mut r3 = ZstdFrameReader::open(&body).unwrap();
+
+        // Frame metadata is shared via Arc<[FrameInfo]>, not cloned per reader.
+        assert!(Arc::ptr_eq(&r0.frames, &r1.frames));
+        assert!(Arc::ptr_eq(&r1.frames, &r2.frames));
+
+        // 4 independent readers read 4 sibling slices from frame 0.
+        let f0 = &frames_plain[0];
+        let quarter = f0.len() / 4;
+        for (i, r) in [&mut r0, &mut r1, &mut r2, &mut r3].into_iter().enumerate() {
+            let start = i * quarter;
+            r.seek(SeekFrom::Start(start as u64)).unwrap();
+            let mut buf = vec![0u8; quarter];
+            r.read_exact(&mut buf).unwrap();
+            assert_eq!(buf, f0[start..start + quarter]);
+        }
+        // Only the first reader decoded frame 0; the other 3 hit the shared LRU.
+        assert_eq!(r0.stats.synchronous, 1);
+        assert_eq!(r1.stats.synchronous, 0);
+        assert_eq!(r2.stats.synchronous, 0);
+        assert_eq!(r3.stats.synchronous, 0);
+        assert_eq!(body.cache.hits.load(Ordering::Relaxed), 3);
+
+        // Concurrent threads opening independent readers on the same frames.
+        let expected_all: Arc<Vec<u8>> = Arc::new(frames_plain.concat());
+        let hits_before = body.cache.hits.load(Ordering::Relaxed);
+        std::thread::scope(|scope| {
+            for t in 0..8usize {
+                let body = Arc::clone(&body);
+                let expected_all = Arc::clone(&expected_all);
+                let blocks = &blocks;
+                scope.spawn(move || {
+                    for iter in 0..16usize {
+                        let f_idx = (t + iter) % 4; // hot working set of 4 frames
+                        let start = blocks[f_idx].1;
+                        let len = (blocks[f_idx + 1].1 - start) as usize;
+                        let mut r = body.open_reader().unwrap();
+                        r.seek(SeekFrom::Start(start)).unwrap();
+                        let mut got = vec![0u8; len];
+                        r.read_exact(&mut got).unwrap();
+                        assert_eq!(got, expected_all[start as usize..start as usize + len]);
+                    }
+                });
+            }
+        });
+        assert!(
+            body.cache.hits.load(Ordering::Relaxed) > hits_before,
+            "concurrent readers should hit shared cache"
+        );
+
+        // Reading 40 frames (> 32-entry LRU) must bound cache size to <= 32 entries.
+        let mut many_compressed = Vec::new();
+        let mut many_blocks = Vec::new();
+        let mut many_off = 0u64;
+        for f in 0..40usize {
+            let p = vec![(f % 251) as u8; 512];
+            many_blocks.push((many_compressed.len() as u64, many_off));
+            many_compressed.extend_from_slice(&encode_frame(&p));
+            many_off += p.len() as u64;
+        }
+        many_blocks.push((many_compressed.len() as u64, many_off));
+        let many_body = SeekableZstd::open_with_zstd_blocks_from_reader(
+            Cursor::new(many_compressed),
+            1,
+            "many.zst",
+            &many_blocks,
+        )
+        .unwrap();
+        for (f_idx, &(_, data_off)) in many_blocks.iter().enumerate().take(40) {
+            let mut r = ZstdFrameReader::open(&many_body).unwrap();
+            r.seek(SeekFrom::Start(data_off)).unwrap();
+            let mut b = [0u8; 16];
+            r.read_exact(&mut b).unwrap();
+            assert_eq!(b, [(f_idx % 251) as u8; 16]);
+        }
+        assert_eq!(many_body.cache.len(), SHARED_FRAME_CACHE_MAX_ENTRIES);
+        assert_eq!(
+            many_body.cache.cached_indices(),
+            (40 - SHARED_FRAME_CACHE_MAX_ENTRIES..40).collect::<Vec<_>>()
+        );
+    }
+
+    /// Regression: 8 MiB + 512 B frames (real-world TAR record boundary) must
+    /// cache cleanly in `SharedFrameCache`; LRU order, byte-cap eviction, and
+    /// over-allocated `Vec` shrinking must all hold.
+    #[test]
+    fn regression_shared_frame_cache_8mib_plus_boundary_and_lru_order() {
+        // 8 MiB + 512 B frame (previously missed an 8 MiB entry cap).
+        let big_len = 8 * 1024 * 1024 + 512;
+        let big_frame: Vec<u8> = (0..big_len)
+            .map(|i| ((i * 7 + i / 4099) % 251) as u8)
+            .collect();
+        let small_frame = b"second-small-frame-payload".to_vec();
+        let c0 = encode_frame(&big_frame);
+        let c1 = encode_frame(&small_frame);
+        let blocks = [
+            (0u64, 0u64),
+            (c0.len() as u64, big_len as u64),
+            (
+                (c0.len() + c1.len()) as u64,
+                (big_len + small_frame.len()) as u64,
+            ),
+        ];
+        let mut combined = c0;
+        combined.extend_from_slice(&c1);
+        let body = SeekableZstd::open_with_zstd_blocks_from_reader(
+            Cursor::new(combined),
+            1,
+            "8mib-plus.zst",
+            &blocks,
+        )
+        .unwrap();
+
+        let mut r0 = ZstdFrameReader::open(&body).unwrap();
+        let mut r1 = ZstdFrameReader::open(&body).unwrap();
+        let mut head0 = [0u8; 64];
+        r0.read_exact(&mut head0).unwrap();
+        assert_eq!(&head0, &big_frame[..64]);
+        // Second reader reads tail of the same 8 MiB + 512 B frame -> zero-decode cache hit.
+        r1.seek(SeekFrom::Start((big_len - 64) as u64)).unwrap();
+        let mut tail1 = [0u8; 64];
+        r1.read_exact(&mut tail1).unwrap();
+        assert_eq!(&tail1, &big_frame[big_len - 64..]);
+        assert_eq!(r0.stats.synchronous, 1);
+        assert_eq!(r1.stats.synchronous, 0);
+        assert_eq!(body.cache.hits.load(Ordering::Relaxed), 1);
+
+        // Unit test LRU eviction order, byte-cap eviction, and Vec shrink-on-insert.
+        let mut cache = SharedFrameCache::new();
+        cache.max_entries = 3;
+        cache.max_bytes = 1024;
+        cache.max_entry_bytes = 512;
+
+        // Over-allocated 2x-capacity Vec must shrink on insert so it isn't retained oversized.
+        let mut oversized = Vec::with_capacity(512);
+        oversized.extend_from_slice(&[1u8; 256]);
+        let (entry0, _) = cache.insert(0, oversized, None, None).unwrap();
+        assert_eq!(entry0.data.capacity(), 256);
+
+        let _ = cache.insert(1, vec![2u8; 256], None, None).unwrap();
+        let _ = cache.insert(2, vec![3u8; 256], None, None).unwrap();
+        // Touch frame 0 so LRU order becomes [1, 2, 0].
+        assert!(cache.get(0).is_some());
+        assert_eq!(cache.cached_indices(), vec![1, 2, 0]);
+        // Inserting frame 3 (entry cap = 3) must evict frame 1 (oldest untouched), keeping [2, 0, 3].
+        let _ = cache.insert(3, vec![4u8; 256], None, None).unwrap();
+        assert_eq!(cache.cached_indices(), vec![2, 0, 3]);
+        // Inserting frame 4 of 512 bytes (byte cap = 1024; current 768 + 512 = 1280 > 1024)
+        // must evict frame 2 (256 B), keeping [0, 3, 4] (1024 B).
+        let _ = cache.insert(4, vec![5u8; 512], None, None).unwrap();
+        assert_eq!(cache.cached_indices(), vec![0, 3, 4]);
+    }
+
+    /// Regression: N concurrent cold misses on the same uncached frame must
+    /// deduplicate via single-flight so only 1 thread decodes the frame, and
+    /// cold-miss decode errors must propagate cleanly without hanging waiters.
+    #[test]
+    fn regression_shared_frame_cache_single_flight_cold_miss() {
+        struct GatedCursor {
+            inner: Cursor<Vec<u8>>,
+            reads: Arc<AtomicU64>,
+            armed: Arc<AtomicBool>,
+            started_tx: Option<mpsc::Sender<()>>,
+            release: Arc<(Mutex<bool>, Condvar)>,
+        }
+
+        impl Read for GatedCursor {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.armed.load(Ordering::Acquire) {
+                    self.reads.fetch_add(1, Ordering::AcqRel);
+                    if let Some(tx) = self.started_tx.take() {
+                        let _ = tx.send(());
+                        let (lock, cv) = &*self.release;
+                        let mut guard = lock.lock().unwrap();
+                        while !*guard {
+                            guard = cv.wait(guard).unwrap();
+                        }
+                    }
+                }
+                self.inner.read(buf)
+            }
+        }
+
+        impl Seek for GatedCursor {
+            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+                self.inner.seek(pos)
+            }
+        }
+
+        let plain0: Vec<u8> = (0..64 * 1024).map(|i| ((i * 23) % 251) as u8).collect();
+        let plain1: Vec<u8> = (0..16 * 1024).map(|i| ((i * 41) % 251) as u8).collect();
+        let c0 = encode_frame(&plain0);
+        let c1 = encode_frame(&plain1);
+        let blocks = [
+            (0u64, 0u64),
+            (c0.len() as u64, plain0.len() as u64),
+            (
+                (c0.len() + c1.len()) as u64,
+                (plain0.len() + plain1.len()) as u64,
+            ),
+        ];
+        let mut combined = c0;
+        combined.extend_from_slice(&c1);
+
+        let reads = Arc::new(AtomicU64::new(0));
+        let armed = Arc::new(AtomicBool::new(false));
+        let (started_tx, started_rx) = mpsc::channel();
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let body = SeekableZstd::open_with_zstd_blocks_from_reader(
+            GatedCursor {
+                inner: Cursor::new(combined),
+                reads: Arc::clone(&reads),
+                armed: Arc::clone(&armed),
+                started_tx: Some(started_tx),
+                release: Arc::clone(&release),
+            },
+            1,
+            "singleflight.zst",
+            &blocks,
+        )
+        .unwrap();
+        // Arm gate after terminal validation completes.
+        armed.store(true, Ordering::Release);
+
+        const N: usize = 8;
+        let total_sync = Arc::new(AtomicU64::new(0));
+        let plain0 = Arc::new(plain0);
+        std::thread::scope(|scope| {
+            // Spawn leader first so it deterministically holds the in-flight slot.
+            let b0 = Arc::clone(&body);
+            let p0 = Arc::clone(&plain0);
+            let ts0 = Arc::clone(&total_sync);
+            let leader = scope.spawn(move || {
+                let mut r = ZstdFrameReader::open(&b0).unwrap();
+                let mut got = vec![0u8; p0.len()];
+                r.read_exact(&mut got).unwrap();
+                assert_eq!(got, *p0);
+                ts0.fetch_add(r.stats.synchronous, Ordering::AcqRel);
+            });
+            started_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("leader must start reading");
+
+            // Spawn N - 1 concurrent waiters on the exact same uncached frame 0.
+            let mut waiters = Vec::new();
+            for i in 1..N {
+                let bi = Arc::clone(&body);
+                let pi = Arc::clone(&plain0);
+                let tsi = Arc::clone(&total_sync);
+                waiters.push(scope.spawn(move || {
+                    let mut r = ZstdFrameReader::open(&bi).unwrap();
+                    let off = (i * 1024) as u64;
+                    r.seek(SeekFrom::Start(off)).unwrap();
+                    let mut slice = [0u8; 1024];
+                    r.read_exact(&mut slice).unwrap();
+                    assert_eq!(&slice, &pi[off as usize..off as usize + 1024]);
+                    tsi.fetch_add(r.stats.synchronous, Ordering::AcqRel);
+                }));
+            }
+
+            // Wait deterministically until all N - 1 waiters are parked on frame 0.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while body.cache.in_flight_waiters(0) < N - 1 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for single-flight waiters ({}/{})",
+                    body.cache.in_flight_waiters(0),
+                    N - 1
+                );
+                std::thread::yield_now();
+            }
+
+            // Release the leader; all N threads complete from 1 decode.
+            *release.0.lock().unwrap() = true;
+            release.1.notify_all();
+            leader.join().unwrap();
+            for h in waiters {
+                h.join().unwrap();
+            }
+        });
+
+        assert_eq!(
+            total_sync.load(Ordering::Acquire),
+            1,
+            "single-flight must decode frame 0 exactly once across {N} concurrent readers"
+        );
+        assert_eq!(reads.load(Ordering::Acquire), 1);
+        assert!(body.cache.hits.load(Ordering::Relaxed) >= (N - 1) as u64);
+    }
+
+    /// Regression: prefetched frames populate `SharedFrameCache` for sibling
+    /// readers, and `ensure_frame` checks `SharedFrameCache` before blocking on
+    /// an in-flight `pending.result.recv()`.
+    #[test]
+    fn regression_prefetch_populates_shared_cache_and_checks_before_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prefetch-cache.zst");
+        let frame_sz = 128 * 1024;
+        let mut expected = Vec::new();
+        let mut compressed = Vec::new();
+        let mut blocks = Vec::new();
+        for f in 0..4usize {
+            let plain: Vec<u8> = (0..frame_sz).map(|i| ((f * 29 + i) % 251) as u8).collect();
+            blocks.push((compressed.len() as u64, expected.len() as u64));
+            compressed.extend_from_slice(&encode_frame(&plain));
+            expected.extend_from_slice(&plain);
+        }
+        blocks.push((compressed.len() as u64, expected.len() as u64));
+        std::fs::write(&path, &compressed).unwrap();
+
+        let body = SeekableZstd::open_with_zstd_blocks_options(
+            &path,
+            ZstdReadOptions {
+                threads: 4,
+                readahead_bytes: 512 * 1024,
+                direct_io: false,
+            },
+            &blocks,
+        )
+        .unwrap();
+
+        // Part 1: reader 1 reads sequentially (prefetched frames 1..3), populating SharedFrameCache.
+        let mut r1 = ZstdFrameReader::open(&body).unwrap();
+        let mut got = Vec::new();
+        r1.read_to_end(&mut got).unwrap();
+        assert_eq!(got, expected);
+        assert!(r1.stats.prefetched > 0);
+        // Sibling reader 2 reads prefetched frame 2 -> zero-decode cache hit!
+        let mut r2 = ZstdFrameReader::open(&body).unwrap();
+        r2.seek(SeekFrom::Start(blocks[2].1)).unwrap();
+        let mut slice = [0u8; 64];
+        r2.read_exact(&mut slice).unwrap();
+        assert_eq!(
+            &slice,
+            &expected[blocks[2].1 as usize..blocks[2].1 as usize + 64]
+        );
+        assert_eq!(r2.stats.synchronous, 0);
+
+        // Part 2: reader 3 has a blocked (never-sending) pending entry for frame 2,
+        // which is already cached in SharedFrameCache -> must hit cache immediately
+        // without blocking on `pending.result.recv()`.
+        let mut r3 = ZstdFrameReader::open(&body).unwrap();
+        let (_tx, rx) = mpsc::channel();
+        r3.pending.push_back(PendingFrame {
+            index: 2,
+            result: rx,
+        });
+        r3.pos = blocks[2].1; // set pos directly without cancel()
+        let mut slice3 = [0u8; 64];
+        r3.read_exact(&mut slice3).unwrap();
+        assert_eq!(
+            &slice3,
+            &expected[blocks[2].1 as usize..blocks[2].1 as usize + 64]
+        );
+        assert_eq!(r3.stats.waited, 0);
+        assert_eq!(r3.stats.synchronous, 0);
+    }
+
+    /// Regression: variable-size multi-frame decode-ahead must recycle buffers
+    /// within `[bytes, 2*bytes]`, serve random seeks, reject corrupted/truncated/
+    /// skippable frames without poisoning the thread-local DCtx, handle nested
+    /// zstd-in-zstd, and reject empty/skippable-only/truncated streams in
+    /// `build_frame_map_from_reader`.
+    #[test]
+    fn regression_variable_frames_recycle_corrupt_and_nested() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("variable.zst");
+
+        // 40 frames (> 32-entry shared LRU) with varying sizes (100..160 KiB) so
+        // exact-size equality would be 0% reuse and eviction-to-prefetch recycling fires.
+        let mut expected = Vec::new();
+        let mut compressed = Vec::new();
+        let mut blocks = Vec::new();
+        for i in 0..40usize {
+            let sz = 156_000 - (i % 8) * 7_000;
+            let frame_plain: Vec<u8> = (0..sz).map(|j| ((i * 53 + j * 19) % 251) as u8).collect();
+            blocks.push((compressed.len() as u64, expected.len() as u64));
+            compressed.extend_from_slice(&encode_frame(&frame_plain));
+            expected.extend_from_slice(&frame_plain);
+        }
+        blocks.push((compressed.len() as u64, expected.len() as u64));
+        std::fs::write(&path, &compressed).unwrap();
+
+        let body = SeekableZstd::open_with_zstd_blocks_options(
+            &path,
+            ZstdReadOptions {
+                threads: 4,
+                readahead_bytes: 1024 * 1024,
+                direct_io: false,
+            },
+            &blocks,
+        )
+        .unwrap();
+        let mut reader = ZstdFrameReader::open(&body).unwrap();
+        let mut got = Vec::new();
+        reader.read_to_end(&mut got).unwrap();
+        assert_eq!(got, expected);
+        assert!(
+            reader.stats.reused > 0,
+            "variable-size frames must recycle buffers, stats={:?}",
+            reader.stats
+        );
+
+        // Random seeks across variable-size frame boundaries.
+        for offset in [
+            0u64,
+            155_990,
+            500_000,
+            1_234_567,
+            expected.len() as u64 - 64,
+        ] {
+            reader.seek(SeekFrom::Start(offset)).unwrap();
+            let mut chunk = [0u8; 64];
+            reader.read_exact(&mut chunk).unwrap();
+            assert_eq!(&chunk, &expected[offset as usize..offset as usize + 64]);
+        }
+
+        // Corrupted frame payload must return InvalidData and NOT poison TLS DCtx.
+        let corrupt_path = dir.path().join("corrupt.zst");
+        let mut corrupt_bytes = compressed.clone();
+        // Flip bytes near the end of frame 2 (inside its payload/checksum).
+        let f2_start = blocks[2].0 as usize;
+        let f2_end = blocks[3].0 as usize;
+        for b in &mut corrupt_bytes[f2_end - 8..f2_end - 2] {
+            *b ^= 0xFF;
+        }
+        assert!(f2_start < f2_end - 8);
+        std::fs::write(&corrupt_path, &corrupt_bytes).unwrap();
+        let corrupt_body = SeekableZstd::open_with_zstd_blocks(&corrupt_path, 1, &blocks).unwrap();
+        let mut cr = corrupt_body.open_reader().unwrap();
+        cr.seek(SeekFrom::Start(blocks[2].1)).unwrap();
+        let err = cr.read(&mut [0u8; 64]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        // Subsequent decode of a valid frame on the same thread must still succeed.
+        cr.seek(SeekFrom::Start(blocks[3].1)).unwrap();
+        let mut ok_buf = [0u8; 64];
+        cr.read_exact(&mut ok_buf).unwrap();
+        assert_eq!(
+            &ok_buf,
+            &expected[blocks[3].1 as usize..blocks[3].1 as usize + 64]
+        );
+
+        // `decode_frame_bulk` with skippable frame & truncated frame.
+        let skip = skippable_frame(b"skip-me");
+        let skip_backend =
+            ZstdBackend::Shared(Arc::new(Mutex::new(Box::new(Cursor::new(skip.clone())))));
+        let skip_info = FrameInfo {
+            compressed_offset: 0,
+            uncompressed_offset: 0,
+            compressed_size: Some(skip.len() as u64),
+            uncompressed_size: Some(16),
+        };
+        assert_eq!(
+            decode_frame(&skip_backend, &skip_info, 16, false, Vec::new())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(
+            decode_frame(&skip_backend, &skip_info, 0, false, Vec::new())
+                .unwrap()
+                .is_empty()
+        );
+
+        let valid_frame = encode_frame(b"truncated-frame-test-payload");
+        let trunc = valid_frame[..valid_frame.len() - 4].to_vec();
+        let trunc_backend =
+            ZstdBackend::Shared(Arc::new(Mutex::new(Box::new(Cursor::new(trunc.clone())))));
+        let trunc_info = FrameInfo {
+            compressed_offset: 0,
+            uncompressed_offset: 0,
+            compressed_size: Some(trunc.len() as u64),
+            uncompressed_size: Some(28),
+        };
+        assert_eq!(
+            decode_frame(&trunc_backend, &trunc_info, 28, false, Vec::new())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // `build_frame_map_from_reader` on empty, skippable-only, and truncated streams.
+        assert!(build_frame_map_from_reader(&mut Cursor::new(Vec::<u8>::new())).is_err());
+        assert!(build_frame_map_from_reader(&mut Cursor::new(skip)).is_err());
+        assert!(build_frame_map_from_reader(&mut Cursor::new(trunc)).is_err());
+
+        // Nested zstd-inside-zstd on the same thread must not hit TLS RefCell re-entrancy panic.
+        let inner_frames: [&[u8]; 3] = [b"inner-frame-zero", b"inner-frame-one!!", b"inner-2"];
+        let mut inner_zst = Vec::new();
+        for p in inner_frames {
+            inner_zst.extend_from_slice(&encode_frame(p));
+        }
+        let mid = inner_zst.len() / 2;
+        let mut outer_zst = Vec::new();
+        outer_zst.extend_from_slice(&encode_frame(&inner_zst[..mid]));
+        outer_zst.extend_from_slice(&encode_frame(&inner_zst[mid..]));
+        let outer = open_seekable_zstd_from_reader(Cursor::new(outer_zst), "outer.zst").unwrap();
+        let outer_reader = outer.open_reader().unwrap();
+        let inner = open_seekable_zstd_from_reader(outer_reader, "inner.zst").unwrap();
+        let mut nested_out = Vec::new();
+        inner
+            .open_reader()
+            .unwrap()
+            .read_to_end(&mut nested_out)
+            .unwrap();
+        assert_eq!(nested_out, inner_frames.concat());
+    }
+
+    /// Regression: `open_seekable_zstd_from_reader` and `export_zstd_blocks_from_reader`
+    /// on a multi-frame stream without a seek table must stream via `scan_zstd_frames_walk`
+    /// instead of slurping the whole file via `read_to_end`.
+    #[test]
+    fn regression_non_seek_table_reader_streams_without_slurping() {
+        const PLAIN: u64 = 200 * 1024;
+        let mut raw = Vec::new();
+        let mut compressed = Vec::new();
+        for seed in [0x1111_2222u64, 0x3333_4444u64, 0x5555_6666u64] {
+            let mut plain = Vec::with_capacity(PLAIN as usize);
+            XorShiftBytes::new(seed, PLAIN)
+                .read_to_end(&mut plain)
+                .unwrap();
+            encode_zstd_frame_to(plain.as_slice(), &mut compressed, 1).unwrap();
+            raw.extend_from_slice(&plain);
+        }
+        let file_len = compressed.len() as u64;
+        assert!(file_len > SCAN_FRAME_WINDOW_START as u64);
+
+        let mut mock_export = NoSlurp {
+            inner: Cursor::new(compressed.clone()),
+            file_len,
+            max_read_len: 0,
+        };
+        let blocks = export_zstd_blocks_from_reader(&mut mock_export).unwrap();
+        assert_eq!(blocks.len(), 4); // 3 frames + sentinel
+        assert!((mock_export.max_read_len as u64) < file_len);
+
+        let mock_open = NoSlurp {
+            inner: Cursor::new(compressed),
+            file_len,
+            max_read_len: 0,
+        };
+        let body = open_seekable_zstd_from_reader(mock_open, "stream://multi.zst").unwrap();
+        assert_eq!(body.kind(), "zstd-frames");
+        assert_eq!(body.checkpoint_count(), 3);
+        assert_eq!(body.size(), raw.len() as u64);
+
+        let mut r = body.open_reader().unwrap();
+        r.seek(SeekFrom::Start(PLAIN + 1234)).unwrap();
+        let mut slice = [0u8; 256];
+        r.read_exact(&mut slice).unwrap();
+        assert_eq!(
+            &slice,
+            &raw[(PLAIN + 1234) as usize..(PLAIN + 1234 + 256) as usize]
+        );
+    }
+
+    /// Regression: shared decoded-frame cache must register with `MemoryPool`
+    /// and evict cached frames under budget pressure.
+    #[test]
+    fn regression_memory_budget_shared_frame_cache_shrinks_on_pressure() {
+        let name = std::thread::current().name().unwrap().to_string();
+        if std::env::var("RATARMOUNT_BUDGET_TEST").ok().as_deref() != Some(&name) {
+            assert!(std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--nocapture"])
+                .env("RATARMOUNT_BUDGET_TEST", &name)
+                .status()
+                .unwrap()
+                .success());
+            return;
+        }
+        // Budget = 2 MiB -> per-pool cap = 256 KiB.
+        ratarmount_core::budget::MemoryBudget::install(2 * 1024 * 1024).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("budget-cache.zst");
+        let frame_sz = 64 * 1024;
+        let mut expected = Vec::new();
+        let mut compressed = Vec::new();
+        let mut blocks = Vec::new();
+        for f in 0..6usize {
+            let plain: Vec<u8> = (0..frame_sz).map(|i| ((f * 17 + i) % 251) as u8).collect();
+            blocks.push((compressed.len() as u64, expected.len() as u64));
+            compressed.extend_from_slice(&encode_frame(&plain));
+            expected.extend_from_slice(&plain);
+        }
+        blocks.push((compressed.len() as u64, expected.len() as u64));
+        std::fs::write(&path, &compressed).unwrap();
+
+        let body = SeekableZstd::open_with_zstd_blocks(&path, 1, &blocks).unwrap();
+        // Read frames 0..3 with short-lived readers to populate the shared cache (4 * 64 KiB = 256 KiB).
+        for f in 0..4usize {
+            let mut r = body.open_reader().unwrap();
+            r.seek(SeekFrom::Start(blocks[f].1)).unwrap();
+            let mut buf = [0u8; 32];
+            r.read_exact(&mut buf).unwrap();
+            assert_eq!(
+                &buf,
+                &expected[blocks[f].1 as usize..blocks[f].1 as usize + 32]
+            );
+        }
+        assert_eq!(body.cache.cached_indices(), vec![0, 1, 2, 3]);
+        assert!(
+            ratarmount_core::budget::MemoryBudget::global()
+                .snapshot()
+                .reserved
+                > 0
+        );
+
+        // Routine LRU replacement (reading frame 4 at the 256 KiB pool cap) must
+        // evict ONLY oldest frame 0 via `evict_for_budget` and preserve [1, 2, 3, 4],
+        // without triggering process-wide `on_pressure` shrink hooks.
+        let pressure_fired = Arc::new(AtomicU64::new(0));
+        let pf = Arc::clone(&pressure_fired);
+        let probe_pool = ratarmount_core::budget::MemoryPool::global(
+            "zstd-pressure-probe",
+            256 * 1024,
+            ratarmount_core::budget::Priority::Speculative,
+        );
+        let _probe_hook = probe_pool.on_pressure(move || {
+            pf.fetch_add(1, Ordering::AcqRel);
+        });
+        {
+            let mut r = body.open_reader().unwrap();
+            r.seek(SeekFrom::Start(blocks[4].1)).unwrap();
+            let mut buf = [0u8; 32];
+            r.read_exact(&mut buf).unwrap();
+            assert_eq!(
+                &buf,
+                &expected[blocks[4].1 as usize..blocks[4].1 as usize + 32]
+            );
+        }
+        assert_eq!(
+            pressure_fired.load(Ordering::Acquire),
+            0,
+            "routine budgeted LRU replacement must not cascade process-wide pressure"
+        );
+        assert_eq!(body.cache.cached_indices(), vec![1, 2, 3, 4]);
+
+        // Genuine external pressure (requesting 256 KiB from "zstd-frame") must still
+        // invoke `on_pressure` to shrink the shared cache so the reservation succeeds.
+        let pool = zstd_frame_memory_pool();
+        let guard = pool
+            .reserve(256 * 1024)
+            .expect("shared cache pressure hook must free budget");
+        assert_eq!(body.cache.len(), 0);
+        drop(guard);
+
+        // Reads after eviction still decode and return exact bytes.
+        let mut actual = Vec::new();
+        body.open_reader()
+            .unwrap()
+            .read_to_end(&mut actual)
+            .unwrap();
+        assert_eq!(actual, expected);
+        drop(body);
+        assert_eq!(
+            ratarmount_core::budget::MemoryBudget::global()
+                .snapshot()
+                .reserved,
+            0
+        );
+    }
+
+    /// Regression: when a single-flight cold-miss leader stalls past the bounded
+    /// wait timeout, a concurrent waiter must fall back to a local decode and
+    /// return exact bytes without blocking on or disturbing the leader's slot;
+    /// once released, the leader completes cleanly with no duplicate/poisoned state.
+    #[test]
+    fn regression_shared_frame_cache_waiter_falls_back_on_stalled_leader() {
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stalled-leader.zst");
+        let plain0: Vec<u8> = (0..64 * 1024).map(|i| ((i * 19 + 5) % 251) as u8).collect();
+        let plain1: Vec<u8> = (0..16 * 1024).map(|i| ((i * 37 + 3) % 251) as u8).collect();
+        let c0 = encode_frame(&plain0);
+        let c1 = encode_frame(&plain1);
+        let blocks = [
+            (0u64, 0u64),
+            (c0.len() as u64, plain0.len() as u64),
+            (
+                (c0.len() + c1.len()) as u64,
+                (plain0.len() + plain1.len()) as u64,
+            ),
+        ];
+        let mut combined = c0;
+        combined.extend_from_slice(&c1);
+        std::fs::write(&path, &combined).unwrap();
+
+        let mut body = SeekableZstd::open_with_zstd_blocks(&path, 1, &blocks).unwrap();
+        Arc::get_mut(&mut body).unwrap().cache = Arc::new(SharedFrameCache::with_limits(
+            SHARED_FRAME_CACHE_MAX_ENTRIES,
+            SHARED_FRAME_CACHE_MAX_BYTES,
+            SHARED_FRAME_CACHE_MAX_ENTRY_BYTES,
+            Duration::from_millis(30),
+        ));
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let plain0 = Arc::new(plain0);
+
+        std::thread::scope(|scope| {
+            let b_leader = Arc::clone(&body);
+            let p_leader = Arc::clone(&plain0);
+            let rel_leader = Arc::clone(&release);
+            let leader = scope.spawn(move || {
+                let mut r = ZstdFrameReader::open(&b_leader).unwrap();
+                let tx = Mutex::new(Some(started_tx));
+                r.sync_decode_hook = Some(Arc::new(move || {
+                    if let Some(tx) = tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let (lock, cv) = &*rel_leader;
+                    let mut guard = lock.lock().unwrap();
+                    while !*guard {
+                        guard = cv.wait(guard).unwrap();
+                    }
+                }));
+                let mut got = vec![0u8; p_leader.len()];
+                r.read_exact(&mut got).unwrap();
+                assert_eq!(got, *p_leader);
+                r.stats.synchronous
+            });
+
+            started_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("leader must enter sync decode and stall");
+            assert!(body.cache.has_in_flight(0));
+
+            // Waiter arrives while leader is stalled, hits the 30 ms timeout, and
+            // decodes frame 0 locally without blocking on or disturbing the leader.
+            let b_waiter = Arc::clone(&body);
+            let p_waiter = Arc::clone(&plain0);
+            let before = Instant::now();
+            let waiter = scope.spawn(move || {
+                let mut r = ZstdFrameReader::open(&b_waiter).unwrap();
+                r.seek(SeekFrom::Start(4096)).unwrap();
+                let mut slice = vec![0u8; 8192];
+                r.read_exact(&mut slice).unwrap();
+                assert_eq!(slice, p_waiter[4096..4096 + 8192]);
+                r.stats.synchronous
+            });
+            let waiter_sync = waiter.join().unwrap();
+            let elapsed = before.elapsed();
+            assert_eq!(waiter_sync, 1);
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "waiter must not block indefinitely on stalled leader (elapsed {elapsed:?})"
+            );
+            // Waiter must not disturb leader's in-flight slot or insert a duplicate entry.
+            assert!(body.cache.has_in_flight(0));
+            assert_eq!(body.cache.len(), 0);
+
+            // Release the stalled leader; it finishes cleanly and populates the cache once.
+            *release.0.lock().unwrap() = true;
+            release.1.notify_all();
+            assert_eq!(leader.join().unwrap(), 1);
+        });
+
+        assert!(!body.cache.has_in_flight(0));
+        assert_eq!(body.cache.len(), 1);
+        assert_eq!(body.cache.cached_indices(), vec![0]);
+
+        // Subsequent reader gets an instant cache hit (no poisoned state).
+        let mut r3 = ZstdFrameReader::open(&body).unwrap();
+        let mut head = [0u8; 64];
+        r3.read_exact(&mut head).unwrap();
+        assert_eq!(&head, &plain0[..64]);
+        assert_eq!(r3.stats.synchronous, 0);
+    }
+
+    /// Regression: a tight `SharedFrameCache` (at tight entry & byte caps forcing
+    /// constant `evict_for_budget` evictions) combined with tight `MemoryPool`
+    /// budget pressure and concurrent active single-flight leaders must never
+    /// deadlock and must return byte-accurate reads across all threads.
+    #[test]
+    fn regression_shared_frame_cache_eviction_under_memory_pool_pressure_no_deadlock() {
+        use std::time::Duration;
+
+        let name = std::thread::current().name().unwrap().to_string();
+        if std::env::var("RATARMOUNT_BUDGET_TEST").ok().as_deref() != Some(&name) {
+            assert!(std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--nocapture"])
+                .env("RATARMOUNT_BUDGET_TEST", &name)
+                .status()
+                .unwrap()
+                .success());
+            return;
+        }
+        // Tight global budget = 1 MiB -> "zstd-frame" pool cap = 128 KiB.
+        ratarmount_core::budget::MemoryBudget::install(1024 * 1024).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pressure-stress.zst");
+        const FRAMES: usize = 16;
+        const FRAME_SZ: usize = 32 * 1024;
+        let mut expected = Vec::with_capacity(FRAMES * FRAME_SZ);
+        let mut compressed = Vec::new();
+        let mut blocks = Vec::with_capacity(FRAMES + 1);
+        for f in 0..FRAMES {
+            let plain: Vec<u8> = (0..FRAME_SZ)
+                .map(|i| ((f * 31 + i * 7 + i / 257) % 251) as u8)
+                .collect();
+            blocks.push((compressed.len() as u64, expected.len() as u64));
+            compressed.extend_from_slice(&encode_frame(&plain));
+            expected.extend_from_slice(&plain);
+        }
+        blocks.push((compressed.len() as u64, expected.len() as u64));
+        std::fs::write(&path, &compressed).unwrap();
+
+        let mut body = SeekableZstd::open_with_zstd_blocks(&path, 1, &blocks).unwrap();
+        // Tiny cache (max 2 entries / 64 KiB) forces constant `evict_for_budget`
+        // and LRU evictions while sibling threads hold active single-flight slots.
+        Arc::get_mut(&mut body).unwrap().cache = Arc::new(SharedFrameCache::with_limits(
+            2,
+            64 * 1024,
+            64 * 1024,
+            Duration::from_secs(5),
+        ));
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let body_run = Arc::clone(&body);
+        let expected_run = Arc::new(expected);
+        let blocks_run = Arc::new(blocks);
+
+        let driver = std::thread::spawn(move || {
+            let stop_pressure = Arc::new(AtomicBool::new(false));
+            std::thread::scope(|scope| {
+                // Competing MemoryPool pressure threads repeatedly trigger `on_pressure`.
+                for _ in 0..2 {
+                    let stop = Arc::clone(&stop_pressure);
+                    scope.spawn(move || {
+                        let pool = zstd_frame_memory_pool();
+                        while !stop.load(Ordering::Acquire) {
+                            let _guard = pool.reserve(96 * 1024);
+                            std::thread::yield_now();
+                        }
+                    });
+                }
+
+                // 8 concurrent reader threads mixing overlapping hot frames
+                // (active single-flight leaders/waiters) and distinct frames
+                // (constant `evict_for_budget` + spool fallback under contention).
+                let mut readers = Vec::new();
+                for t in 0..8usize {
+                    let b = Arc::clone(&body_run);
+                    let exp = Arc::clone(&expected_run);
+                    let blks = Arc::clone(&blocks_run);
+                    readers.push(scope.spawn(move || {
+                        for iter in 0..64usize {
+                            let frame_idx = if iter % 2 == 0 {
+                                // Overlapping hot frames to maximize single-flight contention.
+                                iter % 3
+                            } else {
+                                // Distinct frames across all 16 frames to churn cache & budget.
+                                (t * 5 + iter) % FRAMES
+                            };
+                            let start = blks[frame_idx].1;
+                            let len = if iter % 7 == 0 && frame_idx + 1 < FRAMES {
+                                // Cross a frame boundary.
+                                FRAME_SZ + 1024
+                            } else {
+                                4096
+                            };
+                            let off = start + ((t * 113 + iter * 29) % (FRAME_SZ - 4096)) as u64;
+                            let capped_len = len.min(exp.len() - off as usize);
+                            let mut r = b.open_reader().unwrap();
+                            r.seek(SeekFrom::Start(off)).unwrap();
+                            let mut got = vec![0u8; capped_len];
+                            r.read_exact(&mut got).unwrap();
+                            assert_eq!(
+                                got,
+                                exp[off as usize..off as usize + capped_len],
+                                "byte mismatch at thread={t} iter={iter} off={off}"
+                            );
+                        }
+                    }));
+                }
+
+                for h in readers {
+                    h.join().unwrap();
+                }
+                stop_pressure.store(true, Ordering::Release);
+            });
+            let _ = done_tx.send(());
+        });
+
+        done_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("concurrent cache eviction under MemoryPool pressure deadlocked or timed out");
+        driver.join().unwrap();
+        drop(body);
+        assert_eq!(
+            ratarmount_core::budget::MemoryBudget::global()
+                .snapshot()
+                .reserved,
+            0
+        );
     }
 }

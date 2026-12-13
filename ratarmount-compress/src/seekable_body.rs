@@ -69,47 +69,87 @@ impl DecodedBody {
     }
 
     /// Decode `reader` fully into memory (if ≤ `memory_cap`) or a temp file.
+    ///
+    /// Reads into an in-memory `Vec<u8>` up to the effective memory limit first,
+    /// avoiding a temp-file write + read-back round-trip whenever the decoded
+    /// stream fits in memory. Only creates a `NamedTempFile` and spills the
+    /// buffered prefix plus remaining bytes if output exceeds the limit or a
+    /// budget reservation is refused.
     pub fn from_decoder(
         path: &Path,
         kind: &'static str,
         mut decoder: impl Read,
         memory_cap: u64,
     ) -> Result<Arc<Self>> {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = r###"internal-read:v1 {"id":"IR-B0260-M01","item":"<ratarmount_compress::seekable_body::DecodedBody>::from_decoder","disposition":"output-owner","mode_policy":"unchanged-from-e6ca64e","category":"output-owner","reason":"Preserve this reviewed output acquisition and its existing permissions.","creation":{"policy":"unchanged-from-e6ca64e","basis":"Retain the individually reviewed baseline creation and permission policy at this site."}}"###
-        )]
-        let mut tmp = NamedTempFile::new()?;
-        let size = copy(&mut decoder, &mut tmp)?;
-        tmp.flush()?;
         let pool = ratarmount_core::budget::MemoryPool::global(
             "seekable-body",
             DEFAULT_MEMORY_CAP,
             ratarmount_core::budget::Priority::Cache,
         );
-        let reservation = (size <= memory_cap).then(|| pool.reserve(size)).flatten();
-        if let Some(reservation) = reservation {
-            let mut data = Vec::with_capacity(size as usize);
-            tmp.as_file_mut().seek(SeekFrom::Start(0))?;
-            tmp.as_file_mut().read_to_end(&mut data)?;
-            Ok(Arc::new(Self {
-                path: path.to_path_buf(),
-                size,
-                kind,
-                inner: DecodedInner::Memory(Arc::new(MemoryBody {
-                    data,
-                    _reservation: reservation,
-                })),
-            }))
+        let max_in_memory = if pool.enabled() {
+            memory_cap.min(pool.cap())
         } else {
-            tmp.as_file().seek(SeekFrom::Start(0))?;
-            Ok(Arc::new(Self {
-                path: path.to_path_buf(),
-                size,
-                kind,
-                inner: DecodedInner::Temp(Arc::new(tmp)),
-            }))
+            memory_cap
+        };
+
+        let mut data = Vec::new();
+        let mut chunk = [0u8; 16 * 1024];
+        let mut overflow_len: Option<usize> = None;
+        loop {
+            let n = match decoder.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if (data.len() as u64).saturating_add(n as u64) > max_in_memory {
+                overflow_len = Some(n);
+                break;
+            }
+            data.extend_from_slice(&chunk[..n]);
         }
+
+        if overflow_len.is_none() {
+            let size = data.len() as u64;
+            if size <= memory_cap {
+                data.shrink_to_fit();
+                if let Some(reservation) = pool.reserve(data.capacity() as u64) {
+                    return Ok(Arc::new(Self {
+                        path: path.to_path_buf(),
+                        size,
+                        kind,
+                        inner: DecodedInner::Memory(Arc::new(MemoryBody {
+                            data,
+                            _reservation: reservation,
+                        })),
+                    }));
+                }
+            }
+        }
+
+        #[expect(
+            clippy::disallowed_methods,
+            reason = r###"internal-read:v1 {"id":"IR-B0260-M01","item":"<ratarmount_compress::seekable_body::DecodedBody>::from_decoder","disposition":"output-owner","mode_policy":"unchanged-from-e6ca64e","category":"output-owner","reason":"Preserve this reviewed output acquisition and its existing permissions.","creation":{"policy":"unchanged-from-e6ca64e","basis":"Retain the individually reviewed baseline creation and permission policy at this site."}}"###
+        )]
+        let mut tmp = NamedTempFile::new()?;
+        let mut size = data.len() as u64;
+        if !data.is_empty() {
+            tmp.write_all(&data)?;
+            drop(data);
+        }
+        if let Some(n) = overflow_len {
+            tmp.write_all(&chunk[..n])?;
+            size += n as u64;
+            size += copy(&mut decoder, &mut tmp)?;
+        }
+        tmp.flush()?;
+        tmp.as_file().seek(SeekFrom::Start(0))?;
+        Ok(Arc::new(Self {
+            path: path.to_path_buf(),
+            size,
+            kind,
+            inner: DecodedInner::Temp(Arc::new(tmp)),
+        }))
     }
 
     pub fn from_bytes(path: &Path, kind: &'static str, data: Vec<u8>) -> Result<Arc<Self>> {
@@ -271,6 +311,175 @@ mod memory_budget_tests {
             4
         );
         drop(reader);
+        assert_eq!(
+            ratarmount_core::budget::MemoryBudget::global()
+                .snapshot()
+                .reserved,
+            0
+        );
+    }
+
+    struct ChunkedReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        chunk: usize,
+    }
+
+    impl Read for ChunkedReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.pos >= self.data.len() {
+                return Ok(0);
+            }
+            let n = (self.data.len() - self.pos).min(self.chunk).min(buf.len());
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    /// Regression: `DecodedBody::from_decoder` must stay in memory without
+    /// creating a temp file when output is at or below `memory_cap`, and spill
+    /// cleanly (preserving buffered prefix + tail) when output exceeds `memory_cap`.
+    #[test]
+    fn regression_decoded_body_memory_fast_path_and_clean_spill() {
+        // Strictly below cap: stays in memory, no temp file created.
+        let small: Vec<u8> = (0..1024u32).map(|i| (i * 17 % 251) as u8).collect();
+        let body =
+            DecodedBody::from_decoder(Path::new("small.bin"), "test", small.as_slice(), 4096)
+                .unwrap();
+        assert!(body.temp_path().is_none());
+        assert!(matches!(body.inner, DecodedInner::Memory(_)));
+        assert_eq!(body.size(), small.len() as u64);
+        let mut got = Vec::new();
+        body.open_reader().unwrap().read_to_end(&mut got).unwrap();
+        assert_eq!(got, small);
+
+        // Exact boundary (size == memory_cap): stays in memory.
+        let exact: Vec<u8> = (0..2048u32).map(|i| (i * 29 % 253) as u8).collect();
+        let body = DecodedBody::from_decoder(
+            Path::new("exact.bin"),
+            "test",
+            ChunkedReader {
+                data: &exact,
+                pos: 0,
+                chunk: 300,
+            },
+            exact.len() as u64,
+        )
+        .unwrap();
+        assert!(body.temp_path().is_none());
+        assert!(matches!(body.inner, DecodedInner::Memory(_)));
+        got.clear();
+        body.open_reader().unwrap().read_to_end(&mut got).unwrap();
+        assert_eq!(got, exact);
+
+        // Exact + 1 boundary (size == memory_cap + 1): must spill to temp file.
+        let plus_one: Vec<u8> = (0..2049u32).map(|i| (i * 31 % 251) as u8).collect();
+        let body = DecodedBody::from_decoder(
+            Path::new("plus_one.bin"),
+            "test",
+            ChunkedReader {
+                data: &plus_one,
+                pos: 0,
+                chunk: 300,
+            },
+            2048,
+        )
+        .unwrap();
+        assert!(body.temp_path().is_some());
+        assert!(matches!(body.inner, DecodedInner::Temp(_)));
+        assert_eq!(body.size(), plus_one.len() as u64);
+        got.clear();
+        body.open_reader().unwrap().read_to_end(&mut got).unwrap();
+        assert_eq!(got, plus_one);
+
+        // Above cap after several chunks: spills buffered prefix + overflow chunk + tail.
+        let large: Vec<u8> = (0..50_000u32).map(|i| ((i * 13 + 7) % 251) as u8).collect();
+        let body = DecodedBody::from_decoder(
+            Path::new("large.bin"),
+            "test",
+            ChunkedReader {
+                data: &large,
+                pos: 0,
+                chunk: 1024,
+            },
+            4096,
+        )
+        .unwrap();
+        assert!(body.temp_path().is_some());
+        assert!(matches!(body.inner, DecodedInner::Temp(_)));
+        assert_eq!(body.size(), large.len() as u64);
+        let mut r = body.open_reader().unwrap();
+        got.clear();
+        r.read_to_end(&mut got).unwrap();
+        assert_eq!(got, large);
+        r.seek(SeekFrom::Start(4090)).unwrap();
+        let mut window = [0u8; 32];
+        r.read_exact(&mut window).unwrap();
+        assert_eq!(&window, &large[4090..4122]);
+
+        // Zero cap with non-empty data forces temp spool; empty data stays in memory.
+        let spooled =
+            DecodedBody::from_decoder(Path::new("spool.bin"), "spool", small.as_slice(), 0)
+                .unwrap();
+        assert!(spooled.temp_path().is_some());
+        got.clear();
+        spooled
+            .open_reader()
+            .unwrap()
+            .read_to_end(&mut got)
+            .unwrap();
+        assert_eq!(got, small);
+
+        let empty = DecodedBody::from_decoder(Path::new("empty.bin"), "spool", &[][..], 0).unwrap();
+        assert!(empty.temp_path().is_none());
+        assert_eq!(empty.size(), 0);
+    }
+
+    /// Regression: when a stream fits `max_in_memory` (`<= pool.cap()`) but the
+    /// global `MemoryBudget` is exhausted by other pools, `from_decoder` must
+    /// spill cleanly to a temp file without losing bytes or leaking reservations.
+    #[test]
+    fn regression_decoded_body_budget_refused_spills_cleanly() {
+        let name = std::thread::current().name().unwrap().to_string();
+        if std::env::var("RATARMOUNT_BUDGET_TEST").ok().as_deref() != Some(&name) {
+            assert!(std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--nocapture"])
+                .env("RATARMOUNT_BUDGET_TEST", &name)
+                .status()
+                .unwrap()
+                .success());
+            return;
+        }
+        // Budget = 512 bytes -> default pool cap = 64 bytes.
+        ratarmount_core::budget::MemoryBudget::install(512).unwrap();
+        // Fill global budget with an unrelated pool so `seekable-body` has cap=64
+        // (allowing our 32-byte payload to finish in-memory buffering), yet
+        // `pool.reserve(32)` is refused due to global exhaustion.
+        let other = ratarmount_core::budget::MemoryBudget::global().register(
+            "holder",
+            512,
+            512,
+            ratarmount_core::budget::Priority::Sqlite,
+        );
+        let held = other.reserve(500).unwrap();
+
+        let payload: Vec<u8> = (0..32u8).map(|i| i.wrapping_mul(7)).collect();
+        let body = DecodedBody::from_decoder(
+            Path::new("refused.bin"),
+            "test",
+            payload.as_slice(),
+            DEFAULT_MEMORY_CAP,
+        )
+        .unwrap();
+        assert!(body.temp_path().is_some());
+        assert!(matches!(body.inner, DecodedInner::Temp(_)));
+        assert_eq!(body.size(), 32);
+        let mut got = Vec::new();
+        body.open_reader().unwrap().read_to_end(&mut got).unwrap();
+        assert_eq!(got, payload);
+        drop(body);
+        drop(held);
         assert_eq!(
             ratarmount_core::budget::MemoryBudget::global()
                 .snapshot()
