@@ -473,6 +473,12 @@ fn import(
 /// After `import_in_progress` is durably committed under `FULL`, switch SQLite to
 /// `synchronous = OFF` for the bulk import; `finish_import` restores `FULL` before
 /// clearing the marker so the final commit fsyncs every imported row.
+///
+/// Crash-recovery contract: an interrupted import (process kill or power loss,
+/// which may leave either `import_in_progress` or a torn/corrupt database) is
+/// **discard-and-redo** — delete the destination directory and re-run import.
+/// Neither `fsck`, `seal`, nor overlay opens trust `files` rows from a torn or
+/// corrupt import database.
 fn begin_import(overlay: &WriteOverlay) -> Result<(), String> {
     let started = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1026,14 +1032,127 @@ mod sync_window_tests {
         assert!(report.is_clean());
 
         // Interrupted path: drop after begin_import without finish_import -> fsck reports import_incomplete.
-        let crashed =
-            crate::base_identity::fixtures::overlay_over(base, &crashed_dir, base_url, Vec::new())
-                .unwrap();
+        let crashed = crate::base_identity::fixtures::overlay_over(
+            base.clone(),
+            &crashed_dir,
+            base_url,
+            Vec::new(),
+        )
+        .unwrap();
         begin_import(&crashed).unwrap();
         write_entry(&crashed, "partial.txt", b"partial", S_IFREG | 0o644, 100.0).unwrap();
         drop(crashed);
         let report = ratarmount_compositing::overlay_fsck::fsck(&crashed_dir, false).unwrap();
         assert_eq!(report.import_incomplete, 1);
         assert!(!report.is_clean());
+        assert!(crate::base_identity::fixtures::seal(&crashed_dir, base).is_err());
+    }
+
+    /// Regression: an interrupted `synchronous = OFF` import that leaves a
+    /// truncated or garbled/corrupted overlay database is discard-and-redo:
+    /// `overlay fsck` (check & repair), `seal`, `WriteOverlay`, `ReadOnlyOverlayLayer`,
+    /// and `change_set` must all refuse it without trusting its `files` rows.
+    #[test]
+    fn regression_import_synchronous_off_torn_and_corrupt_db_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let base_dir = temp.path().join("base");
+        fs::create_dir(&base_dir).unwrap();
+        fs::write(base_dir.join("a.txt"), b"hello\n").unwrap();
+        let base: Arc<dyn MountSource> = Arc::new(FolderMountSource::new(&base_dir).unwrap());
+        let base_url = base_dir.to_str().unwrap();
+
+        let make_interrupted = |name: &str| -> PathBuf {
+            let dir = temp.path().join(name);
+            let ov = crate::base_identity::fixtures::overlay_over(
+                base.clone(),
+                &dir,
+                base_url,
+                Vec::new(),
+            )
+            .unwrap();
+            begin_import(&ov).unwrap();
+            write_entry(&ov, "partial.txt", b"partial", S_IFREG | 0o644, 100.0).unwrap();
+            ov.unlink("/a.txt").unwrap();
+            drop(ov);
+            dir
+        };
+
+        // (a) Truncated overlay DB left by an interrupted import (torn mid-page).
+        let truncated_dir = make_interrupted("truncated");
+        let trunc_db = truncated_dir.join(ratarmount_compositing::HIDDEN_DB);
+        let orig_len = fs::metadata(&trunc_db).unwrap().len();
+        assert!(
+            orig_len > 512,
+            "expected multi-page sqlite db, got {orig_len}"
+        );
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&trunc_db)
+            .unwrap()
+            .set_len(512)
+            .unwrap();
+
+        // (b) Garbled/corrupted overlay DB (valid 100-byte SQLite header, corrupted pages).
+        let corrupt_dir = make_interrupted("corrupt");
+        let corrupt_db = corrupt_dir.join(ratarmount_compositing::HIDDEN_DB);
+        let mut bytes = fs::read(&corrupt_db).unwrap();
+        for (i, b) in bytes.iter_mut().enumerate().skip(100) {
+            *b = ((i.wrapping_mul(131) ^ 0xA5) & 0xFF) as u8;
+        }
+        fs::write(&corrupt_db, &bytes).unwrap();
+
+        // (c) Fully garbled overlay DB (corrupted header & pages).
+        let garbled_dir = make_interrupted("garbled");
+        let garbled_db = garbled_dir.join(ratarmount_compositing::HIDDEN_DB);
+        fs::write(&garbled_db, vec![0xDEu8; 4096]).unwrap();
+
+        for (label, dir) in [
+            ("truncated", &truncated_dir),
+            ("corrupt-pages", &corrupt_dir),
+            ("garbled-header", &garbled_dir),
+        ] {
+            let fsck_ro = ratarmount_compositing::overlay_fsck::fsck(dir, false);
+            assert!(
+                fsck_ro.is_err() || !fsck_ro.as_ref().unwrap().is_clean(),
+                "{label}: fsck(false) must report failure/corruption, got {fsck_ro:?}"
+            );
+            let fsck_rw = ratarmount_compositing::overlay_fsck::fsck(dir, true);
+            assert!(
+                fsck_rw.is_err() || !fsck_rw.as_ref().unwrap().is_clean(),
+                "{label}: fsck(true) must refuse repair, got {fsck_rw:?}"
+            );
+            assert!(
+                crate::base_identity::fixtures::seal(dir, base.clone()).is_err(),
+                "{label}: seal must refuse torn/corrupt import DB"
+            );
+            assert!(
+                crate::base_identity::fixtures::overlay_over(
+                    base.clone(),
+                    dir,
+                    base_url,
+                    Vec::new(),
+                )
+                .is_err(),
+                "{label}: WriteOverlay open must refuse torn/corrupt import DB"
+            );
+            assert!(
+                ratarmount_compositing::ReadOnlyOverlayLayer::new(
+                    base.clone(),
+                    dir,
+                    ratarmount_compositing::Immutability::Shared,
+                )
+                .is_err(),
+                "{label}: ReadOnlyOverlayLayer must refuse torn/corrupt import DB"
+            );
+            assert!(
+                ratarmount_compositing::overlay_changes::change_set(
+                    dir,
+                    base.clone(),
+                    &ratarmount_compositing::overlay_changes::ChangeOptions::default(),
+                )
+                .is_err(),
+                "{label}: change_set must refuse torn/corrupt import DB"
+            );
+        }
     }
 }

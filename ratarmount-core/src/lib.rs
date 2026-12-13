@@ -1026,6 +1026,104 @@ mod tests {
         }
     }
 
+    /// Regression: non-circular differential check verifying `normpath_cow`
+    /// matches the original `format!("/{}", path.trim_start_matches('/'))` +
+    /// stack-collapse oracle across edge cases, generated paths, and non-ASCII UTF-8.
+    #[test]
+    fn regression_normpath_cow_matches_legacy_oracle() {
+        use std::borrow::Cow;
+
+        fn legacy_oracle(path: &str) -> String {
+            let trimmed = format!("/{}", path.trim_start_matches('/'));
+            let mut parts: Vec<&str> = Vec::new();
+            for part in trimmed.split('/') {
+                match part {
+                    "" | "." => {}
+                    ".." => {
+                        parts.pop();
+                    }
+                    other => parts.push(other),
+                }
+            }
+            if parts.is_empty() {
+                "/".into()
+            } else {
+                format!("/{}", parts.join("/"))
+            }
+        }
+
+        let check = |input: &str| {
+            let expected = legacy_oracle(input);
+            let actual = normpath_cow(input);
+            assert_eq!(actual.as_ref(), expected, "mismatch for input {input:?}");
+            if input == expected {
+                assert!(
+                    matches!(actual, Cow::Borrowed(_)),
+                    "expected Cow::Borrowed for normalized input {input:?}"
+                );
+            } else {
+                assert!(
+                    matches!(actual, Cow::Owned(_)),
+                    "expected Cow::Owned for unnormalized input {input:?}"
+                );
+            }
+        };
+
+        for case in [
+            "",
+            "/",
+            "//",
+            "///",
+            ".",
+            "..",
+            "...",
+            "/.",
+            "/..",
+            "/...",
+            "/a/..",
+            "/a/../..",
+            "/a/b/../../..",
+            "./a/./b/",
+            "../a/../b",
+            "/a//b",
+            "/a///b///",
+            "/a/b/",
+            "/a/b/c/.",
+            "/a/b/c/..",
+            "/a/.hidden/..dots/file.txt",
+            "a/b/c",
+            "/café/../日本語//файл/",
+            "/café/日本語/файл",
+            "café/./日本語/..",
+            "/日本語/./../café///файл/.",
+        ] {
+            check(case);
+        }
+
+        // Exhaustive generated combinations of prefixes, segments, and suffixes.
+        let prefixes = ["", "/", "//", "///"];
+        let segs = ["", ".", "..", "...", "a", "café", "日本語", "файл"];
+        let suffixes = ["", "/", "//"];
+        for p in prefixes {
+            for s1 in segs {
+                for suf in suffixes {
+                    let candidate = format!("{p}{s1}{suf}");
+                    check(&candidate);
+                }
+                for s2 in segs {
+                    for suf in suffixes {
+                        let candidate = format!("{p}{s1}/{s2}{suf}");
+                        check(&candidate);
+                    }
+                    for s3 in ["", ".", "..", "b", "файл"] {
+                        let candidate = format!("{p}{s1}/{s2}/{s3}");
+                        check(&candidate);
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn read_exact_or_short_assembles_one_byte_reads() {
         struct OneByte(std::io::Cursor<&'static [u8]>);

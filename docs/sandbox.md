@@ -1107,12 +1107,16 @@ writable. `--json` prints `{ "overlay": "…", "files": N, "rejected": N,
 successfully applied distinct paths (both sides of renames), excluding reject
 files and rejected originals.
 
-While it writes, import sets the `import_in_progress` meta row (`<pid>:<epoch seconds>`)
-and clears it after the last write. A killed import leaves it: `overlay fsck`
-reports `import_incomplete` (exit 1; `--repair` does not clear it, since fsck cannot
-know the import finished), `overlay seal` refuses, and a `-w` mount prints a warning
-but still opens so the partial result can be inspected. Delete the directory and
-import again.
+While it writes, import commits the `import_in_progress` meta row (`<pid>:<epoch seconds>`)
+under `PRAGMA synchronous = FULL`, then switches SQLite to `PRAGMA synchronous = OFF`
+for the bulk import, and restores `FULL` before clearing `import_in_progress` after the
+last write so the final commit fsyncs every imported row. An interrupted import
+(process kill, OS crash, or power loss) is **discard-and-redo**: a killed import leaves
+`import_in_progress` (`overlay fsck` reports `import_incomplete` with exit 1,
+`--repair` does not clear it, `overlay seal` refuses, and a `-w` mount prints a warning),
+and a power loss mid-import can leave a truncated or corrupt overlay database (which
+`overlay fsck`, `overlay seal`, and overlay opens all refuse without trusting its
+`files` rows). Delete the destination directory and run `overlay import` again.
 
 `--max-patch-bytes N` defaults to 268435456 (256 MiB). It bounds input bytes,
 the total retained decoded literals and delta streams, each reverse section,
@@ -2130,8 +2134,10 @@ runs the mount's own overlay connection with `PRAGMA synchronous=OFF`: SQLite
 still writes every transaction into the kernel page cache, so a killed or
 crashed ratarmount process loses nothing, but it no longer waits for the disk
 (about 0.1 ms per operation, like `--overlay-tmpfs`). The journal mode stays
-`DELETE`; no other connection (indexes, `overlay` verbs, seal, import)
-changes. The default is `--overlay-durability=full`. The flag requires
+`DELETE`; no other connection (indexes, `overlay` verbs, seal) uses
+`--overlay-durability=relaxed` (bulk `overlay import` uses its own
+`import_in_progress`-guarded `synchronous=OFF` window where an interrupted
+import is discard-and-redo). The default is `--overlay-durability=full`. The flag requires
 `-w`, `--overlay-tmpfs` or `--sandbox`. `relaxed` conflicts with every
 archive commit (`--commit-overlay`, `--commit-overlay-on-exit`,
 `--commit-overlay-interval`, `--roll-every`): a relaxed overlay is

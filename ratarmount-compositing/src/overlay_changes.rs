@@ -2983,4 +2983,95 @@ mod tests {
         let err = change_set(&ov_dir, base, &limited).unwrap_err();
         assert!(is_limit_error(&err), "expected LimitExceeded, got {err}");
     }
+
+    /// Regression: `same_payload_as_lower` must ONLY skip hashing `top` for
+    /// metadata-only (`metadata`/`inner`) layers, NEVER for host-backed overlay
+    /// entries — even when `top` and `lower` have identical byte size and mtime.
+    #[cfg(unix)]
+    #[test]
+    fn regression_overlay_changes_hashes_host_backed_same_size_and_mtime() {
+        use sha2::{Digest, Sha256};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base_dir = tmp.path().join("base");
+        let ov_dir = tmp.path().join("ov");
+        fs::create_dir(&base_dir).unwrap();
+        let old_bytes = b"AAAA_1111_original\n";
+        let new_bytes = b"BBBB_2222_modified\n";
+        assert_eq!(old_bytes.len(), new_bytes.len());
+        let base_file = base_dir.join("same.txt");
+        fs::write(&base_file, old_bytes).unwrap();
+        let fixed_time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        fs::File::options()
+            .write(true)
+            .open(&base_file)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(fixed_time))
+            .unwrap();
+
+        let base: Arc<dyn MountSource> =
+            Arc::new(crate::FolderMountSource::new(&base_dir).unwrap());
+        let ov = WriteOverlay::new_for_tests(base.clone(), &ov_dir).unwrap();
+        cow_write(&ov, "/same.txt", new_bytes);
+        // Pin the overlay host file's mtime and mode to match the base file identically.
+        let base_fi = base.lookup("/same.txt", 0).unwrap();
+        ov.set_metadata(
+            "/same.txt",
+            &OverlayMetadata {
+                mode: Some(base_fi.mode & 0o7777),
+                mtime: Some(base_fi.mtime),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        drop(ov);
+
+        // Confirm `top` serves `/same.txt` as a `"host"` layer with identical size & mtime.
+        let layer = ReadOnlyOverlayLayer::new(base.clone(), &ov_dir, Immutability::Shared).unwrap();
+        let top_fi = layer.lookup("/same.txt", 0).unwrap();
+        assert_eq!(top_layer_kind(&top_fi), Some("host"));
+        assert_eq!(top_fi.size, base_fi.size);
+        assert_eq!(top_fi.mtime, base_fi.mtime);
+
+        let exact_old = format!("sha256:{:x}", Sha256::digest(old_bytes));
+        let exact_new = format!("sha256:{:x}", Sha256::digest(new_bytes));
+        assert_ne!(exact_old, exact_new);
+
+        for normalize in [Normalize::Exact, Normalize::Strict, Normalize::Loose] {
+            let expected_old =
+                content_hash(&mut &old_bytes[..], normalize, Algorithm::Sha256).unwrap();
+            let expected_new =
+                content_hash(&mut &new_bytes[..], normalize, Algorithm::Sha256).unwrap();
+            if normalize == Normalize::Exact {
+                assert_eq!(expected_old, exact_old);
+                assert_eq!(expected_new, exact_new);
+            }
+            assert_ne!(expected_old, expected_new);
+            let opts = ChangeOptions {
+                normalize,
+                ..Default::default()
+            };
+            TOP_OPENS.set(0);
+            let changes = change_set(&ov_dir, base.clone(), &opts).unwrap();
+            assert_eq!(
+                changes.len(),
+                1,
+                "{normalize:?}: host-backed same-size/same-mtime edit must be detected"
+            );
+            assert_eq!(changes[0].path, b"same.txt");
+            assert_eq!(changes[0].status, Status::Modified);
+            assert_eq!(
+                changes[0].old.as_ref().unwrap().hash.as_deref(),
+                Some(expected_old.as_str())
+            );
+            assert_eq!(
+                changes[0].new.as_ref().unwrap().hash.as_deref(),
+                Some(expected_new.as_str())
+            );
+            assert!(
+                TOP_OPENS.get() >= 1,
+                "{normalize:?}: host-backed entry must actually be opened and hashed"
+            );
+        }
+    }
 }

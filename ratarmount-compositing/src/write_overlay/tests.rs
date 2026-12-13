@@ -14716,3 +14716,353 @@ fn regression_cow_backing_extent_truncate_and_growing_base() {
     );
     assert!(!ov_policed_dir.join("file.bin").exists());
 }
+
+/// Regression: a second concurrent opener must fail on `BEGIN EXCLUSIVE`, and
+/// in-memory caches (`tombstones`, `overlay_metadata`, `xattrs_cache`) must
+/// never be loaded before the exclusive SQLite lock is acquired.
+#[test]
+fn regression_exclusive_lock_precedes_cache_load() {
+    let td = tempfile::tempdir().unwrap();
+    let ov_dir = td.path().join("ov");
+    let base = Arc::new(MemBase::with(&[("/a.txt", b"alpha")]));
+
+    // Seed an overlay with rows in files, overlay_metadata, and xattrs.
+    {
+        let ov = WriteOverlay::new_for_tests(base.clone(), &ov_dir).unwrap();
+        ov.set_metadata(
+            "/a.txt",
+            &OverlayMetadata {
+                mode: Some(0o600),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        ov.set_xattr("/a.txt", "user.k", b"v", 0).unwrap();
+        ov.unlink("/a.txt").unwrap();
+    }
+
+    // (1) While a first `WriteOverlay` holds `LOCKING_MODE = EXCLUSIVE`, a second
+    //     opener must fail without loading any in-memory caches.
+    let first = WriteOverlay::new_for_tests(base.clone(), &ov_dir).unwrap();
+    CACHE_LOAD_COUNT.set(0);
+    let err = WriteOverlay::new_for_tests(base.clone(), &ov_dir)
+        .err()
+        .expect("second concurrent WriteOverlay must fail");
+    assert!(
+        err.to_string().to_lowercase().contains("locked")
+            || err.to_string().to_lowercase().contains("busy"),
+        "expected SQLite lock error, got {err}"
+    );
+    assert_eq!(
+        CACHE_LOAD_COUNT.get(),
+        0,
+        "caches must not be populated before exclusive DB lock is acquired"
+    );
+    drop(first);
+
+    // (2) Even when another connection only holds a SHARED read lock (so the
+    //     pre-transaction `sqlite_master` probe succeeds), `BEGIN EXCLUSIVE`
+    //     must reject the open BEFORE any cache loader executes.
+    let reader = Connection::open(ov_dir.join(HIDDEN_DB)).unwrap();
+    reader.busy_timeout(Duration::ZERO).unwrap();
+    reader.execute_batch("BEGIN DEFERRED;").unwrap();
+    let _probe: i64 = reader
+        .query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0))
+        .unwrap();
+    CACHE_LOAD_COUNT.set(0);
+    let err = WriteOverlay::new_for_tests(base.clone(), &ov_dir)
+        .err()
+        .expect("opener must fail BEGIN EXCLUSIVE while SHARED reader holds DB");
+    assert!(
+        err.to_string().to_lowercase().contains("locked")
+            || err.to_string().to_lowercase().contains("busy"),
+        "expected SQLite lock error on BEGIN EXCLUSIVE, got {err}"
+    );
+    assert_eq!(
+        CACHE_LOAD_COUNT.get(),
+        0,
+        "caches must not be loaded when BEGIN EXCLUSIVE fails"
+    );
+    drop(reader);
+
+    // (3) Once the blocking lock releases, opening succeeds and loads caches once.
+    CACHE_LOAD_COUNT.set(0);
+    let reopened = WriteOverlay::new_for_tests(base, &ov_dir).unwrap();
+    assert_eq!(CACHE_LOAD_COUNT.get(), 1);
+    assert!(reopened.is_deleted("/a.txt"));
+}
+
+/// Regression: after a deterministic seeded sequence of mixed overlay mutations
+/// (create, write, rename file/dir, delete-then-recreate, chmod/metadata, xattr
+/// set/overwrite/reset/remove), a full dump of all three in-memory caches must
+/// exactly equal both SQLite tables and a freshly reopened `WriteOverlay`.
+#[cfg(unix)]
+#[test]
+fn regression_overlay_caches_match_db_after_randomized_ops() {
+    use std::os::fd::FromRawFd;
+
+    let td = tempfile::tempdir().unwrap();
+    let base_dir = td.path().join("base");
+    let ov_dir = td.path().join("ov");
+    fs::create_dir_all(base_dir.join("d0")).unwrap();
+    for i in 0..6 {
+        fs::write(base_dir.join(format!("b{i}")), format!("base-{i}\n")).unwrap();
+    }
+    fs::write(base_dir.join("d0/f0"), b"dir-file-0\n").unwrap();
+    fs::write(base_dir.join("d0/f1"), b"dir-file-1\n").unwrap();
+    let base: Arc<dyn MountSource> = Arc::new(crate::FolderMountSource::new(&base_dir).unwrap());
+    let ov = WriteOverlay::new_for_tests(base.clone(), &ov_dir).unwrap();
+
+    let file_pool = [
+        "/b0", "/b1", "/b2", "/b3", "/b4", "/b5", "/d0/f0", "/d0/f1", "/o0", "/o1", "/o2", "/o3",
+        "/o4", "/o5",
+    ];
+    let xattr_keys = ["user.a", "user.b", "user.c"];
+    let mut rng: u64 = 0x5EED_CAFE_1234_5678;
+    let mut next_u64 = || -> u64 {
+        rng = rng
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        rng
+    };
+
+    // Exercise directory creation, chmod, rename-of-file-inside-dir, and rmdir as well.
+    ov.mkdir("/sub_a", 0o755).unwrap();
+    ov.set_metadata(
+        "/sub_a",
+        &OverlayMetadata {
+            mode: Some(0o750),
+            mtime: Some(1_700_000_010.0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let fd = ov.create_file("/sub_a/inside", 0o644).unwrap();
+    ov.close_overlay_fd(fd);
+    ov.set_xattr("/sub_a/inside", "user.dir", b"in", 0).unwrap();
+    ov.rename("/sub_a/inside", "/o5").unwrap();
+    ov.rmdir("/sub_a").unwrap();
+    // Directory rename attempt (overlay returns EISDIR / error cleanly without corrupting caches).
+    ov.mkdir("/sub_b", 0o755).unwrap();
+    let _ = ov.rename("/sub_b", "/sub_c");
+
+    for step in 0..220usize {
+        let p = file_pool[(next_u64() as usize) % file_pool.len()];
+        let q = file_pool[(next_u64() as usize) % file_pool.len()];
+        let k = xattr_keys[(next_u64() as usize) % xattr_keys.len()];
+        match (next_u64() % 9) as u8 {
+            0 => {
+                // Create + write.
+                if let Ok(fd) = ov.create_file(p, 0o644) {
+                    let f = unsafe { File::from_raw_fd(fd) };
+                    let _ = ov.write_at(&f, p, 0, format!("step-{step}").as_bytes());
+                    ov.finish_owned_write_fd(f);
+                }
+            }
+            1 => {
+                // Open O_RDWR | O_CREAT | O_TRUNC + write.
+                if let Ok(fd) = ov.open_overlay_fd(p, libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC)
+                {
+                    let f = unsafe { File::from_raw_fd(fd) };
+                    let _ = ov.write_at(&f, p, 0, format!("trunc-{step}").as_bytes());
+                    ov.finish_owned_write_fd(f);
+                }
+            }
+            2 => {
+                // Rename file p -> q (including overwrites & base files).
+                if p != q {
+                    let _ = ov.rename(p, q);
+                }
+            }
+            3 => {
+                // Delete-then-recreate cycle (exercises tombstone + xattrs reset sentinel + ClearDeleted/Present).
+                let _ = ov.unlink(p);
+                if (next_u64() & 1) == 0 {
+                    if let Ok(fd) = ov.create_file(p, 0o640) {
+                        ov.close_overlay_fd(fd);
+                    }
+                }
+            }
+            4 => {
+                // Chmod / metadata update.
+                let mode = if step % 2 == 0 { 0o600 } else { 0o751 };
+                let _ = ov.set_metadata(
+                    p,
+                    &OverlayMetadata {
+                        mode: Some(mode),
+                        mtime: Some(1_700_000_000.0 + step as f64),
+                        atime: Some(1_700_001_000.0 + step as f64),
+                        ..Default::default()
+                    },
+                );
+            }
+            5 => {
+                // Xattr set or overwrite.
+                let val = format!("val-{step}");
+                let _ = ov.set_xattr(p, k, val.as_bytes(), 0);
+            }
+            6 => {
+                // Xattr remove.
+                let _ = ov.remove_xattr(p, k);
+            }
+            7 => {
+                // Unlink alone.
+                let _ = ov.unlink(p);
+            }
+            _ => {
+                // Read-only open + lookup + list_dirents.
+                if let Ok(fd) = ov.open_overlay_fd(p, libc::O_RDONLY) {
+                    ov.close_overlay_fd(fd);
+                }
+                let _ = ov.lookup(p, 0);
+                let _ = ov.list_dirents("/");
+            }
+        }
+    }
+
+    type MetaTuple = (
+        Option<u32>,
+        Option<u32>,
+        Option<u32>,
+        Option<f64>,
+        Option<f64>,
+    );
+    let dump_meta = |m: &HashMap<String, OverlayMetadata>| -> BTreeMap<String, MetaTuple> {
+        m.iter()
+            .map(|(k, v)| (k.clone(), (v.mode, v.uid, v.gid, v.atime, v.mtime)))
+            .collect()
+    };
+
+    let mem_tombstones = ov.load_tombstone_paths();
+    let mem_meta = dump_meta(&ov.overlay_metadata.read().unwrap());
+    let mem_xattrs = ov.xattrs_cache.read().unwrap().clone();
+
+    let (db_tombstones, db_meta, db_xattrs) = {
+        let db = ov.db.lock().unwrap();
+        (
+            tombstone_set_from_conn(&db).unwrap(),
+            dump_meta(&overlay_metadata_from_conn(&db).unwrap()),
+            xattrs_cache_from_conn(&db).unwrap(),
+        )
+    };
+    assert_eq!(mem_tombstones, db_tombstones, "tombstones diverged from DB");
+    assert_eq!(mem_meta, db_meta, "overlay_metadata diverged from DB");
+    assert_eq!(mem_xattrs, db_xattrs, "xattrs_cache diverged from DB");
+
+    let mut before_views = Vec::new();
+    for p in file_pool
+        .iter()
+        .chain(&["/sub_a", "/sub_b", "/sub_c", "/d0"])
+    {
+        before_views.push((
+            *p,
+            ov.is_deleted(p),
+            ov.lookup(p, 0).map(|fi| (fi.mode, fi.size, fi.mtime)),
+            ov.xattrs_for_path(p).ok(),
+        ));
+    }
+    drop(ov);
+
+    let reopened = WriteOverlay::new_for_tests(base, &ov_dir).unwrap();
+    assert_eq!(
+        reopened.load_tombstone_paths(),
+        mem_tombstones,
+        "reopened tombstones mismatch"
+    );
+    assert_eq!(
+        dump_meta(&reopened.overlay_metadata.read().unwrap()),
+        mem_meta,
+        "reopened overlay_metadata mismatch"
+    );
+    assert_eq!(
+        *reopened.xattrs_cache.read().unwrap(),
+        mem_xattrs,
+        "reopened xattrs_cache mismatch"
+    );
+    for (p, del, info, xattrs) in before_views {
+        assert_eq!(reopened.is_deleted(p), del, "reopened is_deleted({p})");
+        assert_eq!(
+            reopened.lookup(p, 0).map(|fi| (fi.mode, fi.size, fi.mtime)),
+            info,
+            "reopened lookup({p})"
+        );
+        assert_eq!(
+            reopened.xattrs_for_path(p).ok(),
+            xattrs,
+            "reopened xattrs_for_path({p})"
+        );
+    }
+}
+
+/// Regression: if clean-unmount `syncfs`/root sync fails when transitioning a
+/// relaxed overlay back to `Full`, the error must propagate to the caller AND
+/// the `relaxed_durability` dirty marker must remain intact in the overlay DB.
+#[test]
+fn regression_relaxed_cow_clean_unmount_sync_failure_keeps_marker() {
+    let td = tempfile::tempdir().unwrap();
+    let ov_dir = td.path().join("ov");
+    let base = Arc::new(MemBase::with(&[("/big.txt", b"relaxed-cow-payload")]));
+    let ov = WriteOverlay::new_for_tests(base.clone(), &ov_dir).unwrap();
+    ov.set_durability(crate::OverlayDurability::Relaxed)
+        .unwrap();
+    assert_eq!(ov.durability(), crate::OverlayDurability::Relaxed);
+    assert!(ov
+        .meta_value(crate::relaxed_durability::RELAXED_DURABILITY_KEY)
+        .unwrap()
+        .is_some());
+
+    // Perform a relaxed CoW (skips per-file sync_all).
+    ov.ensure_modifiable("/big.txt").unwrap();
+    assert_eq!(
+        fs::read(ov_dir.join("big.txt")).unwrap(),
+        b"relaxed-cow-payload"
+    );
+
+    // Inject syncfs/root-sync failure on explicit clean transition to Full:
+    // error must propagate AND dirty marker must remain intact.
+    FAIL_RELAXED_SYNCFS.set(true);
+    let err = ov
+        .set_durability(crate::OverlayDurability::Full)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("injected relaxed syncfs failure"),
+        "expected syncfs error to propagate, got {err}"
+    );
+    assert_eq!(
+        ov.durability(),
+        crate::OverlayDurability::Relaxed,
+        "failed clean sync must leave overlay in Relaxed state"
+    );
+    assert!(
+        ov.meta_value(crate::relaxed_durability::RELAXED_DURABILITY_KEY)
+            .unwrap()
+            .is_some(),
+        "failed clean sync must keep relaxed_durability dirty marker in DB"
+    );
+
+    // Inject failure on Drop (`finish_relaxed_durability`) as well: marker stays on disk.
+    FAIL_RELAXED_SYNCFS.set(true);
+    drop(ov);
+    {
+        let conn = Connection::open(ov_dir.join(HIDDEN_DB)).unwrap();
+        let marker = crate::relaxed_durability::read_marker(&conn).unwrap();
+        assert!(
+            marker.is_some(),
+            "failed Drop syncfs must keep relaxed_durability dirty marker on disk"
+        );
+    }
+
+    // Without failure injection, clean transition clears the marker cleanly.
+    let reopened = WriteOverlay::new_for_tests(base, &ov_dir).unwrap();
+    reopened
+        .set_durability(crate::OverlayDurability::Relaxed)
+        .unwrap();
+    reopened
+        .set_durability(crate::OverlayDurability::Full)
+        .unwrap();
+    assert_eq!(reopened.durability(), crate::OverlayDurability::Full);
+    assert!(reopened
+        .meta_value(crate::relaxed_durability::RELAXED_DURABILITY_KEY)
+        .unwrap()
+        .is_none());
+}

@@ -1559,7 +1559,8 @@ impl WriteOverlay {
             conn.execute_batch(
                 "PRAGMA LOCKING_MODE = EXCLUSIVE; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16000;",
             )?;
-            let transaction = conn.transaction()?;
+            let transaction =
+                conn.transaction_with_behavior(rusqlite::TransactionBehavior::Exclusive)?;
             transaction.execute_batch(SCHEMA)?;
             if crate::OverlayMeta::from_connection(&transaction)?
                 .as_ref()
@@ -1591,6 +1592,8 @@ impl WriteOverlay {
                 exclude_plan.as_ref(),
                 identity,
             )?;
+            #[cfg(test)]
+            CACHE_LOAD_COUNT.with(|c| c.set(c.get() + 1));
             let tombstones = tombstone_set_from_conn(&transaction)?;
             let overlay_metadata = overlay_metadata_from_conn(&transaction)?;
             let xattrs_cache = xattrs_cache_from_conn(&transaction)?;
@@ -2277,6 +2280,11 @@ impl WriteOverlay {
         }
         self.check_mutation(OverlayMutation::CopyOnWrite, &[path])?;
         self.ensure_parent(path)?;
+        if self.is_deleted(path) {
+            // Tombstoned base entry is absent from the union view: never copy-up
+            // deleted base bytes (which would leave a host file under deleted=1).
+            return Ok(());
+        }
         let Some(mut fi) = self.current_base().lookup(path, 0) else {
             // New file: just ensure parent
             return Ok(());
@@ -2392,6 +2400,9 @@ impl WriteOverlay {
             }
             self.check_mutation(OverlayMutation::CopyOnWrite, &[&path])?;
             self.ensure_parent(&path)?;
+            if self.is_deleted_norm(&path) {
+                return Ok(());
+            }
             let Some(mut fi) = base.lookup(&path, 0) else {
                 return Ok(());
             };
@@ -3441,7 +3452,7 @@ impl WriteOverlay {
         let from_is_dir = from_real_meta
             .as_ref()
             .map(|m| m.file_type().is_dir())
-            .unwrap_or_else(|_| self.current_base().is_dir(&from));
+            .unwrap_or_else(|_| !self.is_deleted_norm(&from) && self.current_base().is_dir(&from));
         if from_is_dir {
             return Err(OverlayError::Io(io::Error::new(
                 io::ErrorKind::IsADirectory,
@@ -6915,6 +6926,8 @@ impl MountSource for WriteOverlay {
 #[cfg(test)]
 thread_local! {
     static FAIL_MANIFEST_PUBLISH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static CACHE_LOAD_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FAIL_RELAXED_SYNCFS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(all(test, not(windows)))]
@@ -9166,6 +9179,10 @@ fn consume_rename_tx_failure_flag(flag: &AtomicU64) -> Option<OverlayError> {
 /// Flush the filesystem containing `root` (or `root` itself off Linux) before
 /// clearing the `relaxed_durability` marker under `PRAGMA synchronous = FULL`.
 fn sync_overlay_root_for_durability(root: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if FAIL_RELAXED_SYNCFS.replace(false) {
+        return Err(io::Error::other("injected relaxed syncfs failure"));
+    }
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
