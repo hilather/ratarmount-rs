@@ -1579,4 +1579,114 @@ mod tests {
         assert_eq!(b["files_touched"], MAX_UNJOURNALED_TRACKED_PATHS);
         assert_eq!(b["ops"]["unlink"], MAX_UNJOURNALED_TRACKED_PATHS + 128);
     }
+
+    /// Regression (Keystone #3): when `--journal` is enabled, the serialized JSONL
+    /// output preserves exact `main` schema, keys, key ordering, ranges, and end
+    /// marker formatting (no trailing newline); when disabled, no journal file is
+    /// written while stats counters stay consistent.
+    #[test]
+    fn regression_fuse_journal_output_byte_identical_when_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let trace = dir.path().join("trace.jsonl");
+        let mnt = dir.path().join("mnt");
+        let mut opts = options(trace.clone());
+        opts.sync = false;
+        let caller = Caller {
+            pid: 0, // pid 0 avoids host-dependent `/proc/<pid>/comm` variation
+            uid: 1000,
+            gid: 1000,
+        };
+        let journaled = OpLog::open(&opts, &mnt, None, &BTreeMap::new()).unwrap();
+        let unjournaled = OpLog::default();
+        assert!(journaled.is_journaling());
+        assert!(!unjournaled.is_journaling());
+        assert!(unjournaled.path().is_none());
+
+        for log in [journaled.as_ref(), &unjournaled] {
+            log.opened(1, "/a.txt", libc::O_RDONLY, caller, "base".into());
+            log.io(1, 0, 12, false);
+            log.io(1, 12, 8, false);
+            log.released(1);
+            log.opened(2, "/b.txt", libc::O_RDWR, caller, "overlay".into());
+            log.io(2, 0, 5, true);
+            log.released(2);
+            log.opendir(10);
+            log.readdir_at(10, 0, "/", 3);
+            log.readdir_at(10, 3, "/", 0);
+            log.releasedir(10);
+            log.record("unlink", "/c.txt", caller, None);
+            log.record("rename", "/src.txt", caller, Some("/dst.txt"));
+            log.denied("/ro.txt", "open", libc::EROFS, caller);
+        }
+        journaled.mark(b"checkpoint").unwrap();
+        journaled.finish().unwrap();
+        unjournaled.finish().unwrap();
+
+        let raw = std::fs::read_to_string(&trace).unwrap();
+        // `end` must not end with a newline (partial-write safety contract).
+        assert!(
+            !raw.ends_with('\n'),
+            "end record must have no trailing newline"
+        );
+        let lines: Vec<&str> = raw.split('\n').collect();
+        assert_eq!(lines.len(), 11, "header + 9 events + end: {lines:?}");
+
+        // Normalize only dynamic clock fields (`ts`, `first_ts`, `t0`) and temp mount
+        // path, asserting both that each raw line is already canonical compact JSON
+        // (exact key order & no extra whitespace) and that it matches `main`'s schema
+        // byte-for-byte.
+        let mut normalized = Vec::with_capacity(lines.len());
+        for (i, line) in lines.iter().enumerate() {
+            let mut v: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(
+                *line,
+                serde_json::to_string(&v).unwrap(),
+                "line {i} raw bytes must match canonical compact key-sorted JSON"
+            );
+            let obj = v.as_object_mut().unwrap();
+            if obj.contains_key("ts") {
+                obj.insert("ts".into(), json!(0));
+            }
+            if obj.contains_key("first_ts") {
+                obj.insert("first_ts".into(), json!(0));
+            }
+            if obj.contains_key("mount") {
+                obj.insert("mount".into(), json!("/MNT"));
+            }
+            if obj.contains_key("t0") {
+                obj.insert("t0".into(), json!("T0"));
+            }
+            normalized.push(serde_json::to_string(&v).unwrap());
+        }
+        let denied_line = format!(
+            r#"{{"errno":{},"gid":1000,"op":"denied","path":"ro.txt","pid":0,"ts":0,"uid":1000,"what":"open"}}"#,
+            libc::EROFS
+        );
+        let expected: Vec<String> = vec![
+            r#"{"base_digest":"","clock":"monotonic_ns","journal":1,"mount":"/MNT","observation":{"exclude":[".git/**"],"not_observed":["lookup","getattr","page_cache_reads","mmap_reads","other_protocols","outside_mount"],"reads":"all","sync":false},"overlay":null,"stack_digest":"","t0":"T0"}"#.into(),
+            r#"{"flags":"r","gid":1000,"layer":"base","op":"open","path":"a.txt","pid":0,"ts":0,"uid":1000}"#.into(),
+            r#"{"bytes":20,"count":2,"first_ts":0,"gid":1000,"layer":"base","op":"read","path":"a.txt","pid":0,"ranges":[[0,20]],"ts":0,"uid":1000}"#.into(),
+            r#"{"flags":"rw","gid":1000,"layer":"overlay","op":"open","path":"b.txt","pid":0,"ts":0,"uid":1000}"#.into(),
+            r#"{"bytes":5,"count":1,"first_ts":0,"gid":1000,"layer":"overlay","op":"write","path":"b.txt","pid":0,"ranges":[[0,5]],"ts":0,"uid":1000}"#.into(),
+            r#"{"entries":3,"op":"readdir","path":"","ts":0}"#.into(),
+            r#"{"gid":1000,"op":"unlink","path":"c.txt","pid":0,"ts":0,"uid":1000}"#.into(),
+            r#"{"gid":1000,"op":"rename","path":"src.txt","pid":0,"to":"dst.txt","ts":0,"uid":1000}"#.into(),
+            denied_line,
+            r#"{"label":"checkpoint","op":"mark","ts":0}"#.into(),
+            r#"{"excluded":0,"op":"end","records":9,"ts":0}"#.into(),
+        ];
+        assert_eq!(normalized, expected);
+
+        // Unjournaled fast path writes nothing to disk and preserves core stats.
+        let u = unjournaled.stats(None);
+        let j = journaled.stats(None);
+        assert_eq!(u["bytes_read"], j["bytes_read"]);
+        assert_eq!(u["bytes_written"], j["bytes_written"]);
+        assert_eq!(u["erofs_denied"], j["erofs_denied"]);
+        assert_eq!(u["files_touched"], j["files_touched"]);
+        for op in ["open", "write", "readdir", "unlink", "rename", "denied"] {
+            assert_eq!(u["ops"][op], j["ops"][op], "op {op}");
+        }
+        assert!(u["ops"]["read"].as_u64().unwrap() >= 1);
+    }
 }

@@ -45,6 +45,12 @@ const TTL: Duration = Duration::from_secs(60);
 /// Kernel attribute/entry/negative-dentry TTL for immutable read-only mounts
 /// (archives whose contents never change during the mount lifetime). Avoids
 /// mid-benchmark TTL expirations on 100s+ runs.
+///
+/// Safe because archive-backed [`MountSource`] implementations hold an open
+/// file descriptor to the original archive inode, so replacing or unlinking the
+/// archive's path on disk leaves the mounted inode intact. Mutating a mounted
+/// archive file in-place on the same inode violates the [`MountSource::is_immutable`]
+/// contract.
 const IMMUTABLE_RO_TTL: Duration = Duration::from_secs(86_400);
 /// Overlay-backed files and create placeholders change size after write.
 /// A non-zero kernel attr TTL would keep serving create-time size 0.
@@ -66,8 +72,13 @@ const NO_OPEN_READER_CAP: usize = 64;
 const STABLE_INO_MASK: u64 = (1u64 << 52) - 1;
 
 /// Deterministic 52-bit inode number (`2..=STABLE_INO_MASK`) derived from a
-/// canonical mount path so `st_ino` remains stable across `FORGET` reclamation
-/// and remounts (required by `overlayfs` lowerdir and `stat`-based caches).
+/// canonical mount path.
+///
+/// Absent a 52-bit hash collision among simultaneously live inodes, `st_ino`
+/// remains stable across `FORGET` reclamation and remounts (required by
+/// `overlayfs` lowerdir and `stat`-based caches). If two live paths collide,
+/// linear probing in [`RatarmountFs::ino_for_path_with_fi_and_lookup`] resolves
+/// the collision deterministically against the live `inodes` table.
 fn stable_ino_for_path(path: &str) -> u64 {
     // FNV-1a 64-bit hash + SplitMix64 finalizer for full bit avalanche.
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -861,6 +872,9 @@ struct DirCacheEntry {
     at: std::time::Instant,
 }
 
+#[cfg(test)]
+type InoHashOverride = Mutex<Option<Box<dyn Fn(&str) -> u64 + Send + Sync>>>;
+
 pub struct RatarmountFs {
     oplog: Arc<oplog::OpLog>,
     activity: oplog::MountActivity,
@@ -880,6 +894,8 @@ pub struct RatarmountFs {
     test_opendir_calls: Arc<AtomicU64>,
     #[cfg(test)]
     test_read_calls: Arc<AtomicU64>,
+    #[cfg(test)]
+    test_ino_hash_override: InoHashOverride,
     #[cfg(all(test, target_os = "linux"))]
     passthrough_auto_privilege: Option<bool>,
     #[cfg(target_os = "linux")]
@@ -994,6 +1010,8 @@ impl RatarmountFs {
             test_opendir_calls: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
             test_read_calls: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            test_ino_hash_override: Mutex::new(None),
             #[cfg(all(test, target_os = "linux"))]
             passthrough_auto_privilege: None,
             #[cfg(target_os = "linux")]
@@ -1420,6 +1438,15 @@ impl RatarmountFs {
         self.ino_for_path_with_fi_and_lookup(path, fi, false)
     }
 
+    fn hash_ino_for_path(&self, path: &str) -> u64 {
+        #[cfg(test)]
+        if let Some(f) = self.test_ino_hash_override.lock().unwrap().as_ref() {
+            let masked = f(path) & STABLE_INO_MASK;
+            return if masked < 2 { 2 } else { masked };
+        }
+        stable_ino_for_path(path)
+    }
+
     fn ino_for_path_with_fi_and_lookup(
         &self,
         path: &str,
@@ -1441,7 +1468,7 @@ impl RatarmountFs {
             return ino;
         }
         let mut inodes = self.inodes.write().unwrap();
-        let mut ino = stable_ino_for_path(path);
+        let mut ino = self.hash_ino_for_path(path);
         while inodes.contains_key(&ino) {
             ino = if ino >= STABLE_INO_MASK { 2 } else { ino + 1 };
         }
@@ -1625,7 +1652,7 @@ impl RatarmountFs {
                     .map(|(p, _)| {
                         let pp = if p.is_empty() { "/" } else { p };
                         self.existing_ino(pp)
-                            .unwrap_or_else(|| stable_ino_for_path(pp))
+                            .unwrap_or_else(|| self.hash_ino_for_path(pp))
                     })
                     .unwrap_or(FUSE_ROOT_ID)
             };
@@ -4170,7 +4197,7 @@ impl Filesystem for RatarmountFs {
                     .map(|(p, _)| {
                         let pp = if p.is_empty() { "/" } else { p };
                         self.existing_ino(pp)
-                            .unwrap_or_else(|| stable_ino_for_path(pp))
+                            .unwrap_or_else(|| self.hash_ino_for_path(pp))
                     })
                     .unwrap_or(FUSE_ROOT_ID)
             };
@@ -4187,7 +4214,7 @@ impl Filesystem for RatarmountFs {
             // using the deterministic 52-bit path hash when not yet live.
             let cino = self
                 .existing_ino(&child)
-                .unwrap_or_else(|| stable_ino_for_path(&child));
+                .unwrap_or_else(|| self.hash_ino_for_path(&child));
             let next_offset = (start + rel_idx + 3) as u64;
             if reply.add(INodeNo(cino), next_offset, mode_to_kind(*mode), name) {
                 break;
@@ -4809,11 +4836,20 @@ fn mount_option_from_str(s: &str) -> MountOption {
 }
 
 /// Preserve the libfuse option and access policy used before fuser 0.18.
-fn activity_mount_config(writable: bool, extra_fuse_opts: &str, root_controls: bool) -> Config {
-    mount_config(writable || root_controls, extra_fuse_opts)
+fn activity_mount_config(
+    writable: bool,
+    extra_fuse_opts: &str,
+    root_controls: bool,
+    ro_immutable_unjournaled: bool,
+) -> Config {
+    mount_config(
+        writable || root_controls,
+        extra_fuse_opts,
+        ro_immutable_unjournaled && !writable && !root_controls,
+    )
 }
 
-fn mount_config(writable: bool, extra_fuse_opts: &str) -> Config {
+fn mount_config(writable: bool, extra_fuse_opts: &str, ro_immutable_unjournaled: bool) -> Config {
     let mut options = vec![MountOption::FSName("ratarmount".into()), MountOption::Exec];
     if !writable {
         options.push(MountOption::RO);
@@ -4862,15 +4898,23 @@ fn mount_config(writable: bool, extra_fuse_opts: &str) -> Config {
     config.mount_options = options;
     config.acl = acl;
     #[cfg(target_os = "linux")]
-    {
-        // Cap worker threads at 4 so per-thread FuseReadBuf memory stays bounded
-        // while enabling parallel FUSE request dispatch via FUSE_DEV_IOC_CLONE.
+    if ro_immutable_unjournaled && !writable {
+        // Enable multi-threaded FUSE request dispatch via FUSE_DEV_IOC_CLONE
+        // only for immutable, read-only, unjournaled mounts. Cap worker threads
+        // at 4 so per-thread FuseReadBuf memory stays bounded.
         let threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
         config.n_threads = Some(threads);
         config.clone_fd = true;
+    } else {
+        // Writable overlays, journaled mounts, and mutable sources stay serial
+        // by default: detached raw fds, notification ordering, and journal
+        // entry ordering rely on serialized requests.
+        config.n_threads = Some(1);
+        config.clone_fd = false;
     }
     #[cfg(not(target_os = "linux"))]
     {
+        let _ = ro_immutable_unjournaled;
         config.n_threads = Some(1);
         config.clone_fd = false;
     }
@@ -5051,10 +5095,14 @@ pub fn mount_blocking_with_activity(
     // A read-only mount stays kernel `ro` unless it journals: only then must a
     // root `user.ratarmount.mark` SETXATTR reach the frontend. Data mutation
     // without an overlay still returns EROFS there.
+    let journaling = activity.journal.is_some();
+    let ro_immutable_unjournaled =
+        !writable && overlay.is_none() && !journaling && source.is_immutable();
     let config = activity_mount_config(
         writable,
         extra_fuse_opts,
-        overlay.is_none() && activity.journal.is_some(),
+        overlay.is_none() && journaling,
+        ro_immutable_unjournaled,
     );
     let _ = foreground;
     // Idempotent with `Filesystem::init`. In place before the session handshake.
@@ -6624,10 +6672,10 @@ mod tests {
     #[test]
     fn regression_fuse_setattr_mode_exec_mount_default() {
         for writable in [false, true] {
-            assert!(mount_config(writable, "")
+            assert!(mount_config(writable, "", !writable)
                 .mount_options
                 .contains(&MountOption::Exec));
-            let config = mount_config(writable, "noexec");
+            let config = mount_config(writable, "noexec", !writable);
             assert!(config.mount_options.contains(&MountOption::NoExec));
             assert!(!config.mount_options.contains(&MountOption::Exec));
         }
@@ -10008,10 +10056,10 @@ mod tests {
                 },
             )
             .unwrap();
-        assert!(!activity_mount_config(false, "", true)
+        assert!(!activity_mount_config(false, "", true, false)
             .mount_options
             .contains(&MountOption::RO));
-        assert!(activity_mount_config(false, "", false)
+        assert!(activity_mount_config(false, "", false, true)
             .mount_options
             .contains(&MountOption::RO));
         assert_eq!(
@@ -10631,7 +10679,7 @@ mod tests {
         let opendir_calls = Arc::clone(&fs.test_opendir_calls);
         let read_calls = Arc::clone(&fs.test_read_calls);
 
-        let config = mount_config(false, "");
+        let config = mount_config(false, "", true);
         let (guard, session) = match mount_session(fs, &mnt, config) {
             Ok(pair) => pair,
             Err(e) => {
@@ -10680,6 +10728,249 @@ mod tests {
             reads, 1,
             "expected exactly 1 cold FUSE_READ (24 page-cache hits) across 25 reads, got {reads}"
         );
+    }
+
+    /// Regression (Keystone #1): default multi-threaded FUSE dispatch (`n_threads > 1`
+    /// with `clone_fd`) is enabled ONLY on Linux for immutable, read-only, unjournaled
+    /// mounts; writable overlays, journaled mounts, and mutable RO sources stay serial.
+    #[test]
+    fn regression_fuse_mount_config_multithreaded_only_for_immutable_ro_unjournaled() {
+        let ro_immut = activity_mount_config(false, "", false, true);
+        #[cfg(target_os = "linux")]
+        {
+            let threads = ro_immut.n_threads.expect("linux n_threads");
+            assert!((2..=4).contains(&threads), "n_threads={threads}");
+            assert!(ro_immut.clone_fd);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert_eq!(ro_immut.n_threads, Some(1));
+            assert!(!ro_immut.clone_fd);
+        }
+        assert!(ro_immut.mount_options.contains(&MountOption::RO));
+
+        // Writable overlay, journaled RO, journaled RW, and mutable RO sources all stay serial.
+        for (label, cfg) in [
+            ("writable", activity_mount_config(true, "", false, false)),
+            (
+                "writable_even_if_flag_true",
+                activity_mount_config(true, "", false, true),
+            ),
+            (
+                "journaled_ro",
+                activity_mount_config(false, "", true, false),
+            ),
+            (
+                "journaled_ro_even_if_flag_true",
+                activity_mount_config(false, "", true, true),
+            ),
+            (
+                "mutable_ro_folder",
+                activity_mount_config(false, "", false, false),
+            ),
+            ("mount_config_writable", mount_config(true, "", true)),
+            ("mount_config_mutable_ro", mount_config(false, "", false)),
+        ] {
+            assert_eq!(cfg.n_threads, Some(1), "{label} must stay single-threaded");
+            assert!(!cfg.clone_fd, "{label} must keep clone_fd = false");
+        }
+    }
+
+    /// Regression (Keystone #2): forced 52-bit `st_ino` hash collision resolves
+    /// cleanly via linear probing across lookup, forget, and relookup (including
+    /// wrap-around at `STABLE_INO_MASK` without colliding with reserved 0/1).
+    #[test]
+    fn regression_fuse_st_ino_forced_collision_lookup_forget_relookup() {
+        let base = Arc::new(ReadableMembers(vec![
+            ("alpha".into(), stable_tar_fi(5)),
+            ("beta".into(), stable_tar_fi(9)),
+            ("wrap1".into(), stable_tar_fi(3)),
+            ("wrap2".into(), stable_tar_fi(4)),
+        ])) as Arc<dyn MountSource>;
+        let fs = RatarmountFs::new(base, None);
+        *fs.test_ino_hash_override.lock().unwrap() = Some(Box::new(|path: &str| match path {
+            "/alpha" | "/beta" => 0x12345,
+            "/wrap1" | "/wrap2" => STABLE_INO_MASK,
+            other => stable_ino_for_path(other),
+        }));
+
+        // 1. Both colliding paths resolve to distinct live inodes with accurate metadata.
+        let (ino_a, attr_a, _) = fs.lookup_entry(FUSE_ROOT_ID, OsStr::new("alpha")).unwrap();
+        let (ino_b, attr_b, _) = fs.lookup_entry(FUSE_ROOT_ID, OsStr::new("beta")).unwrap();
+        assert_eq!(ino_a, 0x12345);
+        assert_eq!(ino_b, 0x12346);
+        assert_eq!(attr_a.size, 5);
+        assert_eq!(attr_b.size, 9);
+        assert_eq!(fs.path_for_ino(ino_a).as_deref(), Some("/alpha"));
+        assert_eq!(fs.path_for_ino(ino_b).as_deref(), Some("/beta"));
+        assert_eq!(fs.nlookup_of(ino_a), Some(1));
+        assert_eq!(fs.nlookup_of(ino_b), Some(1));
+
+        // 2. Forgetting the primary slot reclaims `/alpha` without disturbing `/beta`.
+        fs.forget_nlookup(ino_a, 1);
+        assert_eq!(fs.nlookup_of(ino_a), None);
+        assert!(fs.path_for_ino(ino_a).is_none());
+        assert!(fs.path_to_ino.read().unwrap().get("/alpha").is_none());
+        assert_eq!(fs.nlookup_of(ino_b), Some(1));
+        assert_eq!(fs.path_for_ino(ino_b).as_deref(), Some("/beta"));
+        assert_eq!(fs.path_to_ino.read().unwrap().get("/beta"), Some(&ino_b));
+
+        // 3. Re-lookup `/alpha` reclaims its deterministic slot; `/beta` keeps its probed slot.
+        let (ino_a2, _, _) = fs.lookup_entry(FUSE_ROOT_ID, OsStr::new("alpha")).unwrap();
+        let (ino_b2, _, _) = fs.lookup_entry(FUSE_ROOT_ID, OsStr::new("beta")).unwrap();
+        assert_eq!(ino_a2, 0x12345);
+        assert_eq!(ino_b2, 0x12346);
+        assert_eq!(fs.nlookup_of(ino_a2), Some(1));
+        assert_eq!(fs.nlookup_of(ino_b2), Some(2));
+
+        // 4. Wrap-around at STABLE_INO_MASK wraps cleanly to 2 (skipping 0 and root 1).
+        let (ino_w1, _, _) = fs.lookup_entry(FUSE_ROOT_ID, OsStr::new("wrap1")).unwrap();
+        let (ino_w2, _, _) = fs.lookup_entry(FUSE_ROOT_ID, OsStr::new("wrap2")).unwrap();
+        assert_eq!(ino_w1, STABLE_INO_MASK);
+        assert_eq!(ino_w2, 2);
+
+        // 5. Final forgets drain every non-root inode cleanly.
+        fs.forget_batch_pairs(&[(ino_a2, 1), (ino_b2, 2), (ino_w1, 1), (ino_w2, 1)]);
+        assert_eq!(fs.inodes.read().unwrap().len(), 1);
+        assert_eq!(fs.path_to_ino.read().unwrap().len(), 1);
+    }
+
+    /// Regression (Keystone #4): replacing or unlinking an immutable archive's
+    /// path on disk while mounted does not affect reads through the open-fd-backed
+    /// `MountSource` (the mounted archive pins its original inode).
+    #[test]
+    fn regression_fuse_immutable_archive_survives_path_replacement() {
+        use std::os::unix::fs::FileExt;
+        struct PinnedFileSource {
+            file: Arc<std::fs::File>,
+            len_a: u64,
+            len_b: u64,
+        }
+        struct SliceReader {
+            file: Arc<std::fs::File>,
+            start: u64,
+            len: u64,
+            pos: u64,
+        }
+        impl io::Read for SliceReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.pos >= self.len {
+                    return Ok(0);
+                }
+                let want = (self.len - self.pos).min(buf.len() as u64) as usize;
+                let n = self.file.read_at(&mut buf[..want], self.start + self.pos)?;
+                self.pos += n as u64;
+                Ok(n)
+            }
+        }
+        impl io::Seek for SliceReader {
+            fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+                let next = match pos {
+                    io::SeekFrom::Start(n) => n as i64,
+                    io::SeekFrom::End(n) => self.len as i64 + n,
+                    io::SeekFrom::Current(n) => self.pos as i64 + n,
+                };
+                if next < 0 {
+                    return Err(io::Error::new(ErrorKind::InvalidInput, "negative seek"));
+                }
+                self.pos = next as u64;
+                Ok(self.pos)
+            }
+        }
+        impl MountSource for PinnedFileSource {
+            fn list(&self, path: &str) -> Option<ListResult> {
+                (path == "/").then(|| {
+                    let mut m = BTreeMap::new();
+                    m.insert("a.txt".into(), self.lookup("/a.txt", 0).unwrap());
+                    m.insert("b.txt".into(), self.lookup("/b.txt", 0).unwrap());
+                    ListResult::Infos(m)
+                })
+            }
+            fn lookup(&self, path: &str, _: i32) -> Option<FileInfo> {
+                match path {
+                    "/" => Some(ratarmount_core::create_root_file_info()),
+                    "/a.txt" => Some(stable_tar_fi(self.len_a)),
+                    "/b.txt" => {
+                        let mut fi = stable_tar_fi(self.len_b);
+                        fi.userdata = vec![UserData::Other("b".into())];
+                        Some(fi)
+                    }
+                    _ => None,
+                }
+            }
+            fn open(
+                &self,
+                fi: &FileInfo,
+                _: i32,
+            ) -> io::Result<Box<dyn ratarmount_core::ArchiveRead>> {
+                let is_b = fi
+                    .userdata
+                    .iter()
+                    .any(|u| matches!(u, UserData::Other(s) if s == "b"));
+                Ok(Box::new(SliceReader {
+                    file: Arc::clone(&self.file),
+                    start: if is_b { self.len_a } else { 0 },
+                    len: if is_b { self.len_b } else { self.len_a },
+                    pos: 0,
+                }))
+            }
+            fn is_immutable(&self) -> bool {
+                true
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let archive_path = dir.path().join("archive.bin");
+        let body_a = b"ORIGINAL-MEMBER-A";
+        let body_b = b"ORIGINAL-MEMBER-B-UNCACHED";
+        let mut combined = Vec::new();
+        combined.extend_from_slice(body_a);
+        combined.extend_from_slice(body_b);
+        std::fs::write(&archive_path, &combined).unwrap();
+        let pinned = Arc::new(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .open(&archive_path)
+                .unwrap(),
+        );
+        let src = Arc::new(PinnedFileSource {
+            file: pinned,
+            len_a: body_a.len() as u64,
+            len_b: body_b.len() as u64,
+        }) as Arc<dyn MountSource>;
+        let fs = RatarmountFs::new(src, None);
+
+        // Read member A before replacing the path on disk.
+        let (ino_a, _, ttl_a) = fs.lookup_entry(FUSE_ROOT_ID, OsStr::new("a.txt")).unwrap();
+        assert_eq!(ttl_a, IMMUTABLE_RO_TTL);
+        let mut invals = Vec::new();
+        let before = fs
+            .read_no_open_with(ino_a, 0, 64, &mut invals, |s| s.to_vec())
+            .unwrap();
+        assert_eq!(before, body_a);
+
+        // Atomically replace the archive path on disk via rename, then unlink it.
+        let replacement = dir.path().join("replacement.bin");
+        std::fs::write(&replacement, b"COMPLETELY-DIFFERENT-NEW-ARCHIVE").unwrap();
+        std::fs::rename(&replacement, &archive_path).unwrap();
+        assert_eq!(
+            std::fs::read(&archive_path).unwrap(),
+            b"COMPLETELY-DIFFERENT-NEW-ARCHIVE"
+        );
+        std::fs::remove_file(&archive_path).unwrap();
+        assert!(!archive_path.exists());
+
+        // Both already-read member A and never-read member B still serve original pinned bytes.
+        let after_a = fs
+            .read_no_open_with(ino_a, 0, 64, &mut invals, |s| s.to_vec())
+            .unwrap();
+        assert_eq!(after_a, body_a);
+        let (ino_b, _, ttl_b) = fs.lookup_entry(FUSE_ROOT_ID, OsStr::new("b.txt")).unwrap();
+        assert_eq!(ttl_b, IMMUTABLE_RO_TTL);
+        let after_b = fs
+            .read_no_open_with(ino_b, 0, 64, &mut invals, |s| s.to_vec())
+            .unwrap();
+        assert_eq!(after_b, body_b);
     }
 }
 
