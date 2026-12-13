@@ -1344,10 +1344,155 @@ fn regression_manifest_parallel_hash_propagates_shard_mutation_errors() {
         err.contains("file length changed between parse and hash read"),
         "{err}"
     );
-    assert!(
-        err.contains("shard-2.safetensors") || err.contains("shard-3.safetensors"),
-        "{err}"
-    );
+    assert!(err.contains("shard-2.safetensors"), "{err}");
     assert!(row_vecs[2].iter().all(|r| r.sha256.is_none()));
     assert!(row_vecs[3].iter().all(|r| r.sha256.is_none()));
+}
+
+/// Regression: parallel `hash_shard_slices` must always return the lowest-index
+/// failing shard's error deterministically, even when a later tiny shard fails
+/// immediately while an earlier larger shard fails later during reads.
+#[test]
+fn regression_hash_shard_slices_deterministic_error_with_multiple_bad_shards() {
+    let dir = tempfile::tempdir().unwrap();
+    let large_payload: Vec<u8> = (0..256 * 1024)
+        .map(|i| ((i * 37 + 11) % 251) as u8)
+        .collect();
+    let tiny_payload: Vec<u8> = (0..64).map(|i| ((i * 13 + 5) % 251) as u8).collect();
+
+    let mut paths = Vec::new();
+    let mut parsed_lens = Vec::new();
+    let mut base_rows = Vec::new();
+
+    for shard in 0..6usize {
+        let is_large = shard <= 2;
+        let payload = if is_large {
+            &large_payload
+        } else {
+            &tiny_payload
+        };
+        let bytes = safetensors(
+            json!({
+                "first": tensor("U8", &[payload.len() as u64 - 16], 0, payload.len() as u64 - 16),
+                "tail": tensor("U8", &[16], payload.len() as u64 - 16, payload.len() as u64),
+            }),
+            payload,
+        );
+        let path = save(&dir, &format!("shard-{shard}.safetensors"), &bytes);
+        let mut rows = build_manifest(std::slice::from_ref(&path), &ManifestOptions::default())
+            .unwrap()
+            .rows;
+        if shard == 2 {
+            // Make the tail tensor hit UnexpectedEof only after hashing the 256 KiB prefix.
+            let tail = rows.iter_mut().find(|r| r.tensor == "tail").unwrap();
+            tail.length += 1;
+        }
+        paths.push(path);
+        parsed_lens.push(bytes.len() as u64);
+        base_rows.push(rows);
+    }
+
+    // Mutate tiny shards 4 and 5 so they fail immediately on the pre-hash fstat.
+    for &bad in &[4usize, 5usize] {
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&paths[bad])
+            .unwrap();
+        f.set_len(parsed_lens[bad] - 1).unwrap();
+    }
+
+    for iter in 0..20 {
+        let mut files: Vec<File> = paths.iter().map(|p| File::open(p).unwrap()).collect();
+        let mut row_vecs = base_rows.clone();
+        let shard_inputs: Vec<_> = files
+            .iter_mut()
+            .zip(paths.iter())
+            .zip(parsed_lens.iter())
+            .zip(row_vecs.iter_mut())
+            .map(|(((file, path), &len), rows)| (file, path.as_path(), len, rows.as_mut_slice()))
+            .collect();
+        let err = crate::manifest::hash_shard_slices(shard_inputs)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("shard-2.safetensors") && err.contains("tensor tail"),
+            "iter {iter}: expected lowest-index bad shard-2 error, got: {err}"
+        );
+    }
+}
+
+/// Regression: offset-sorted buffered `hash_rows` with overlapping, duplicate,
+/// zero-length, and descending-offset rows produces digests byte-identical to
+/// sequential per-row hashing in the caller's original row order.
+#[test]
+fn regression_hash_rows_overlapping_and_out_of_order_byte_identical() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw: Vec<u8> = (0..128 * 1024)
+        .map(|i| (((i * 131) ^ (i >> 5) ^ 0x5A) & 0xFF) as u8)
+        .collect();
+    let path = save(&dir, "overlap.bin", &raw);
+
+    let specs: &[(&str, u64, u64)] = &[
+        ("desc_high", 120_000, 4_096),
+        ("overlap_outer", 1_000, 1_500),
+        ("overlap_duplicate", 1_000, 1_500),
+        ("overlap_mid", 1_200, 900),
+        ("overlap_inner", 1_200, 200),
+        ("overlap_tail", 2_000, 1_000),
+        ("zero_at_overlap", 1_200, 0),
+        ("contiguous_a", 5_000, 300),
+        ("contiguous_b", 5_300, 450),
+        ("small_gap_after_b", 5_782, 512),
+        ("desc_low", 64, 512),
+        ("overlap_low", 0, 128),
+        ("zero_at_eof", raw.len() as u64, 0),
+        ("large_span_crossing_buf", 10_000, 90_000),
+        ("inside_large_span", 50_000, 8_192),
+    ];
+
+    let mut rows: Vec<ManifestRow> = specs
+        .iter()
+        .map(|&(name, offset, length)| ManifestRow {
+            file: path.clone(),
+            tensor: name.to_string(),
+            layer: None,
+            expert: None,
+            role: Role::Other,
+            format: "U8".to_string(),
+            shape: vec![length],
+            offset,
+            length,
+            aligned_4k: offset.is_multiple_of(4096),
+            sha256: None,
+        })
+        .collect();
+
+    let expected: Vec<String> = specs
+        .iter()
+        .map(|&(_, offset, length)| {
+            format!(
+                "{:x}",
+                Sha256::digest(&raw[offset as usize..(offset + length) as usize])
+            )
+        })
+        .collect();
+
+    let mut reader = File::open(&path).unwrap();
+    crate::manifest::hash_rows(&mut reader, &path, raw.len() as u64, &mut rows).unwrap();
+
+    for (i, ((&(name, offset, length), row), want)) in specs
+        .iter()
+        .zip(rows.iter())
+        .zip(expected.iter())
+        .enumerate()
+    {
+        assert_eq!(row.tensor, name, "row {i} order shifted");
+        assert_eq!((row.offset, row.length), (offset, length));
+        assert_eq!(
+            row.sha256.as_deref(),
+            Some(want.as_str()),
+            "row {i} ({name} [{offset}..{})) digest mismatch",
+            offset + length
+        );
+    }
 }

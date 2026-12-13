@@ -5,7 +5,7 @@ use std::fs::File;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use regex::Regex;
@@ -648,14 +648,11 @@ pub(crate) fn hash_shard_slices(
     }
     let tasks: Vec<_> = shards.drain(..).enumerate().collect();
     let queue = Mutex::new(tasks.into_iter());
-    let failed = AtomicBool::new(false);
+    let min_failed_idx = AtomicUsize::new(usize::MAX);
     let errors = Mutex::new(Vec::<(usize, crate::TensorsError)>::new());
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| loop {
-                if failed.load(Ordering::Relaxed) {
-                    break;
-                }
                 let next = {
                     let mut guard = queue.lock().unwrap_or_else(|e| e.into_inner());
                     guard.next()
@@ -663,13 +660,15 @@ pub(crate) fn hash_shard_slices(
                 let Some((job_idx, (file, path, parsed_len, slice))) = next else {
                     break;
                 };
+                if job_idx > min_failed_idx.load(Ordering::Relaxed) {
+                    continue;
+                }
                 if let Err(err) = hash_rows(file, path, parsed_len, slice) {
-                    failed.store(true, Ordering::Relaxed);
+                    min_failed_idx.fetch_min(job_idx, Ordering::Relaxed);
                     errors
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .push((job_idx, err));
-                    break;
                 }
             });
         }
