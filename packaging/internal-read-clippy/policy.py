@@ -69,11 +69,52 @@ def json_lines(path):
     return rows
 
 
+DEFAULT_POLICY_JOBS = "2"
+DEFAULT_CARGO_LOCK = "/tmp/muse-cargo.lock"
+
+
+def policy_jobs(env=None):
+    source = os.environ if env is None else env
+    raw = source.get("RATARMOUNT_POLICY_JOBS")
+    if raw is None or raw == "":
+        return DEFAULT_POLICY_JOBS
+    if not isinstance(raw, str) or not raw.isascii() or not raw.isdigit() or int(raw) < 1:
+        raise ValueError(
+            f"invalid RATARMOUNT_POLICY_JOBS={raw!r}: expected a positive integer"
+        )
+    return str(int(raw))
+
+
+def cargo_lock_path(env=None, *, root=None):
+    source = os.environ if env is None else env
+    raw = source.get("RATARMOUNT_CARGO_LOCK")
+    if raw is None or raw == "":
+        return DEFAULT_CARGO_LOCK
+    if raw == "none":
+        return None
+    if raw == "worktree":
+        base = ROOT if root is None else Path(root)
+        lock = base / "target" / "internal-read-clippy" / "cargo.lock"
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        return str(lock)
+    if "\x00" in raw:
+        raise ValueError(f"invalid RATARMOUNT_CARGO_LOCK={raw!r}: NUL byte in path")
+    path = Path(raw)
+    if (not path.is_absolute() or raw.endswith("/") or raw.endswith("/.")
+            or ".." in path.parts or path == path.parent or path.is_dir()):
+        raise ValueError(
+            f"invalid RATARMOUNT_CARGO_LOCK={raw!r}: expected 'worktree', 'none', or an absolute lock file path"
+        )
+    return raw
+
+
 def cargo(arguments, *, cwd=ROOT, env=None, **kwargs):
     effective = os.environ.copy() if env is None else env.copy()
-    effective["CARGO_BUILD_JOBS"] = "2"
+    effective["CARGO_BUILD_JOBS"] = policy_jobs(effective)
+    lock = cargo_lock_path(effective)
+    command = ["cargo", *arguments] if lock is None else ["flock", lock, "cargo", *arguments]
     return subprocess.run(
-        ["flock", "/tmp/muse-cargo.lock", "cargo", *arguments],
+        command,
         cwd=cwd, env=effective, check=True, **kwargs,
     )
 

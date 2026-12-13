@@ -27,8 +27,20 @@ python3 -I packaging/internal-read-clippy/policy.py
 The build recipe pins stock Rust 1.98.0, verifies distributed rustc-dev and Rust
 source archive digests, extracts only Clippy sources, and applies the checked-in
 Clippy-only adapter. It does not build or fork rustc. `RUSTC_BOOTSTRAP=1` is scoped
-to this tool. Cargo always runs with `CARGO_BUILD_JOBS=2` and
-`flock /tmp/muse-cargo.lock`. The normal stable fmt, all-targets Clippy and tests
+to this tool. By default, Cargo runs with `CARGO_BUILD_JOBS=2` and
+`flock /tmp/muse-cargo.lock`. For parallel runs across isolated worktrees,
+`policy.py` also honors two optional environment variables (invalid values fail
+closed):
+
+- `RATARMOUNT_POLICY_JOBS`: positive integer overriding `CARGO_BUILD_JOBS`
+  (defaults to `2` when unset or empty).
+- `RATARMOUNT_CARGO_LOCK`: lock strategy for `cargo` invocations — unset or
+  empty uses `/tmp/muse-cargo.lock`, `worktree` uses
+  `<repo>/target/internal-read-clippy/cargo.lock` (creating parent directories),
+  `none` runs `cargo` without `flock`, and any other non-empty absolute lock
+  file path is passed to `flock`.
+
+The normal stable fmt, all-targets Clippy and tests
 remain separate required gates in the existing CI check job.
 
 `policy.py` dispatches by Cargo metadata's exact source/crate/crate-types tuple;
