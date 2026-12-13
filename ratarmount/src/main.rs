@@ -47,6 +47,7 @@ mod diff;
 mod export_index;
 mod find;
 mod journal_cmd;
+mod kernel_overlay;
 mod mount_guard;
 mod overlay_cmd;
 mod overlay_commit;
@@ -83,6 +84,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
                   Locate: ratarmount find [--fts] [--hashes] [--offset-order] PATTERN ARCHIVE (no FUSE).\n\
                   Corpus: ratarmount corpus LIST-FILE MOUNTPOINT [--corpus-cache-size N].\n\
                   Sandboxes: ratarmount sandbox daemon|create-base|new|list|diff|stats|destroy|shutdown --socket PATH.\n\
+                  Kernel overlay: ratarmount overlay-run --lower DIR [--upper DIR|--tmpfs [SIZE]] -- CMD [ARGS...] (Linux).\n\
                   Statistics: ratarmount overlay-stats OVERLAY [--json] (no FUSE).\n\
                   Patch: ratarmount diff --base SOURCE OVERLAY [--git] (no FUSE).\n\
                   Datasets: ratarmount shard INPUT -o OUTPUT; ratarmount export-index ARCHIVE --format parquet|jsonl|csv.\n\
@@ -595,6 +597,9 @@ struct Args {
     #[arg(skip)]
     overlay_stats: Option<overlay_stats::StatsArgs>,
 
+    #[arg(skip)]
+    overlay_run: Option<kernel_overlay::OverlayRunArgs>,
+
     /// Append filesystem operation records to a JSONL file outside the mount and overlay.
     #[arg(long, conflicts_with_all = ["no_mount", "commit_overlay"])]
     journal: Option<PathBuf>,
@@ -887,7 +892,7 @@ where
         let argv = std::iter::once(OsString::from(format!("ratarmount {verb}")))
             .chain(raw.iter().skip(2).cloned());
         if verb == "shard" {
-            args.shard = Some(shard::ShardArgs::try_parse_from(argv)?);
+            args.shard = Some(shard::ShardArgs::try_parse_compat(argv)?);
         } else {
             args.export_index = Some(export_index::ExportArgs::try_parse_from(argv)?);
         }
@@ -927,6 +932,15 @@ where
         )?;
         let mut args = Args::try_parse_from(&raw[..1])?;
         args.overlay_stats = Some(stats);
+        return Ok(args);
+    }
+    if raw.get(1).is_some_and(|s| s == "overlay-run") {
+        let overlay_run = kernel_overlay::OverlayRunArgs::try_parse_from(
+            std::iter::once(OsString::from("ratarmount overlay-run"))
+                .chain(raw.iter().skip(2).cloned()),
+        )?;
+        let mut args = Args::try_parse_from(&raw[..1])?;
+        args.overlay_run = Some(overlay_run);
         return Ok(args);
     }
     if raw.get(1).is_some_and(|s| s == "corpus") {
@@ -1635,6 +1649,16 @@ fn main() {
     if let Some(limit) = args.memory_budget {
         ratarmount_core::budget::MemoryBudget::install(limit)
             .expect("budget initialized before sources");
+    }
+
+    if let Some(overlay_run) = &args.overlay_run {
+        match kernel_overlay::run(overlay_run) {
+            Ok(code) => std::process::exit(code),
+            Err(error) => {
+                eprintln!("overlay-run: {error}");
+                std::process::exit(2);
+            }
+        }
     }
 
     if let Some(command) = &args.sandbox_api {

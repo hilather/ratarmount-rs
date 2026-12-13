@@ -6979,6 +6979,146 @@
       "rule_reason": "inventory-op:File::open"
     },
     {
+      "configured_path": "tempfile::Builder::tempdir",
+      "item": "ratarmount::kernel_overlay::linux::create_temp_dir",
+      "leaf_digest": "5f1fb4c4ca57b7e65a9b7bdc17f3271089eacd530da4860e7e779e3a0bb27cd3",
+      "lint": "clippy::disallowed_methods",
+      "metadata": {
+        "category": "kernel-overlay-tempdir",
+        "creation": {
+          "basis": "tempfile::Builder creates a 0700 directory removed automatically when overlay-run exits.",
+          "policy": "private-tempdir"
+        },
+        "disposition": "output-owner",
+        "id": "IR-KOVERLAY-M03",
+        "item": "ratarmount::kernel_overlay::linux::create_temp_dir",
+        "reason": "Create a private temporary mountpoint or tmpfs staging directory for overlay-run."
+      },
+      "multiplicity": 1,
+      "native_observed": true,
+      "profiles": [
+        "all-features",
+        "cli-nfsv4",
+        "cli-no-default",
+        "default"
+      ],
+      "reason": "internal-read:v1 {\"id\":\"IR-KOVERLAY-M03\",\"item\":\"ratarmount::kernel_overlay::linux::create_temp_dir\",\"disposition\":\"output-owner\",\"category\":\"kernel-overlay-tempdir\",\"reason\":\"Create a private temporary mountpoint or tmpfs staging directory for overlay-run.\",\"creation\":{\"policy\":\"private-tempdir\",\"basis\":\"tempfile::Builder creates a 0700 directory removed automatically when overlay-run exits.\"}}",
+      "resolved": "<tempfile::Builder<'L0,'L1>>::tempdir",
+      "rule_reason": "inventory-op:tempdir"
+    },
+    {
+      "configured_path": "tempfile::Builder::tempdir_in",
+      "item": "ratarmount::kernel_overlay::linux::create_temp_dir_in",
+      "leaf_digest": "586548f58c366177bef86c3efc26a3232bee66ac69849da88d549dfcdd027e8c",
+      "lint": "clippy::disallowed_methods",
+      "metadata": {
+        "category": "kernel-overlay-workdir",
+        "creation": {
+          "basis": "tempfile::Builder creates a 0700 directory in the caller's upper parent and removes it on drop.",
+          "policy": "private-tempdir"
+        },
+        "disposition": "output-owner",
+        "id": "IR-KOVERLAY-M02",
+        "item": "ratarmount::kernel_overlay::linux::create_temp_dir_in",
+        "reason": "Create a private sibling overlayfs workdir on the same filesystem as --upper."
+      },
+      "multiplicity": 1,
+      "native_observed": true,
+      "profiles": [
+        "all-features",
+        "cli-nfsv4",
+        "cli-no-default",
+        "default"
+      ],
+      "reason": "internal-read:v1 {\"id\":\"IR-KOVERLAY-M02\",\"item\":\"ratarmount::kernel_overlay::linux::create_temp_dir_in\",\"disposition\":\"output-owner\",\"category\":\"kernel-overlay-workdir\",\"reason\":\"Create a private sibling overlayfs workdir on the same filesystem as --upper.\",\"creation\":{\"policy\":\"private-tempdir\",\"basis\":\"tempfile::Builder creates a 0700 directory in the caller's upper parent and removes it on drop.\"}}",
+      "resolved": "<tempfile::Builder<'L0,'L1>>::tempdir_in",
+      "rule_reason": "inventory-op:tempdir"
+    },
+    {
+      "configured_path": "std::fs::create_dir_all",
+      "item": "ratarmount::kernel_overlay::linux::ensure_directory",
+      "leaf_digest": "0386b3d1661496f16ad411749a7b8b78eb21d043bc481a1ccd2524de51fbf126",
+      "lint": "clippy::disallowed_methods",
+      "metadata": {
+        "category": "kernel-overlay-directory",
+        "creation": {
+          "basis": "Caller explicitly passed --upper or --mount-point; default permissions match standard directory creation.",
+          "policy": "recursive-directory"
+        },
+        "disposition": "output-owner",
+        "id": "IR-KOVERLAY-M01",
+        "item": "ratarmount::kernel_overlay::linux::ensure_directory",
+        "reason": "Create caller-selected upper or mount-point directory for overlay-run when absent."
+      },
+      "multiplicity": 1,
+      "native_observed": true,
+      "profiles": [
+        "all-features",
+        "cli-nfsv4",
+        "cli-no-default",
+        "default"
+      ],
+      "reason": "internal-read:v1 {\"id\":\"IR-KOVERLAY-M01\",\"item\":\"ratarmount::kernel_overlay::linux::ensure_directory\",\"disposition\":\"output-owner\",\"category\":\"kernel-overlay-directory\",\"reason\":\"Create caller-selected upper or mount-point directory for overlay-run when absent.\",\"creation\":{\"policy\":\"recursive-directory\",\"basis\":\"Caller explicitly passed --upper or --mount-point; default permissions match standard directory creation.\"}}",
+      "resolved": "std::fs::create_dir_all",
+      "rule_reason": "inventory-op:fs::create_dir_all"
+    },
+    {
+      "configured_path": "libc::mkdir",
+      "item": "ratarmount::kernel_overlay::linux::mkdir_in_private_tmpfs",
+      "leaf_digest": "26b56f6b279ca6aff425a3c2a5550fbe9177eeb9cf0a4da14c350466e516971a",
+      "lint": "clippy::disallowed_methods",
+      "metadata": {
+        "category": "kernel-overlay-tmpfs-subdir",
+        "creation": {
+          "basis": "Created inside an unshared per-task tmpfs mount; mode is explicitly enforced via chmod.",
+          "policy": "private-tmpfs-subdir"
+        },
+        "disposition": "output-owner",
+        "id": "IR-KOVERLAY-M05",
+        "item": "ratarmount::kernel_overlay::linux::mkdir_in_private_tmpfs",
+        "reason": "Create upper and work directories inside the child's private mount-namespace tmpfs."
+      },
+      "multiplicity": 1,
+      "native_observed": true,
+      "profiles": [
+        "all-features",
+        "cli-nfsv4",
+        "cli-no-default",
+        "default"
+      ],
+      "reason": "internal-read:v1 {\"id\":\"IR-KOVERLAY-M05\",\"item\":\"ratarmount::kernel_overlay::linux::mkdir_in_private_tmpfs\",\"disposition\":\"output-owner\",\"category\":\"kernel-overlay-tmpfs-subdir\",\"reason\":\"Create upper and work directories inside the child's private mount-namespace tmpfs.\",\"creation\":{\"policy\":\"private-tmpfs-subdir\",\"basis\":\"Created inside an unshared per-task tmpfs mount; mode is explicitly enforced via chmod.\"}}",
+      "resolved": "libc::unix::mkdir",
+      "rule_reason": "inventory-op:fs::create_dir"
+    },
+    {
+      "configured_path": "libc::open",
+      "item": "ratarmount::kernel_overlay::linux::write_proc_file",
+      "leaf_digest": "8377ae0c7db0b644f6983b81e814cec599abfcee81b32d00c378c6455bf41cce",
+      "lint": "clippy::disallowed_methods",
+      "metadata": {
+        "category": "kernel-or-process-introspection",
+        "creation": {
+          "basis": "Opens existing kernel procfs control files write-only without creating any pathname.",
+          "policy": "none"
+        },
+        "disposition": "out-of-family",
+        "id": "IR-KOVERLAY-M04",
+        "item": "ratarmount::kernel_overlay::linux::write_proc_file",
+        "reason": "Write Linux /proc/self/setgroups, uid_map, and gid_map in a single syscall after unshare(CLONE_NEWUSER)."
+      },
+      "multiplicity": 1,
+      "native_observed": true,
+      "profiles": [
+        "all-features",
+        "cli-nfsv4",
+        "cli-no-default",
+        "default"
+      ],
+      "reason": "internal-read:v1 {\"id\":\"IR-KOVERLAY-M04\",\"item\":\"ratarmount::kernel_overlay::linux::write_proc_file\",\"disposition\":\"out-of-family\",\"category\":\"kernel-or-process-introspection\",\"reason\":\"Write Linux /proc/self/setgroups, uid_map, and gid_map in a single syscall after unshare(CLONE_NEWUSER).\",\"creation\":{\"policy\":\"none\",\"basis\":\"Opens existing kernel procfs control files write-only without creating any pathname.\"}}",
+      "resolved": "libc::unix::open",
+      "rule_reason": "inventory-op:libc::open"
+    },
+    {
       "configured_path": "std::fs::read_to_string",
       "item": "ratarmount::main",
       "leaf_digest": "71555deb091bee90bac5d3ffaa26181569b735e4ca5e5c19c9ce7faf6b9b5b58",
@@ -21733,7 +21873,7 @@
     }
   ],
   "policy": {
-    "configuration": "2448d0a01176dac51c6b4a2e2972367bb102c5da11b3309654be85e0cb89a622",
+    "configuration": "7e0ae2b7711485a626fca5a31ffd16e0e17704701e521958626f633a2be58718",
     "profiles": "f04aa50122d4ae1f0504b6411c5b47cacf3a97a9e3080e175166f3b744aa4bd8",
     "toolchain": {
       "compiler_revision": "88d9e12ae178fab0fb5cc050a94da85685d449ea",

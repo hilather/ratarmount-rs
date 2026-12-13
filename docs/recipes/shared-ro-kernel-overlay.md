@@ -1,0 +1,181 @@
+# Shared Read-Only FUSE + Per-Task Linux Kernel OverlayFS (`overlay-run`) + Warmed `.pyc`
+
+When running dozens or hundreds of isolated evaluation, build, or AI-agent tasks
+against the same archived repository or Python environment (for example,
+370-task Python/pandas/matplotlib suites), mounting a separate writable
+`ratarmount -w` FUSE daemon per task pays three recurring costs:
+
+1. **Cold per-mount caches**: each FUSE mount starts with an empty kernel
+   dentry, negative-dentry, inode, and page cache and decompresses the same hot
+   archive frames independently.
+2. **Per-task daemon overhead**: every task spawns and tears down a FUSE
+   process, allocates daemon memory, and routes every temporary write/copy-up
+   through userspace FUSE round-trips.
+3. **Python bytecode invalidation storms**: archive/git/overlay `mtime`
+   differences cause CPython to discard timestamp-based `.pyc` files, stat and
+   re-parse thousands of `.py` files, and copy up `__pycache__/*.pyc` files into
+   every task's writable layer.
+
+On Linux 5.11+, you can eliminate all three bottlenecks **without root** by
+combining:
+
+1. **One shared read-only `ratarmount` FUSE mount** for the archive.
+2. **Per-task Linux kernel `overlayfs` via `ratarmount overlay-run`** using
+   unprivileged user + mount namespaces (`userxattr,volatile`) over a private
+   `tmpfs` upper layer.
+3. **PEP 552 `unchecked-hash` `.pyc` bytecode** packed directly into the archive
+   via `ratarmount shard --precompile-python`.
+
+---
+
+## Step 1: Pack the archive with PEP 552 `unchecked-hash` `.pyc` files
+
+`ratarmount shard --precompile-python` compiles `.py` files into a temporary
+staging tree and packs their PEP 3147 `__pycache__/*.pyc` files into the shard
+**without mutating the source directory**:
+
+```sh
+ratarmount shard ./my-python-env -o ./shards --precompile-python
+```
+
+The default invalidation mode is `unchecked-hash` (you can also pass
+`--precompile-python=checked-hash` or `--precompile-python=timestamp`).
+
+### Why `unchecked-hash` matters
+
+PEP 552 defines three `.pyc` header modes (stored in bytes `4..8`, little-endian
+`bit_field`):
+
+| Mode | `bit_field` | Behavior on `import` |
+| --- | --- | --- |
+| `timestamp` | `0` | Stats `.py`, compares `mtime` and size; fails whenever archive/overlay `mtime` differs (such as deterministic `--mtime 0` shards). |
+| `checked-hash` | `3` | Reads and hashes the `.py` source on every import to validate `.pyc`. |
+| `unchecked-hash` | `1` | Trusts the `.pyc` directly without reading or hashing `.py`, and never triggers `__pycache__` copy-up writes into the overlay upper layer. |
+
+Because `ratarmount shard` normalizes archive timestamps (`--mtime 0` by
+default) and read-only archives are immutable, `unchecked-hash` guarantees 100%
+`.pyc` cache hits across tasks, avoids ~1,500 `.py` `stat()` / read / compile
+operations per task on large scientific Python stacks, and produces zero
+`__pycache__` copy-ups.
+
+---
+
+## Step 2: Mount ONE shared read-only `ratarmount` FUSE instance
+
+Start a single read-only FUSE mount that all tasks share. Pass
+`-o "uid=$(id -u),gid=$(id -g)"` when mounting normalized (`uid=0`) shards so
+that non-root tasks own the lower files and can copy-up / modify them in place:
+
+```sh
+mkdir -p ./ro-env
+ratarmount -o "uid=$(id -u),gid=$(id -g)" ./shards/shard-000000.tar.zst ./ro-env
+```
+
+Every task now shares **one warm kernel dentry, negative-dentry, inode, and page
+cache** on `./ro-env`. Once the first task warms the hot Python/data frames,
+subsequent tasks hit the kernel VFS/page cache directly — especially when paired
+with ratarmount's immutable read-only FUSE TTLs and multi-threaded FUSE request
+handling.
+
+---
+
+## Step 3: Run each isolated task with `ratarmount overlay-run`
+
+Launch each task inside its own private unprivileged kernel `overlayfs`:
+
+```sh
+ratarmount overlay-run \
+  --lower ./ro-env \
+  --tmpfs 512m \
+  -- pytest -q
+```
+
+Under the hood, `ratarmount overlay-run` (Linux 5.11+, no root or `sudo` needed):
+
+1. `fork()`s a child and enters a private user + mount namespace
+   (`unshare(CLONE_NEWUSER | CLONE_NEWNS)`).
+2. Writes `"deny"` to `/proc/self/setgroups` and identity-maps your exact
+   non-root UID and GID (`<uid> <uid> 1`, `<gid> <gid> 1`) so tools like
+   `pytest`, `pip`, `git`, and `cargo` still see your real non-root user rather
+   than UID 0.
+3. Sets mount propagation private (`MS_REC | MS_PRIVATE`), mounts a private
+   `tmpfs` (default `512m`), and mounts Linux kernel `overlayfs` directly via
+   `mount(2)` with **`userxattr,volatile`**:
+   - **`userxattr`**: stores overlayfs whiteout/opaque metadata in `user.overlay.*`
+     xattrs instead of root-only `trusted.overlay.*`, enabling unprivileged
+     mounts on Linux 5.11+.
+   - **`volatile`**: enabled by default for ephemeral `--tmpfs` overlays to skip
+     `syncfs` on mount/unmount (automatically falls back if an older kernel
+     returns `EINVAL`; disable with `--no-volatile`). Persistent `--upper`
+     directories omit `volatile` by default for durability (opt in explicitly
+     with `--volatile` if desired).
+4. Exports `RATARMOUNT_OVERLAY_DIR=<merged>` (customizable via `--env-var`),
+   `chdir`s into `<merged>` (or `<merged>/<REL>` with `--chdir`), sets
+   `PR_SET_NO_NEW_PRIVS`, and calls `execve` (dropping user-namespace
+   capabilities).
+
+### Performance and lifecycle properties
+
+- **~0.3 ms setup**: a handful of kernel syscalls, no FUSE daemon startup.
+- **~0 ms automatic teardown (even on `SIGKILL`)**: when the task process tree
+  exits, the kernel automatically destroys its mount namespace and reclaims both
+  the `overlayfs` and private `tmpfs` mounts with zero leftover mounts.
+- **~0 MiB daemon RAM per task**: all N tasks share the single read-only
+  `ratarmount` daemon.
+- **Native kernel writes**: all writes, temp files, build artifacts, and
+  whiteouts run at native `tmpfs` / host-filesystem speed with zero FUSE
+  round-trips.
+
+### Capturing persistent changes with `--upper`
+
+To inspect or retain a task's modifications after exit (for example, to import
+the upperdir with `ratarmount overlay import-upperdir` or run `diff`), pass a
+host directory via `--upper`:
+
+```sh
+ratarmount overlay-run \
+  --lower ./ro-env \
+  --upper ./task-42-upper \
+  -- python3 run_task.py
+```
+
+`overlay-run` disables `volatile` by default for `--upper` and automatically
+creates and cleans up a sibling `workdir` on the same filesystem as `--upper`
+(as required by Linux `overlayfs`).
+
+### Stacking multiple read-only lowers
+
+Pass `--lower` multiple times (first has highest priority, matching Linux
+`overlayfs` `lowerdir=L1:L2`):
+
+```sh
+ratarmount overlay-run \
+  --lower ./repo-ro-mnt \
+  --lower ./venv-ro-mnt \
+  --chdir src \
+  -- pytest -q
+```
+
+---
+
+## Benchmarking on your machine
+
+Run the included benchmark comparing plain extracted directories, per-task
+`ratarmount -w`, shared RO FUSE + `overlay-run`, and shared RO FUSE +
+`overlay-run` + `--precompile-python=unchecked-hash`:
+
+```sh
+RATARMOUNT_BIN=./target/release/ratarmount \
+  python3 benchmarks/ai/shared-overlay.py --tasks 16 --workers 8 --modules 150
+```
+
+## Host requirements and troubleshooting
+
+- **Linux 5.11+** with unprivileged user namespaces enabled
+  (`kernel.unprivileged_userns_clone=1` on kernels with that sysctl, and
+  unprivileged userns permitted by AppArmor/seccomp).
+- **Non-Linux hosts (macOS/BSD/Windows)**: `ratarmount overlay-run` exits with a
+  clear error; use `ratarmount -w` / `--overlay-tmpfs` or `ratarmount sandbox`
+  instead.
+- **Teardown of the shared RO mount**: when all tasks finish, unmount the single
+  shared mount with `ratarmount -u ./ro-env`.

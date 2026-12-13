@@ -1,10 +1,12 @@
 //! Deterministic dataset sharding, independent of the mount CLI.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs::{self, File, Metadata};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
@@ -20,6 +22,24 @@ pub(super) type Result<T> = std::result::Result<T, Box<dyn std::error::Error + S
 pub(super) enum Codec {
     Zstd,
     None,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum PycInvalidationMode {
+    UncheckedHash,
+    CheckedHash,
+    Timestamp,
+}
+
+impl PycInvalidationMode {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::UncheckedHash => "unchecked-hash",
+            Self::CheckedHash => "checked-hash",
+            Self::Timestamp => "timestamp",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Parser, Serialize)]
@@ -58,9 +78,58 @@ pub(super) struct ShardArgs {
     codec: Codec,
     #[arg(long)]
     no_index: bool,
+    /// Precompile `.py` files into PEP 552 `.pyc` entries without mutating the input directory.
+    /// Defaults to `unchecked-hash` when passed without a value (`--precompile-python=MODE` or `--precompile-python MODE`).
+    #[arg(
+        long,
+        value_enum,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "unchecked-hash",
+        value_name = "MODE"
+    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    precompile_python: Option<PycInvalidationMode>,
     #[arg(short = 'j', default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
     #[serde(skip)]
     jobs: u32,
+}
+
+impl ShardArgs {
+    /// Parse `ratarmount shard` arguments, accepting both `--precompile-python=MODE`
+    /// and space-separated `--precompile-python MODE` without stealing an `INPUT` positional.
+    pub(super) fn try_parse_compat<I, T>(iter: I) -> std::result::Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<OsString>,
+    {
+        let raw: Vec<OsString> = iter.into_iter().map(Into::into).collect();
+        let mut normalized = Vec::with_capacity(raw.len());
+        let mut i = 0;
+        let mut after_double_dash = false;
+        while i < raw.len() {
+            if !after_double_dash && raw[i] == "--" {
+                after_double_dash = true;
+                normalized.push(raw[i].clone());
+                i += 1;
+                continue;
+            }
+            if !after_double_dash && raw[i] == "--precompile-python" {
+                if let Some(next) = raw.get(i + 1).and_then(|s| s.to_str()) {
+                    if matches!(next, "unchecked-hash" | "checked-hash" | "timestamp")
+                        && !Path::new(next).exists()
+                    {
+                        normalized.push(OsString::from(format!("--precompile-python={next}")));
+                        i += 2;
+                        continue;
+                    }
+                }
+            }
+            normalized.push(raw[i].clone());
+            i += 1;
+        }
+        Self::try_parse_from(normalized)
+    }
 }
 
 fn parse_size(s: &str) -> std::result::Result<u64, String> {
@@ -480,7 +549,174 @@ fn parallel_map<T: Sync, U: Send>(
     results.into_iter().map(|(_, result)| result).collect()
 }
 
+const PRECOMPILE_PY_SCRIPT: &str = r#"import importlib.util, json, os, py_compile, sys
+
+mode_name, src_root, out_root = sys.argv[1], sys.argv[2], sys.argv[3]
+mode_map = {
+    "unchecked-hash": py_compile.PycInvalidationMode.UNCHECKED_HASH,
+    "checked-hash": py_compile.PycInvalidationMode.CHECKED_HASH,
+    "timestamp": py_compile.PycInvalidationMode.TIMESTAMP,
+}
+inv_mode = mode_map[mode_name]
+rel_paths = json.load(sys.stdin)
+generated = []
+for rel in rel_paths:
+    src = os.path.join(src_root, rel)
+    cache_rel = importlib.util.cache_from_source(rel)
+    cfile = os.path.join(out_root, cache_rel)
+    os.makedirs(os.path.dirname(cfile), exist_ok=True)
+    try:
+        py_compile.compile(
+            src,
+            cfile=cfile,
+            dfile=rel,
+            doraise=True,
+            invalidation_mode=inv_mode,
+        )
+        # Keep staged .pyc mtime and mode deterministic (matching the source .py timestamp)
+        # so `--keep-metadata --precompile-python` stays byte-for-byte reproducible across runs.
+        st = os.stat(src)
+        os.chmod(cfile, 0o644)
+        os.utime(cfile, ns=(st.st_atime_ns, st.st_mtime_ns))
+        generated.append(cache_rel)
+    except py_compile.PyCompileError as exc:
+        sys.stderr.write(f"precompile-python: skipping {rel}: {exc.msg}\n")
+json.dump(generated, sys.stdout)
+"#;
+
+fn run_python_compile_chunk(
+    python: &OsString,
+    root: &Path,
+    pyc_stage: &Path,
+    mode: PycInvalidationMode,
+    rel_paths: &[String],
+) -> Result<Vec<String>> {
+    let mut child = Command::new(python)
+        .arg("-I")
+        .arg("-c")
+        .arg(PRECOMPILE_PY_SCRIPT)
+        .arg(mode.as_str())
+        .arg(root)
+        .arg(pyc_stage)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            format!(
+                "--precompile-python requires python3 (or RATARMOUNT_PYTHON={}): {e}",
+                python.to_string_lossy()
+            )
+        })?;
+    {
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or("failed to open stdin for python3")?;
+        serde_json::to_writer(&mut stdin, rel_paths)?;
+    }
+    let output = child.wait_with_output()?;
+    if !output.stderr.is_empty() {
+        ratarmount_core::eprintln!("{}", String::from_utf8_lossy(&output.stderr).trim_end());
+    }
+    if !output.status.success() {
+        return Err(format!(
+            "--precompile-python compiler failed with status {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+        .into());
+    }
+    let generated: Vec<String> = serde_json::from_slice(&output.stdout)
+        .map_err(|e| format!("invalid JSON from --precompile-python helper: {e}"))?;
+    Ok(generated)
+}
+
+fn precompile_python_members(
+    root: &Path,
+    pyc_stage: &Path,
+    mode: PycInvalidationMode,
+    jobs: u32,
+    members: &mut Vec<Member>,
+) -> Result<()> {
+    let py_paths: Vec<String> = members
+        .iter()
+        .filter(|m| {
+            m.link.is_none()
+                && m.path.ends_with(".py")
+                && !m.path.split('/').any(|seg| seg == "__pycache__")
+        })
+        .map(|m| m.path.clone())
+        .collect();
+    if py_paths.is_empty() {
+        return Ok(());
+    }
+    let python = std::env::var_os("RATARMOUNT_PYTHON").unwrap_or_else(|| OsString::from("python3"));
+    let worker_count = if jobs > 1 && py_paths.len() > 16 {
+        (jobs as usize).min(py_paths.len().div_ceil(8))
+    } else {
+        1
+    };
+    let generated: Vec<String> = if worker_count == 1 {
+        run_python_compile_chunk(&python, root, pyc_stage, mode, &py_paths)?
+    } else {
+        let chunk_size = py_paths.len().div_ceil(worker_count);
+        let chunks: Vec<&[String]> = py_paths.chunks(chunk_size).collect();
+        parallel_map(&chunks, worker_count as u32, |_, chunk| {
+            run_python_compile_chunk(&python, root, pyc_stage, mode, chunk)
+        })?
+        .into_iter()
+        .flatten()
+        .collect()
+    };
+    let mut existing: BTreeMap<String, usize> = members
+        .iter()
+        .enumerate()
+        .map(|(idx, m)| (m.path.clone(), idx))
+        .collect();
+    for raw_rel in generated {
+        let rel = raw_rel.replace('\\', "/");
+        let rel_path = Path::new(&rel);
+        if rel_path.is_absolute()
+            || rel_path.components().any(|c| {
+                matches!(
+                    c,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            })
+        {
+            return Err(format!("unsafe compiled .pyc path: {rel}").into());
+        }
+        let disk = pyc_stage.join(rel_path);
+        let meta = fs::symlink_metadata(&disk)?;
+        if !meta.is_file() {
+            return Err(format!("compiled .pyc is not a regular file: {}", disk.display()).into());
+        }
+        let member = Member {
+            path: rel.clone(),
+            disk,
+            meta,
+            link: None,
+        };
+        if let Some(&idx) = existing.get(&rel) {
+            members[idx] = member;
+        } else {
+            existing.insert(rel, members.len());
+            members.push(member);
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn run(args: &ShardArgs) -> Result<Manifest> {
+    if args.precompile_python == Some(PycInvalidationMode::Timestamp) && !args.keep_metadata {
+        return Err(
+            "--precompile-python=timestamp requires --keep-metadata (otherwise normalized archive \
+             mtimes invalidate every .pyc); use --precompile-python=unchecked-hash (default) or \
+             --precompile-python=checked-hash for deterministic normalized shards"
+                .into(),
+        );
+    }
     let root = fs::canonicalize(&args.input_dir)?;
     if !root.is_dir() {
         return Err("input must be a directory".into());
@@ -497,8 +733,17 @@ pub(super) fn run(args: &ShardArgs) -> Result<Manifest> {
     if output.join("shards.json").exists() {
         return Err("shards.json already exists".into());
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = r###"internal-read:v1 {"id":"IR-B0095-M01","item":"ratarmount::shard::run","disposition":"output-owner","mode_policy":"unchanged-from-e6ca64e","category":"output-owner","reason":"Preserve this reviewed output acquisition and its existing permissions.","creation":{"policy":"unchanged-from-e6ca64e","basis":"Retain the individually reviewed baseline creation and permission policy at this site."}}"###
+    )]
+    let stage = tempfile::tempdir_in(&output)?;
     let mut members = Vec::new();
     collect(&root, &root, &mut members)?;
+    if let Some(mode) = args.precompile_python {
+        let pyc_stage = stage.path().join(".pyc-stage");
+        precompile_python_members(&root, &pyc_stage, mode, args.jobs, &mut members)?;
+    }
     members.sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
     let mut groups: BTreeMap<String, Vec<Member>> = BTreeMap::new();
     for member in members {
@@ -528,11 +773,6 @@ pub(super) fn run(args: &ShardArgs) -> Result<Manifest> {
     if start < samples.len() {
         plans.push((start, samples.len()));
     }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = r###"internal-read:v1 {"id":"IR-B0095-M01","item":"ratarmount::shard::run","disposition":"output-owner","mode_policy":"unchanged-from-e6ca64e","category":"output-owner","reason":"Preserve this reviewed output acquisition and its existing permissions.","creation":{"policy":"unchanged-from-e6ca64e","basis":"Retain the individually reviewed baseline creation and permission policy at this site."}}"###
-    )]
-    let stage = tempfile::tempdir_in(&output)?;
     let artifacts: Vec<_> = parallel_map(&plans, args.jobs, |_, &(start, end)| {
         build(&samples, start, end, stage.path(), args)
     })?
@@ -668,7 +908,7 @@ pub(super) mod tests {
             .collect()
     }
     pub fn args(input: &Path, output: &Path, extra: &[&str]) -> ShardArgs {
-        ShardArgs::try_parse_from(
+        ShardArgs::try_parse_compat(
             [
                 "ratarmount shard".as_ref(),
                 input.as_os_str(),
@@ -1097,5 +1337,245 @@ pub(super) mod tests {
         assert_eq!(sha256(&alias).unwrap(), want);
         assert!(other_process_sees_lock(&db), "lock kept");
         drop(holder);
+    }
+
+    /// Regression: `--precompile-python` must parse bare, `=MODE`, and space-separated `MODE`
+    /// forms without stealing the `input` positional, emit PEP 552 `.pyc` entries with the
+    /// requested invalidation bit field, keep the source tree untouched, and be deterministic.
+    #[test]
+    fn regression_shard_precompile_python_cli_modes_and_reproducibility() {
+        let bare = crate::parse_args_from([
+            "ratarmount",
+            "shard",
+            "--precompile-python",
+            "input",
+            "-o",
+            "out",
+        ])
+        .unwrap()
+        .shard
+        .unwrap();
+        assert_eq!(bare.input_dir, Path::new("input"));
+        assert_eq!(
+            bare.precompile_python,
+            Some(PycInvalidationMode::UncheckedHash)
+        );
+
+        let spaced = crate::parse_args_from([
+            "ratarmount",
+            "shard",
+            "input",
+            "-o",
+            "out",
+            "--precompile-python",
+            "checked-hash",
+        ])
+        .unwrap()
+        .shard
+        .unwrap();
+        assert_eq!(
+            spaced.precompile_python,
+            Some(PycInvalidationMode::CheckedHash)
+        );
+
+        let equals = crate::parse_args_from([
+            "ratarmount",
+            "shard",
+            "input",
+            "-o",
+            "out",
+            "--precompile-python=timestamp",
+        ])
+        .unwrap()
+        .shard
+        .unwrap();
+        assert_eq!(
+            equals.precompile_python,
+            Some(PycInvalidationMode::Timestamp)
+        );
+
+        if Command::new("python3").arg("--version").output().is_err() {
+            eprintln!("skip: python3 unavailable");
+            return;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("input");
+        fs::create_dir_all(input.join("pkg")).unwrap();
+        fs::write(input.join("pkg/__init__.py"), b"VALUE = 123\n").unwrap();
+        fs::write(
+            input.join("pkg/helper.py"),
+            b"def add(a, b):\n    return a + b\n",
+        )
+        .unwrap();
+        // Syntax-error fixture must be skipped cleanly rather than aborting sharding.
+        fs::write(input.join("pkg/broken_fixture.py"), b"def broken(:\n").unwrap();
+
+        let out_a = temp.path().join("out_a");
+        let out_b = temp.path().join("out_b");
+        let out_checked = temp.path().join("out_checked");
+        let m_a = run(&args(&input, &out_a, &["--precompile-python"])).unwrap();
+        let m_b = run(&args(
+            &input,
+            &out_b,
+            &["--precompile-python=unchecked-hash"],
+        ))
+        .unwrap();
+        let m_checked = run(&args(
+            &input,
+            &out_checked,
+            &["--precompile-python", "checked-hash"],
+        ))
+        .unwrap();
+
+        // Source tree must not have been mutated (no __pycache__ created).
+        assert!(!input.join("pkg/__pycache__").exists());
+        assert!(!input.join("__pycache__").exists());
+
+        // Determinism: two runs produce byte-identical shard archives and manifests.
+        assert_eq!(m_a.shards.len(), 1);
+        assert_eq!(
+            fs::read(out_a.join(&m_a.shards[0].name)).unwrap(),
+            fs::read(out_b.join(&m_b.shards[0].name)).unwrap()
+        );
+        assert_eq!(
+            fs::read(out_a.join("shards.json")).unwrap(),
+            fs::read(out_b.join("shards.json")).unwrap()
+        );
+
+        let check_bit_field = |out: &Path, shard_name: &str, expected_bit_field: u32| {
+            let mounted = session(&out.join(shard_name));
+            let conn =
+                rusqlite::Connection::open(out.join(format!("{shard_name}.index.sqlite"))).unwrap();
+            let mut stmt = conn
+                .prepare("SELECT path, name FROM files WHERE name LIKE '%.pyc'")
+                .unwrap();
+            let pycs: Vec<String> = stmt
+                .query_map([], |r| {
+                    let p: String = r.get(0)?;
+                    let n: String = r.get(1)?;
+                    Ok(format!("{}/{}", p.trim_start_matches('/'), n))
+                })
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            assert_eq!(pycs.len(), 2, "expected 2 valid .pyc entries, got {pycs:?}");
+            for pyc in pycs {
+                assert!(
+                    pyc.contains("pkg/__pycache__/"),
+                    "unexpected pyc path {pyc}"
+                );
+                let mut bytes = Vec::new();
+                mounted
+                    .read_range(ReadRequest {
+                        path: pyc.clone(),
+                        offset: 0,
+                        max_len: 1024 * 1024,
+                    })
+                    .unwrap()
+                    .read_to_end(&mut bytes)
+                    .unwrap();
+                assert!(bytes.len() >= 16, "pyc too short: {pyc}");
+                let bit_field = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+                assert_eq!(
+                    bit_field, expected_bit_field,
+                    "unexpected PEP 552 bit_field for {pyc}"
+                );
+            }
+        };
+        check_bit_field(&out_a, &m_a.shards[0].name, 1);
+        check_bit_field(&out_checked, &m_checked.shards[0].name, 3);
+
+        // `--precompile-python=timestamp` without `--keep-metadata` must be refused before creating output.
+        let out_ts_refused = temp.path().join("out_ts_refused");
+        assert!(run(&args(
+            &input,
+            &out_ts_refused,
+            &["--precompile-python=timestamp"],
+        ))
+        .is_err());
+        assert!(!out_ts_refused.exists());
+
+        // `--keep-metadata --precompile-python` must be byte-for-byte reproducible across runs,
+        // even when time advances between invocations (both unchecked-hash and timestamp modes).
+        let out_km1 = temp.path().join("out_km1");
+        let out_km2 = temp.path().join("out_km2");
+        let m_km1 = run(&args(
+            &input,
+            &out_km1,
+            &["--keep-metadata", "--precompile-python=timestamp"],
+        ))
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        let m_km2 = run(&args(
+            &input,
+            &out_km2,
+            &["--keep-metadata", "--precompile-python=timestamp"],
+        ))
+        .unwrap();
+        assert_eq!(
+            fs::read(out_km1.join(&m_km1.shards[0].name)).unwrap(),
+            fs::read(out_km2.join(&m_km2.shards[0].name)).unwrap()
+        );
+        check_bit_field(&out_km1, &m_km1.shards[0].name, 0);
+
+        // Pre-existing stale __pycache__/*.pyc in input must be replaced cleanly in the shard
+        // (no duplicate TAR entries, bit_field becomes 1) without mutating the source file.
+        let stale_input = temp.path().join("stale_input");
+        fs::create_dir_all(stale_input.join("pkg/__pycache__")).unwrap();
+        fs::write(stale_input.join("pkg/mod_a.py"), b"A = 7\n").unwrap();
+        let cache_rel_out = Command::new("python3")
+            .args([
+                "-I",
+                "-c",
+                "import importlib.util; print(importlib.util.cache_from_source('pkg/mod_a.py'))",
+            ])
+            .output()
+            .unwrap();
+        assert!(cache_rel_out.status.success());
+        let cache_rel = String::from_utf8(cache_rel_out.stdout)
+            .unwrap()
+            .trim()
+            .to_string();
+        let stale_pyc = stale_input.join(&cache_rel);
+        let stale_bytes = b"STALE_GARBAGE_NOT_A_VALID_PYC_HEADER_00000000";
+        fs::write(&stale_pyc, stale_bytes).unwrap();
+
+        let out_stale = temp.path().join("out_stale");
+        let m_stale = run(&args(&stale_input, &out_stale, &["--precompile-python"])).unwrap();
+        // Source stale file on disk must remain untouched.
+        assert_eq!(fs::read(&stale_pyc).unwrap(), stale_bytes);
+        // Shard must contain exactly one .pyc entry (no duplicate) with unchecked-hash bit_field == 1.
+        let stale_index = out_stale.join(format!("{}.index.sqlite", m_stale.shards[0].name));
+        let conn = rusqlite::Connection::open(&stale_index).unwrap();
+        let pyc_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM files WHERE name LIKE '%.pyc'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pyc_count, 1, "stale .pyc must be replaced, not duplicated");
+        let mounted_stale = session(&out_stale.join(&m_stale.shards[0].name));
+        let mut fresh_bytes = Vec::new();
+        mounted_stale
+            .read_range(ReadRequest {
+                path: cache_rel,
+                offset: 0,
+                max_len: 1024 * 1024,
+            })
+            .unwrap()
+            .read_to_end(&mut fresh_bytes)
+            .unwrap();
+        assert_ne!(fresh_bytes, stale_bytes);
+        assert_eq!(
+            u32::from_le_bytes([
+                fresh_bytes[4],
+                fresh_bytes[5],
+                fresh_bytes[6],
+                fresh_bytes[7]
+            ]),
+            1
+        );
     }
 }
