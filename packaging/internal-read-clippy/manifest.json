@@ -21733,7 +21733,7 @@
     }
   ],
   "policy": {
-    "configuration": "6ce87d772f6cd0130f04190ab10b8fcd708611515e905baa8e42ac1157980cd0",
+    "configuration": "2448d0a01176dac51c6b4a2e2972367bb102c5da11b3309654be85e0cb89a622",
     "profiles": "f04aa50122d4ae1f0504b6411c5b47cacf3a97a9e3080e175166f3b744aa4bd8",
     "toolchain": {
       "compiler_revision": "88d9e12ae178fab0fb5cc050a94da85685d449ea",

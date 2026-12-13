@@ -69,11 +69,72 @@ def json_lines(path):
     return rows
 
 
-def cargo(arguments, *, cwd=ROOT, env=None, **kwargs):
+DEFAULT_POLICY_JOBS = "2"
+DEFAULT_CARGO_LOCK = "/tmp/muse-cargo.lock"
+
+
+def policy_jobs(env=None):
+    source = os.environ if env is None else env
+    raw = source.get("RATARMOUNT_POLICY_JOBS")
+    if raw is None or raw == "":
+        return DEFAULT_POLICY_JOBS
+    if not isinstance(raw, str) or not raw.isascii() or not raw.isdigit() or int(raw) < 1:
+        raise ValueError(
+            f"invalid RATARMOUNT_POLICY_JOBS={raw!r}: expected a positive integer"
+        )
+    return str(int(raw))
+
+
+def cargo_lock_path(env=None, *, root=None):
+    source = os.environ if env is None else env
+    raw = source.get("RATARMOUNT_CARGO_LOCK")
+    if raw is None or raw == "":
+        return DEFAULT_CARGO_LOCK
+    if raw == "none":
+        return None
+    if raw == "worktree":
+        base = ROOT if root is None else Path(root)
+        lock = base / "target" / "internal-read-clippy" / "cargo.lock"
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        return str(lock)
+    if "\x00" in raw:
+        raise ValueError(f"invalid RATARMOUNT_CARGO_LOCK={raw!r}: NUL byte in path")
+    path = Path(raw)
+    if (not path.is_absolute() or raw.endswith("/") or raw.endswith("/.")
+            or ".." in path.parts or path == path.parent or path.is_dir()):
+        raise ValueError(
+            f"invalid RATARMOUNT_CARGO_LOCK={raw!r}: expected 'worktree', 'none', or an absolute lock file path"
+        )
+    return raw
+
+
+def resolve_cargo_settings(env=None, *, root=None):
+    source = os.environ if env is None else env
+    raw_jobs = source.get("RATARMOUNT_POLICY_JOBS")
+    raw_lock = source.get("RATARMOUNT_CARGO_LOCK")
+    jobs = policy_jobs(source)
+    lock = cargo_lock_path(source, root=root)
+    if not raw_jobs and not raw_lock:
+        return jobs, lock, None
+    if lock is None:
+        lock_desc = "none"
+    elif raw_lock == "worktree":
+        lock_desc = f"worktree ({lock})"
+    else:
+        lock_desc = lock
+    notice = f"policy.py: non-default override active (jobs={jobs}, cargo_lock={lock_desc})"
+    return jobs, lock, notice
+
+
+def cargo(arguments, *, cwd=ROOT, env=None, _emit_notice=True, **kwargs):
     effective = os.environ.copy() if env is None else env.copy()
-    effective["CARGO_BUILD_JOBS"] = "2"
+    jobs, lock, notice = resolve_cargo_settings(effective)
+    if _emit_notice and notice is not None:
+        print(notice, file=sys.stderr, flush=True)
+    effective["CARGO_BUILD_JOBS"] = jobs
+    command = ["cargo", *arguments] if lock is None else ["flock", lock, "cargo", *arguments]
     return subprocess.run(
-        ["flock", "/tmp/muse-cargo.lock", "cargo", *arguments],
+        command,
         cwd=cwd, env=effective, check=True, **kwargs,
     )
 
@@ -401,9 +462,12 @@ def check_diff(candidate, approved):
 
 def run(args):
     started = time.monotonic()
+    _, _, notice = resolve_cargo_settings()
+    if notice is not None:
+        print(notice, file=sys.stderr, flush=True)
     profiles = json.loads((HERE / "profiles.json").read_text())
     output = cargo([f"+{TOOLCHAIN}", "metadata", "--no-deps", "--format-version=1"],
-                   capture_output=True, text=True)
+                   capture_output=True, text=True, _emit_notice=False)
     metadata = json.loads(output.stdout)
     validate_config(metadata)
     driver = Path(args.driver).resolve()
@@ -447,7 +511,7 @@ def run(args):
             before = time.monotonic()
             with (directory / "cargo.jsonl").open("w") as stdout, (directory / "cargo.stderr").open("w") as stderr:
                 result = cargo([f"+{TOOLCHAIN}", "clippy", *arguments, "--message-format=json"],
-                               env=env, stdout=stdout, stderr=stderr)
+                               env=env, stdout=stdout, stderr=stderr, _emit_notice=False)
             messages = json_lines(directory / "cargo.jsonl")
             if not messages or messages[-1].get("reason") != "build-finished" or not messages[-1].get("success"):
                 raise PolicyError(f"missing Cargo build-finished success: {mode}/{label}")

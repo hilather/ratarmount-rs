@@ -2,11 +2,14 @@
 """Regression tests for fail-closed reports and stable approval identity."""
 import copy
 import importlib.util
+import io
 import json
+import os
 import re
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 spec = importlib.util.spec_from_file_location("internal_read_policy", Path(__file__).with_name("policy.py"))
 policy = importlib.util.module_from_spec(spec)
@@ -422,6 +425,206 @@ class Contract(unittest.TestCase):
         self.assertEqual(rename["leaf_digest"], policy.digest(tokens.encode()))
         self.assertEqual(rename["configured_path"], "libc::syscall")
         self.assertEqual(rename["resolved"], "libc::unix::linux_like::linux::syscall")
+
+
+class CargoLockAndJobs(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+
+    def test_default_unset_preserves_jobs_and_global_lock(self):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, {"CARGO_BUILD_JOBS": "16"}, clear=True), \
+             mock.patch.object(policy.sys, "stdout", stdout), \
+             mock.patch.object(policy.sys, "stderr", stderr), \
+             mock.patch.object(policy.subprocess, "run") as run_mock:
+            policy.cargo(["metadata", "--no-deps"])
+        run_mock.assert_called_once()
+        command = run_mock.call_args.args[0]
+        kwargs = run_mock.call_args.kwargs
+        self.assertEqual(command, ["flock", "/tmp/muse-cargo.lock", "cargo", "metadata", "--no-deps"])
+        self.assertEqual(kwargs["env"]["CARGO_BUILD_JOBS"], "2")
+        self.assertTrue(kwargs["check"])
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(stderr.getvalue(), "")
+
+    def test_empty_env_vars_fall_back_to_defaults(self):
+        env = {"RATARMOUNT_POLICY_JOBS": "", "RATARMOUNT_CARGO_LOCK": ""}
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(policy.sys, "stdout", stdout), \
+             mock.patch.object(policy.sys, "stderr", stderr), \
+             mock.patch.object(policy.subprocess, "run") as run_mock:
+            policy.cargo(["--version"], env=env)
+        command = run_mock.call_args.args[0]
+        kwargs = run_mock.call_args.kwargs
+        self.assertEqual(command, ["flock", "/tmp/muse-cargo.lock", "cargo", "--version"])
+        self.assertEqual(kwargs["env"]["CARGO_BUILD_JOBS"], "2")
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(stderr.getvalue(), "")
+
+    def test_policy_jobs_override_and_invalid_values(self):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(policy.sys, "stdout", stdout), \
+             mock.patch.object(policy.sys, "stderr", stderr), \
+             mock.patch.object(policy.subprocess, "run") as run_mock:
+            policy.cargo(["--version"], env={"RATARMOUNT_POLICY_JOBS": "4"})
+        self.assertEqual(run_mock.call_args.kwargs["env"]["CARGO_BUILD_JOBS"], "4")
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(
+            stderr.getvalue().splitlines(),
+            ["policy.py: non-default override active (jobs=4, cargo_lock=/tmp/muse-cargo.lock)"],
+        )
+        for invalid in ("0", "-1", "abc", "+4", "4.5", " 4 ", " ", "\u0663"):
+            with self.subTest(value=invalid):
+                stderr = io.StringIO()
+                with mock.patch.object(policy.sys, "stderr", stderr), \
+                     mock.patch.object(policy.subprocess, "run") as run_mock:
+                    with self.assertRaisesRegex(ValueError, "RATARMOUNT_POLICY_JOBS"):
+                        policy.cargo(["--version"], env={"RATARMOUNT_POLICY_JOBS": invalid})
+                    run_mock.assert_not_called()
+                self.assertEqual(stderr.getvalue(), "")
+
+    def test_cargo_lock_worktree_creates_parent_dirs_and_locks_per_worktree(self):
+        expected_lock = self.root / "target" / "internal-read-clippy" / "cargo.lock"
+        self.assertFalse(expected_lock.parent.exists())
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(policy, "ROOT", self.root), \
+             mock.patch.object(policy.sys, "stdout", stdout), \
+             mock.patch.object(policy.sys, "stderr", stderr), \
+             mock.patch.object(policy.subprocess, "run") as run_mock:
+            policy.cargo(["clippy", "--lib"], env={"RATARMOUNT_CARGO_LOCK": "worktree"})
+        self.assertTrue(expected_lock.parent.is_dir())
+        command = run_mock.call_args.args[0]
+        self.assertEqual(command, ["flock", str(expected_lock), "cargo", "clippy", "--lib"])
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(
+            stderr.getvalue().splitlines(),
+            [f"policy.py: non-default override active (jobs=2, cargo_lock=worktree ({expected_lock}))"],
+        )
+
+    def test_cargo_lock_none_runs_cargo_without_flock(self):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(policy.sys, "stdout", stdout), \
+             mock.patch.object(policy.sys, "stderr", stderr), \
+             mock.patch.object(policy.subprocess, "run") as run_mock:
+            policy.cargo(["clippy", "--lib"], env={"RATARMOUNT_CARGO_LOCK": "none"})
+        command = run_mock.call_args.args[0]
+        self.assertEqual(command, ["cargo", "clippy", "--lib"])
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(
+            stderr.getvalue().splitlines(),
+            ["policy.py: non-default override active (jobs=2, cargo_lock=none)"],
+        )
+
+    def test_cargo_lock_custom_absolute_path(self):
+        custom = "/tmp/custom.lock"
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(policy.sys, "stdout", stdout), \
+             mock.patch.object(policy.sys, "stderr", stderr), \
+             mock.patch.object(policy.subprocess, "run") as run_mock:
+            policy.cargo(["metadata"], env={"RATARMOUNT_CARGO_LOCK": custom})
+        command = run_mock.call_args.args[0]
+        self.assertEqual(command, ["flock", custom, "cargo", "metadata"])
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(
+            stderr.getvalue().splitlines(),
+            [f"policy.py: non-default override active (jobs=2, cargo_lock={custom})"],
+        )
+
+    def test_cargo_lock_rejects_relative_and_invalid_paths(self):
+        for invalid in (
+            "custom.lock",
+            "./custom.lock",
+            "../custom.lock",
+            "target/cargo.lock",
+            "WORKTREE",
+            "None",
+            " ",
+            "/",
+            "/tmp/",
+            "/tmp/.",
+            "/tmp/../custom.lock",
+            "/tmp/bad\x00.lock",
+            str(self.root),
+        ):
+            with self.subTest(value=invalid):
+                stderr = io.StringIO()
+                with mock.patch.object(policy.sys, "stderr", stderr), \
+                     mock.patch.object(policy.subprocess, "run") as run_mock:
+                    with self.assertRaisesRegex(ValueError, "RATARMOUNT_CARGO_LOCK"):
+                        policy.cargo(["--version"], env={"RATARMOUNT_CARGO_LOCK": invalid})
+                    run_mock.assert_not_called()
+                self.assertEqual(stderr.getvalue(), "")
+
+    def test_regression_override_emits_single_stderr_notice_per_run(self):
+        """Regression: non-default overrides must be visibly logged once on stderr."""
+        sentinel = RuntimeError("stop after metadata")
+        metadata_result = mock.Mock(stdout='{"packages":[],"workspace_members":[]}')
+        expected_worktree = self.root / "target" / "internal-read-clippy" / "cargo.lock"
+        cases = [
+            ({}, []),
+            (
+                {"RATARMOUNT_POLICY_JOBS": "4"},
+                ["policy.py: non-default override active (jobs=4, cargo_lock=/tmp/muse-cargo.lock)"],
+            ),
+            (
+                {"RATARMOUNT_CARGO_LOCK": "worktree"},
+                [f"policy.py: non-default override active (jobs=2, cargo_lock=worktree ({expected_worktree}))"],
+            ),
+            (
+                {"RATARMOUNT_POLICY_JOBS": "8", "RATARMOUNT_CARGO_LOCK": "none"},
+                ["policy.py: non-default override active (jobs=8, cargo_lock=none)"],
+            ),
+            (
+                {"RATARMOUNT_POLICY_JOBS": "3", "RATARMOUNT_CARGO_LOCK": "/tmp/custom.lock"},
+                ["policy.py: non-default override active (jobs=3, cargo_lock=/tmp/custom.lock)"],
+            ),
+        ]
+        for env_update, expected_lines in cases:
+            with self.subTest(env=env_update):
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with mock.patch.dict(os.environ, env_update, clear=True), \
+                     mock.patch.object(policy, "ROOT", self.root), \
+                     mock.patch.object(policy.sys, "stdout", stdout), \
+                     mock.patch.object(policy.sys, "stderr", stderr), \
+                     mock.patch.object(policy.subprocess, "run", return_value=metadata_result) as run_mock, \
+                     mock.patch.object(policy, "validate_config", side_effect=sentinel):
+                    with self.assertRaises(RuntimeError) as caught:
+                        policy.run(mock.Mock())
+                self.assertIs(caught.exception, sentinel)
+                run_mock.assert_called_once()
+                self.assertEqual(stdout.getvalue(), "")
+                self.assertEqual(stderr.getvalue().splitlines(), expected_lines)
+
+    def test_regression_ci_workflows_do_not_set_policy_overrides(self):
+        """Regression: CI workflows must always run under the default lock and job limits."""
+        workflows_dir = policy.ROOT / ".github" / "workflows"
+        workflows = sorted(
+            [*workflows_dir.glob("*.yml"), *workflows_dir.glob("*.yaml")]
+        )
+        self.assertIn(workflows_dir / "ci.yml", workflows)
+        for workflow in workflows:
+            text = workflow.read_text()
+            for variable in ("RATARMOUNT_POLICY_JOBS", "RATARMOUNT_CARGO_LOCK"):
+                self.assertNotIn(variable, text, f"{workflow.name} must not reference {variable}")
+
+    def test_main_fails_closed_on_invalid_env_overrides(self):
+        for env_update, expected_text in (
+            ({"RATARMOUNT_POLICY_JOBS": "0"}, "RATARMOUNT_POLICY_JOBS"),
+            ({"RATARMOUNT_CARGO_LOCK": "relative.lock"}, "RATARMOUNT_CARGO_LOCK"),
+        ):
+            with self.subTest(env=env_update):
+                stderr = io.StringIO()
+                with mock.patch.dict(os.environ, env_update, clear=True), \
+                     mock.patch.object(policy.sys, "argv", ["policy.py"]), \
+                     mock.patch.object(policy.sys, "stderr", stderr), \
+                     mock.patch.object(policy.subprocess, "run") as run_mock:
+                    code = policy.main()
+                self.assertEqual(code, 1)
+                self.assertIn(expected_text, stderr.getvalue())
+                self.assertNotIn("non-default override active", stderr.getvalue())
+                run_mock.assert_not_called()
 
 
 if __name__ == "__main__":
