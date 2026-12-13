@@ -263,6 +263,12 @@
       "reason": "Reviewed Unix admitted input descriptor and non-Unix OpenOptions input fallback; original inactive baseline site retains explicit metadata."
     },
     {
+      "file": "ratarmount-formats-tensors/src/lib.rs",
+      "reviewer": "PR 6 perf/tensors-and-manifest review",
+      "provenance": "PositionalFile read_at/seek_read matching ratarmount-formats-tar/src/lib.rs",
+      "reason": "Reviewed Unix positional read_at, Windows seek_read and unsupported fallback; no clone fallback or pathname acquisition on unsupported targets."
+    },
+    {
       "file": "ratarmount-formats-zip/src/lib.rs",
       "reviewer": "#201 implementation review",
       "provenance": "584311c1 target alternatives reviewed during N4 migration",

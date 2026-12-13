@@ -41,6 +41,8 @@ pub enum TensorsCommand {
     },
 }
 
+const OUTPUT_BUF_CAPACITY: usize = 64 * 1024;
+
 pub fn run(args: &TensorsArgs) -> Result<()> {
     let TensorsCommand::Manifest {
         paths,
@@ -61,7 +63,7 @@ pub fn run(args: &TensorsArgs) -> Result<()> {
         write_output(path, |out| write_jsonl(&manifest, generator, out))
     } else {
         let stdout = io::stdout();
-        let mut out = BufWriter::new(stdout.lock());
+        let mut out = BufWriter::with_capacity(OUTPUT_BUF_CAPACITY, stdout.lock());
         write_jsonl(&manifest, generator, &mut out)?;
         out.flush()?;
         Ok(())
@@ -89,7 +91,7 @@ pub(crate) fn write_output(
         .tempfile_in(parent)
         .map_err(|error| output_error(path, error))?;
     let result: Result<()> = (|| {
-        let mut out = BufWriter::new(temp.as_file_mut());
+        let mut out = BufWriter::with_capacity(OUTPUT_BUF_CAPACITY, temp.as_file_mut());
         write(&mut out)?;
         out.flush()?;
         drop(out);

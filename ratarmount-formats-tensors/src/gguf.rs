@@ -1,5 +1,5 @@
-use std::collections::BTreeSet;
-use std::io::{Read, Seek};
+use std::collections::{BTreeSet, HashSet};
+use std::io::{BufRead, BufReader, Read, Seek};
 
 use serde_json::{json, Map, Value};
 
@@ -9,11 +9,23 @@ use crate::{checked_add, elements, invalid, Layout, Parsed, Result, Tensor, MAX_
 pub const ARRAY_SUMMARY_THRESHOLD: u64 = 1024;
 const ARRAY_PREVIEW: u64 = 16;
 const MAX_ARRAY_DEPTH: usize = 16;
+const HEADER_BUF_CAPACITY: u64 = 64 * 1024;
+
+fn fixed_scalar_width(ty: u32) -> Option<u64> {
+    match ty {
+        0 | 1 => Some(1),
+        2 | 3 => Some(2),
+        4..=6 => Some(4),
+        10..=12 => Some(8),
+        _ => None,
+    }
+}
 
 struct Header<'a, R> {
-    reader: &'a mut R,
+    reader: BufReader<&'a mut R>,
     position: u64,
     limit: u64,
+    scratch: Vec<u8>,
 }
 
 impl<R: Read> Header<'_, R> {
@@ -32,6 +44,55 @@ impl<R: Read> Header<'_, R> {
         }
         Ok(())
     }
+    fn skip_bytes(&mut self, mut length: u64) -> Result<()> {
+        self.reserve(length)?;
+        while length > 0 {
+            let available = loop {
+                match self.reader.fill_buf() {
+                    Ok(buf) => break buf,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            };
+            if available.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "failed to fill whole buffer",
+                )
+                .into());
+            }
+            let consume = length.min(available.len() as u64) as usize;
+            self.reader.consume(consume);
+            length -= consume as u64;
+        }
+        Ok(())
+    }
+    fn skip_bools(&mut self, mut count: u64) -> Result<()> {
+        self.reserve(count)?;
+        while count > 0 {
+            let available = loop {
+                match self.reader.fill_buf() {
+                    Ok(buf) => break buf,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            };
+            if available.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "failed to fill whole buffer",
+                )
+                .into());
+            }
+            let consume = count.min(available.len() as u64) as usize;
+            if available[..consume].iter().any(|&b| b > 1) {
+                return Err(invalid("invalid GGUF boolean"));
+            }
+            self.reader.consume(consume);
+            count -= consume as u64;
+        }
+        Ok(())
+    }
     fn u32(&mut self) -> Result<u32> {
         Ok(u32::from_le_bytes(self.bytes()?))
     }
@@ -45,7 +106,74 @@ impl<R: Read> Header<'_, R> {
         self.reader.read_exact(&mut bytes)?;
         String::from_utf8(bytes).map_err(|_| invalid("GGUF string is not UTF-8"))
     }
-    fn value(&mut self, ty: u32, depth: usize, keep: bool) -> Result<Value> {
+    fn skip_string(&mut self) -> Result<()> {
+        let n = self.u64()?;
+        self.reserve(n)?;
+        let n = n as usize;
+        self.scratch.resize(n, 0);
+        self.reader.read_exact(&mut self.scratch[..n])?;
+        std::str::from_utf8(&self.scratch[..n]).map_err(|_| invalid("GGUF string is not UTF-8"))?;
+        Ok(())
+    }
+    fn skip_array_elements(&mut self, element_type: u32, count: u64, depth: usize) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        if depth > MAX_ARRAY_DEPTH {
+            return Err(invalid("GGUF array nesting too deep"));
+        }
+        if let Some(width) = fixed_scalar_width(element_type) {
+            let total = count
+                .checked_mul(width)
+                .ok_or_else(|| invalid("truncated or oversized GGUF header (limit 100 MiB)"))?;
+            return self.skip_bytes(total);
+        }
+        match element_type {
+            7 => self.skip_bools(count),
+            8 => {
+                for _ in 0..count {
+                    self.skip_string()?;
+                }
+                Ok(())
+            }
+            9 => {
+                for _ in 0..count {
+                    self.skip_value(9, depth)?;
+                }
+                Ok(())
+            }
+            _ => Err(invalid("unknown GGUF array value type")),
+        }
+    }
+    fn skip_value(&mut self, ty: u32, depth: usize) -> Result<()> {
+        if depth > MAX_ARRAY_DEPTH {
+            return Err(invalid("GGUF array nesting too deep"));
+        }
+        if let Some(width) = fixed_scalar_width(ty) {
+            return self.skip_bytes(width);
+        }
+        match ty {
+            7 => match self.bytes::<1>()?[0] {
+                0 | 1 => Ok(()),
+                _ => Err(invalid("invalid GGUF boolean")),
+            },
+            8 => self.skip_string(),
+            9 => {
+                let element_type = self.u32()?;
+                if element_type > 12 {
+                    return Err(invalid("unknown GGUF array value type"));
+                }
+                let length = self.u64()?;
+                // Every encoded value consumes at least one byte, even nested arrays.
+                if length > self.limit - self.position {
+                    return Err(invalid("GGUF array length exceeds header budget"));
+                }
+                self.skip_array_elements(element_type, length, depth + 1)
+            }
+            _ => Err(invalid(format!("unknown GGUF metadata value type {ty}"))),
+        }
+    }
+    fn value(&mut self, ty: u32, depth: usize) -> Result<Value> {
         if depth > MAX_ARRAY_DEPTH {
             return Err(invalid("GGUF array nesting too deep"));
         }
@@ -74,15 +202,13 @@ impl<R: Read> Header<'_, R> {
                     return Err(invalid("GGUF array length exceeds header budget"));
                 }
                 let summarized = length > ARRAY_SUMMARY_THRESHOLD;
-                let mut values = Vec::new();
-                for i in 0..length {
-                    let retain = keep && (!summarized || i < ARRAY_PREVIEW);
-                    let v = self.value(element_type, depth + 1, retain)?;
-                    if retain {
-                        values.push(v);
-                    }
+                let retain_count = if summarized { ARRAY_PREVIEW } else { length };
+                let mut values = Vec::with_capacity(retain_count as usize);
+                for _ in 0..retain_count {
+                    values.push(self.value(element_type, depth + 1)?);
                 }
                 if summarized {
+                    self.skip_array_elements(element_type, length - retain_count, depth + 1)?;
                     json!({"__summary__":true,"element_type":element_type,"length":length,"preview":values})
                 } else {
                     Value::Array(values)
@@ -93,7 +219,7 @@ impl<R: Read> Header<'_, R> {
             12 => float_json(f64::from_le_bytes(self.bytes()?)),
             _ => return Err(invalid(format!("unknown GGUF metadata value type {ty}"))),
         };
-        Ok(if keep { value } else { Value::Null })
+        Ok(value)
     }
 }
 
@@ -117,10 +243,24 @@ struct Info {
 }
 
 pub(crate) fn parse<R: Read + Seek>(reader: &mut R, size: u64) -> Result<Parsed> {
+    parse_inner(reader, size, true)
+}
+
+pub(crate) fn parse_layout<R: Read + Seek>(reader: &mut R, size: u64) -> Result<Parsed> {
+    parse_inner(reader, size, false)
+}
+
+fn parse_inner<R: Read + Seek>(
+    reader: &mut R,
+    size: u64,
+    include_metadata: bool,
+) -> Result<Parsed> {
+    let buf_cap = size.clamp(512, HEADER_BUF_CAPACITY) as usize;
     let mut h = Header {
-        reader,
+        reader: BufReader::with_capacity(buf_cap, reader),
         position: 0,
         limit: size.min(MAX_HEADER_SIZE),
+        scratch: Vec::new(),
     };
     let magic = h.bytes::<4>()?;
     if &magic == b"FUGG" {
@@ -142,28 +282,50 @@ pub(crate) fn parse<R: Read + Seek>(reader: &mut R, size: u64) -> Result<Parsed>
         return Err(invalid("GGUF counts exceed header budget"));
     }
     let mut metadata = Map::new();
+    let mut seen_keys =
+        (!include_metadata).then(|| HashSet::with_capacity(kv_count.min(4096) as usize));
+    let mut alignment_value: Option<u64> = None;
     for _ in 0..kv_count {
         let key = h.string()?;
         let ty = h.u32()?;
         if key == "general.alignment" && ty != 4 {
             return Err(invalid("GGUF general.alignment must be UINT32"));
         }
-        let value = h.value(ty, 0, true)?;
-        if metadata.insert(key, value).is_some() {
-            return Err(invalid("duplicate GGUF metadata key"));
+        if include_metadata {
+            let value = h.value(ty, 0)?;
+            if metadata.insert(key, value).is_some() {
+                return Err(invalid("duplicate GGUF metadata key"));
+            }
+        } else {
+            if key == "general.alignment" {
+                alignment_value = Some(u64::from(h.u32()?));
+            } else {
+                h.skip_value(ty, 0)?;
+            }
+            if !seen_keys
+                .as_mut()
+                .expect("seen_keys initialized when !include_metadata")
+                .insert(key)
+            {
+                return Err(invalid("duplicate GGUF metadata key"));
+            }
         }
     }
-    let alignment = match metadata.get("general.alignment") {
-        None => 32,
-        Some(value) => value
-            .as_u64()
-            .ok_or_else(|| invalid("invalid GGUF alignment"))?,
+    let alignment = if include_metadata {
+        match metadata.get("general.alignment") {
+            None => 32,
+            Some(value) => value
+                .as_u64()
+                .ok_or_else(|| invalid("invalid GGUF alignment"))?,
+        }
+    } else {
+        alignment_value.unwrap_or(32)
     };
     if !alignment.is_power_of_two() || alignment > MAX_HEADER_SIZE {
         return Err(invalid("GGUF alignment must be a bounded power of two"));
     }
-    let mut infos = Vec::new();
-    let mut names = BTreeSet::new();
+    let mut infos = Vec::with_capacity(tensor_count.min(65_536) as usize);
+    let mut names = HashSet::with_capacity(tensor_count.min(65_536) as usize);
     for _ in 0..tensor_count {
         let name = h.string()?;
         if !names.insert(name.clone()) {
@@ -196,7 +358,7 @@ pub(crate) fn parse<R: Read + Seek>(reader: &mut R, size: u64) -> Result<Parsed>
     }
     let data_len = size - data_start;
     let offsets: BTreeSet<_> = infos.iter().map(|i| i.offset).collect();
-    let mut tensors = Vec::new();
+    let mut tensors = Vec::with_capacity(infos.len());
     for info in infos {
         if info.offset > data_len {
             return Err(invalid("GGUF tensor offset out of range"));
@@ -229,17 +391,41 @@ pub(crate) fn parse<R: Read + Seek>(reader: &mut R, size: u64) -> Result<Parsed>
             return Err(invalid(format!("truncated GGUF tensor {:?}", info.name)));
         }
         let absolute = checked_add(data_start, info.offset)?;
-        tensors.push(Tensor { name:info.name,offset:absolute,size:len,
-            layout: Layout::Gguf { ty: info.ty, dims: info.dims.clone() },
-            sidecar:json!({"format":"gguf","version":version,"ggml_type":info.ty,
-                "ggml_type_name":layout.map(|l| l.0).unwrap_or("UNKNOWN"),"dims":info.dims,
-                "byte_length":len,"data_offset":info.offset,"absolute_file_offset":absolute,
-                "data_section_start":data_start,"alignment":alignment,
-                "size_source":if layout.is_some() {"ggml_block_layout"} else {"next_offset_or_data_end"}}) });
+        let sidecar = if include_metadata {
+            json!({
+                "format": "gguf",
+                "version": version,
+                "ggml_type": info.ty,
+                "ggml_type_name": layout.map(|l| l.0).unwrap_or("UNKNOWN"),
+                "dims": info.dims,
+                "byte_length": len,
+                "data_offset": info.offset,
+                "absolute_file_offset": absolute,
+                "data_section_start": data_start,
+                "alignment": alignment,
+                "size_source": if layout.is_some() { "ggml_block_layout" } else { "next_offset_or_data_end" }
+            })
+        } else {
+            Value::Null
+        };
+        tensors.push(Tensor {
+            name: info.name,
+            offset: absolute,
+            size: len,
+            layout: Layout::Gguf {
+                ty: info.ty,
+                dims: info.dims,
+            },
+            sidecar,
+        });
     }
     Ok(Parsed {
         tensors,
-        metadata: Value::Object(metadata),
+        metadata: if include_metadata {
+            Value::Object(metadata)
+        } else {
+            Value::Null
+        },
         raw_header: None,
     })
 }

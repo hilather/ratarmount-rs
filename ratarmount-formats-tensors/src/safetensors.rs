@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
 
-use serde::de::{MapAccess, Visitor};
+use serde::de::{DeserializeSeed, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::{checked_add, elements, invalid, Layout, Parsed, Result, Tensor, MAX_HEADER_SIZE};
 
@@ -19,9 +19,67 @@ struct Header {
     tensors: BTreeMap<String, Descriptor>,
 }
 
-impl<'de> Deserialize<'de> for Header {
+/// Validates a JSON string value without allocating a `String`.
+struct StrValidator;
+
+impl<'de> Deserialize<'de> for StrValidator {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-        struct HeaderVisitor;
+        struct StrVisitor;
+        impl Visitor<'_> for StrVisitor {
+            type Value = StrValidator;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a string")
+            }
+            fn visit_str<E: serde::de::Error>(
+                self,
+                _value: &str,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(StrValidator)
+            }
+        }
+        deserializer.deserialize_str(StrVisitor)
+    }
+}
+
+/// Validates that `__metadata__` is a JSON object with string values without
+/// allocating a `BTreeMap<String, String>` or per-entry `String`s when metadata
+/// is not retained.
+struct StringMapValidator;
+
+impl<'de> Deserialize<'de> for StringMapValidator {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct MapVisitor;
+        impl<'de> Visitor<'de> for MapVisitor {
+            type Value = StringMapValidator;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a string-to-string metadata map")
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while map.next_entry::<StrValidator, StrValidator>()?.is_some() {}
+                Ok(StringMapValidator)
+            }
+        }
+        deserializer.deserialize_map(MapVisitor)
+    }
+}
+
+struct HeaderSeed {
+    include_metadata: bool,
+}
+
+impl<'de> DeserializeSeed<'de> for HeaderSeed {
+    type Value = Header;
+
+    fn deserialize<D: Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<Self::Value, D::Error> {
+        struct HeaderVisitor {
+            include_metadata: bool,
+        }
         impl<'de> Visitor<'de> for HeaderVisitor {
             type Value = Header;
             fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -31,14 +89,20 @@ impl<'de> Deserialize<'de> for Header {
                 self,
                 mut map: A,
             ) -> std::result::Result<Header, A::Error> {
-                let mut metadata = None;
+                let mut seen_metadata = false;
+                let mut metadata = BTreeMap::new();
                 let mut tensors = BTreeMap::new();
                 while let Some(name) = map.next_key::<String>()? {
                     if name == "__metadata__" {
-                        if metadata.is_some() {
+                        if seen_metadata {
                             return Err(serde::de::Error::custom("duplicate metadata key"));
                         }
-                        metadata = Some(map.next_value()?);
+                        seen_metadata = true;
+                        if self.include_metadata {
+                            metadata = map.next_value()?;
+                        } else {
+                            let _: StringMapValidator = map.next_value()?;
+                        }
                     } else {
                         let descriptor = map.next_value()?;
                         if tensors.insert(name, descriptor).is_some() {
@@ -46,17 +110,28 @@ impl<'de> Deserialize<'de> for Header {
                         }
                     }
                 }
-                Ok(Header {
-                    metadata: metadata.unwrap_or_default(),
-                    tensors,
-                })
+                Ok(Header { metadata, tensors })
             }
         }
-        deserializer.deserialize_map(HeaderVisitor)
+        deserializer.deserialize_map(HeaderVisitor {
+            include_metadata: self.include_metadata,
+        })
     }
 }
 
 pub(crate) fn parse<R: Read + Seek>(reader: &mut R, size: u64) -> Result<Parsed> {
+    parse_inner(reader, size, true)
+}
+
+pub(crate) fn parse_layout<R: Read + Seek>(reader: &mut R, size: u64) -> Result<Parsed> {
+    parse_inner(reader, size, false)
+}
+
+fn parse_inner<R: Read + Seek>(
+    reader: &mut R,
+    size: u64,
+    include_metadata: bool,
+) -> Result<Parsed> {
     reader.seek(SeekFrom::Start(0))?;
     let mut length = [0; 8];
     reader.read_exact(&mut length)?;
@@ -73,9 +148,15 @@ pub(crate) fn parse<R: Read + Seek>(reader: &mut R, size: u64) -> Result<Parsed>
     if bytes.first() != Some(&b'{') {
         return Err(invalid("safetensors header must start with '{'"));
     }
-    let header: Header = serde_json::from_slice(&bytes)?;
-    let metadata = json!(header.metadata);
-    let mut tensors = Vec::new();
+    let mut deserializer = serde_json::Deserializer::from_slice(&bytes);
+    let header = HeaderSeed { include_metadata }.deserialize(&mut deserializer)?;
+    deserializer.end()?;
+    let metadata = if include_metadata {
+        json!(header.metadata)
+    } else {
+        Value::Null
+    };
+    let mut tensors = Vec::with_capacity(header.tensors.len());
     for (name, info) in header.tensors {
         let Descriptor {
             dtype,
@@ -98,11 +179,29 @@ pub(crate) fn parse<R: Read + Seek>(reader: &mut R, size: u64) -> Result<Parsed>
             }
         }
         let offset = checked_add(start, begin)?;
+        let sidecar = if include_metadata {
+            json!({
+                "format": "safetensors",
+                "dtype": dtype,
+                "shape": shape,
+                "data_offsets": [begin, end],
+                "byte_length": len,
+                "absolute_file_offset": offset,
+                "size_check": if bits.is_some() { "validated" } else { "skipped_unknown_dtype" }
+            })
+        } else {
+            Value::Null
+        };
         tensors.push(Tensor {
-            name: name.clone(), offset, size:len,
-            layout: Layout::Safetensors { dtype: dtype.clone(), shape: shape.clone(), size_checked: bits.is_some() },
-            sidecar:json!({"format":"safetensors", "dtype":dtype,"shape":shape,"data_offsets":[begin,end],
-                "byte_length":len,"absolute_file_offset":offset,"size_check": if bits.is_some() {"validated"} else {"skipped_unknown_dtype"}}),
+            name,
+            offset,
+            size: len,
+            layout: Layout::Safetensors {
+                dtype,
+                shape,
+                size_checked: bits.is_some(),
+            },
+            sidecar,
         });
     }
     Ok(Parsed {
