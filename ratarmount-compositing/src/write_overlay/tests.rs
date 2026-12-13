@@ -15002,7 +15002,7 @@ fn regression_relaxed_cow_clean_unmount_sync_failure_keeps_marker() {
     let td = tempfile::tempdir().unwrap();
     let ov_dir = td.path().join("ov");
     let base = Arc::new(MemBase::with(&[("/big.txt", b"relaxed-cow-payload")]));
-    let ov = WriteOverlay::new_for_tests(base.clone(), &ov_dir).unwrap();
+    let ov = WriteOverlay::new_for_tests(base, &ov_dir).unwrap();
     ov.set_durability(crate::OverlayDurability::Relaxed)
         .unwrap();
     assert_eq!(ov.durability(), crate::OverlayDurability::Relaxed);
@@ -15018,8 +15018,8 @@ fn regression_relaxed_cow_clean_unmount_sync_failure_keeps_marker() {
         b"relaxed-cow-payload"
     );
 
-    // Inject syncfs/root-sync failure on explicit clean transition to Full:
-    // error must propagate AND dirty marker must remain intact.
+    // 1. Inject syncfs/root-sync failure on explicit clean transition to Full:
+    //    error must propagate AND dirty marker must remain intact.
     FAIL_RELAXED_SYNCFS.set(true);
     let err = ov
         .set_durability(crate::OverlayDurability::Full)
@@ -15040,7 +15040,21 @@ fn regression_relaxed_cow_clean_unmount_sync_failure_keeps_marker() {
         "failed clean sync must keep relaxed_durability dirty marker in DB"
     );
 
-    // Inject failure on Drop (`finish_relaxed_durability`) as well: marker stays on disk.
+    // 2. Clean recovery without failure injection: transitions to Full and clears marker.
+    ov.set_durability(crate::OverlayDurability::Full).unwrap();
+    assert_eq!(ov.durability(), crate::OverlayDurability::Full);
+    assert!(ov
+        .meta_value(crate::relaxed_durability::RELAXED_DURABILITY_KEY)
+        .unwrap()
+        .is_none());
+
+    // 3. Re-enter Relaxed, inject failure on Drop (`finish_relaxed_durability`),
+    //    and confirm the dirty marker stays persisted on disk without attempting
+    //    to reopen (off Linux, `boot_id` is `unknown` and reopen intentionally
+    //    fails closed until `fsck --repair`).
+    ov.set_durability(crate::OverlayDurability::Relaxed)
+        .unwrap();
+    ov.unlink("/big.txt").unwrap();
     FAIL_RELAXED_SYNCFS.set(true);
     drop(ov);
     {
@@ -15051,18 +15065,4 @@ fn regression_relaxed_cow_clean_unmount_sync_failure_keeps_marker() {
             "failed Drop syncfs must keep relaxed_durability dirty marker on disk"
         );
     }
-
-    // Without failure injection, clean transition clears the marker cleanly.
-    let reopened = WriteOverlay::new_for_tests(base, &ov_dir).unwrap();
-    reopened
-        .set_durability(crate::OverlayDurability::Relaxed)
-        .unwrap();
-    reopened
-        .set_durability(crate::OverlayDurability::Full)
-        .unwrap();
-    assert_eq!(reopened.durability(), crate::OverlayDurability::Full);
-    assert!(reopened
-        .meta_value(crate::relaxed_durability::RELAXED_DURABILITY_KEY)
-        .unwrap()
-        .is_none());
 }
