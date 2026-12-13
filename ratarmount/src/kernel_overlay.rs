@@ -11,7 +11,7 @@
 //! `SIGKILL`).
 
 use std::ffi::OsString;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, PathBuf};
 
 use clap::{ArgAction, Parser};
 
@@ -78,6 +78,7 @@ pub(super) struct OverlayRunArgs {
     pub command: Vec<OsString>,
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl OverlayRunArgs {
     /// Default `volatile` only for ephemeral `--tmpfs` mounts, never for persistent `--upper`
     /// unless the caller explicitly opts in with `--volatile`.
@@ -94,16 +95,19 @@ impl OverlayRunArgs {
 
 /// Escape a single path component for Linux overlayfs `lowerdir=` (escapes `\`, `,`, `:`).
 /// Rejects embedded NUL bytes.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn escape_lowerdir_component(bytes: &[u8]) -> Result<Vec<u8>> {
     escape_mount_bytes(bytes, true)
 }
 
 /// Escape a single path value for Linux overlayfs `upperdir=` / `workdir=` (escapes `\`, `,`).
 /// Rejects embedded NUL bytes.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn escape_mount_opt_value(bytes: &[u8]) -> Result<Vec<u8>> {
     escape_mount_bytes(bytes, false)
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn escape_mount_bytes(bytes: &[u8], escape_colon: bool) -> Result<Vec<u8>> {
     if bytes.is_empty() {
         return Err("overlayfs path cannot be empty".into());
@@ -122,6 +126,7 @@ fn escape_mount_bytes(bytes: &[u8], escape_colon: bool) -> Result<Vec<u8>> {
 }
 
 /// Build the raw NUL-free Linux kernel `overlayfs` mount option byte string.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn build_overlay_mount_options(
     lowers: &[&[u8]],
     upper: &[u8],
@@ -155,6 +160,7 @@ pub(crate) fn build_overlay_mount_options(
 
 /// Linux `mount(2)` copies at most one page (`PAGE_SIZE`) of monolithic mount data,
 /// including the trailing NUL terminator, so options must be strictly shorter than `page_size`.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn validate_mount_options_len(opts: &[u8], page_size: usize) -> Result<()> {
     let max_len = page_size.saturating_sub(1);
     if opts.len() > max_len {
@@ -210,13 +216,6 @@ fn validate_common_args(args: &OverlayRunArgs) -> Result<Option<u64>> {
     Ok(tmpfs_bytes)
 }
 
-fn resolve_chdir_target(merged: &Path, chdir: Option<&Path>) -> PathBuf {
-    match chdir {
-        Some(rel) if !rel.as_os_str().is_empty() => merged.join(rel),
-        _ => merged.to_path_buf(),
-    }
-}
-
 pub(super) fn run(args: &OverlayRunArgs) -> Result<i32> {
     let tmpfs_bytes = validate_common_args(args)?;
     run_platform(args, tmpfs_bytes)
@@ -246,10 +245,14 @@ mod linux {
     use std::ptr;
     use std::sync::atomic::{AtomicI32, Ordering};
 
-    use super::{
-        build_overlay_mount_options, resolve_chdir_target, validate_mount_options_len,
-        OverlayRunArgs, Result,
-    };
+    use super::{build_overlay_mount_options, validate_mount_options_len, OverlayRunArgs, Result};
+
+    fn resolve_chdir_target(merged: &Path, chdir: Option<&Path>) -> PathBuf {
+        match chdir {
+            Some(rel) if !rel.as_os_str().is_empty() => merged.join(rel),
+            _ => merged.to_path_buf(),
+        }
+    }
 
     static ACTIVE_CHILD_PID: AtomicI32 = AtomicI32::new(0);
 
@@ -358,8 +361,7 @@ mod linux {
 
         /// Async-signal-safe cleanup in the forked child before `execve`.
         unsafe fn restore_for_child(&self) {
-            for idx in 0..self.installed {
-                let (sig, ref old) = self.prev[idx];
+            for &(sig, ref old) in &self.prev[..self.installed] {
                 if sig != 0 {
                     libc::sigaction(sig, old, ptr::null_mut());
                 }
@@ -373,8 +375,7 @@ mod linux {
     impl Drop for SignalGuard {
         fn drop(&mut self) {
             ACTIVE_CHILD_PID.store(0, Ordering::Release);
-            for idx in 0..self.installed {
-                let (sig, ref old) = self.prev[idx];
+            for &(sig, ref old) in &self.prev[..self.installed] {
                 if sig != 0 {
                     // SAFETY: restoring previously saved sigaction.
                     unsafe {
