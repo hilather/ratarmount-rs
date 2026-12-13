@@ -1320,4 +1320,195 @@ mod protocol {
         assert_eq!(u64_at(&pos_local, 24), IMMUTABLE_RO_TTL.as_secs());
         h_local.finish();
     }
+
+    /// Regression (Keystone follow-up): remote `.tar.gz` (`SharedSeekableGzip`)
+    /// and local path-reopening `.tar.xz` (`SeekableXz`, including on-disk
+    /// replacement) must receive short 60s `TTL` and omit `FUSE_NO_OPEN_SUPPORT`,
+    /// `FUSE_NO_OPENDIR_SUPPORT`, and `FUSE_EXPLICIT_INVAL_DATA`.
+    #[test]
+    fn regression_fuse_remote_targz_and_local_tarxz_use_short_ttl_and_no_no_open() {
+        use ratarmount_core::OpenOptions;
+        use ratarmount_formats_tar::SqliteIndexedTar;
+
+        let make_tar = |payload: &[u8]| {
+            let mut hdr = [0u8; 512];
+            hdr[..9].copy_from_slice(b"hello.txt");
+            hdr[100..108].copy_from_slice(b"0000644\0");
+            hdr[108..116].copy_from_slice(b"0000000\0");
+            hdr[116..124].copy_from_slice(b"0000000\0");
+            let size_oct = format!("{:011o}\0", payload.len());
+            hdr[124..136].copy_from_slice(size_oct.as_bytes());
+            hdr[136..148].copy_from_slice(b"00000000001\0");
+            hdr[148..156].fill(b' ');
+            hdr[156] = b'0';
+            hdr[257..263].copy_from_slice(b"ustar\0");
+            hdr[263..265].copy_from_slice(b"00");
+            let cksum: u32 = hdr.iter().map(|&b| b as u32).sum();
+            hdr[148..156].copy_from_slice(format!("{cksum:06o}\0 ").as_bytes());
+            let mut tar = Vec::with_capacity(2048);
+            tar.extend_from_slice(&hdr);
+            tar.extend_from_slice(payload);
+            tar.resize(1024, 0);
+            tar.extend_from_slice(&[0u8; 1024]);
+            tar
+        };
+        let opts = OpenOptions {
+            index_in_memory: true,
+            ..OpenOptions::default()
+        };
+
+        // 1. Remote `.tar.gz` (SharedSeekableGzip over reader) -> short TTL, no NO_OPEN.
+        let tar_v1 = make_tar(b"remote-v1\n");
+        let mut gz_enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz_enc.write_all(&tar_v1).unwrap();
+        let gz_bytes = gz_enc.finish().unwrap();
+        let remote_gzip = ratarmount_compress::SharedSeekableGzip::open_with_threads_from_reader(
+            io::Cursor::new(gz_bytes),
+            4096,
+            1,
+            "https://example.invalid/remote.tar.gz",
+        )
+        .unwrap();
+        let remote_targz = Arc::new(
+            SqliteIndexedTar::create_index_gzip(
+                std::path::Path::new("https://example.invalid/remote.tar.gz"),
+                remote_gzip,
+                None,
+                &opts,
+                "test",
+            )
+            .expect("create_index_gzip"),
+        );
+        assert!(!remote_targz.is_immutable());
+        let fs_gz = RatarmountFs::new(remote_targz, None).with_passthrough(PassthroughOptions {
+            mode: PassthroughMode::Off,
+            ..Default::default()
+        });
+        let mut h_gz = Harness::with_fs(mount_config(false, "", false), 4096, fs_gz);
+        let init_gz = &h_gz.init[16..];
+        let flags_gz = InitFlags::from_bits_retain(
+            u32_at(init_gz, 12) as u64 | ((u32_at(init_gz, 32) as u64) << 32),
+        );
+        assert!(!flags_gz.contains(InitFlags::FUSE_NO_OPEN_SUPPORT));
+        assert!(!flags_gz.contains(InitFlags::FUSE_NO_OPENDIR_SUPPORT));
+        assert!(!flags_gz.contains(InitFlags::FUSE_EXPLICIT_INVAL_DATA));
+        let pos_gz = h_gz.call(1, 1, b"hello.txt\0");
+        let ino_gz = u64_at(&pos_gz, 0);
+        assert_eq!(u64_at(&pos_gz, 16), TTL.as_secs());
+        assert_eq!(u64_at(&pos_gz, 24), TTL.as_secs());
+        let opened_gz = h_gz.call(14, ino_gz, &words(&[0, 0]));
+        let fh_gz = u64_at(&opened_gz, 0);
+        assert!(fh_gz > 0);
+        assert_eq!(
+            h_gz.call(15, ino_gz, &read_args(fh_gz, 0, 32)),
+            b"remote-v1\n"
+        );
+        let rel_gz = [fh_gz.to_ne_bytes().to_vec(), words(&[0, 0, 0, 0])].concat();
+        h_gz.call(18, ino_gz, &rel_gz);
+        h_gz.finish();
+
+        // 2. Local `.tar.xz` (`SeekableXz` reopens by path) -> short TTL, no NO_OPEN,
+        //    and fresh OPEN+READ after replacing the `.tar.xz` on disk observes new bytes.
+        let encode_xz = |data: &[u8]| {
+            let mut enc = xz2::write::XzEncoder::new(Vec::new(), 1);
+            enc.write_all(data).unwrap();
+            enc.finish().unwrap()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let xz_path = dir.path().join("local.tar.xz");
+        std::fs::write(&xz_path, encode_xz(&tar_v1)).unwrap();
+        let xz_body = ratarmount_compress::open_seekable_xz(&xz_path).unwrap();
+        let local_tarxz = Arc::new(
+            SqliteIndexedTar::create_index_body(&xz_path, xz_body, None, &opts, "test")
+                .expect("create_index_body xz"),
+        );
+        assert!(!local_tarxz.is_immutable());
+        let fs_xz = RatarmountFs::new(local_tarxz, None).with_passthrough(PassthroughOptions {
+            mode: PassthroughMode::Off,
+            ..Default::default()
+        });
+        let mut h_xz = Harness::with_fs(mount_config(false, "", false), 4096, fs_xz);
+        let init_xz = &h_xz.init[16..];
+        let flags_xz = InitFlags::from_bits_retain(
+            u32_at(init_xz, 12) as u64 | ((u32_at(init_xz, 32) as u64) << 32),
+        );
+        assert!(!flags_xz.contains(InitFlags::FUSE_NO_OPEN_SUPPORT));
+        assert!(!flags_xz.contains(InitFlags::FUSE_NO_OPENDIR_SUPPORT));
+        assert!(!flags_xz.contains(InitFlags::FUSE_EXPLICIT_INVAL_DATA));
+        let pos_xz = h_xz.call(1, 1, b"hello.txt\0");
+        let ino_xz = u64_at(&pos_xz, 0);
+        assert_eq!(u64_at(&pos_xz, 16), TTL.as_secs());
+        assert_eq!(u64_at(&pos_xz, 24), TTL.as_secs());
+
+        let opened1 = h_xz.call(14, ino_xz, &words(&[0, 0]));
+        let fh1 = u64_at(&opened1, 0);
+        assert_eq!(
+            h_xz.call(15, ino_xz, &read_args(fh1, 0, 32)),
+            b"remote-v1\n"
+        );
+        let rel1 = [fh1.to_ne_bytes().to_vec(), words(&[0, 0, 0, 0])].concat();
+        h_xz.call(18, ino_xz, &rel1);
+
+        // Atomically replace `.tar.xz` on disk with updated same-layout archive.
+        let tar_v2 = make_tar(b"remote-v2\n");
+        let xz_next = dir.path().join("local.tar.xz.next");
+        std::fs::write(&xz_next, encode_xz(&tar_v2)).unwrap();
+        std::fs::rename(&xz_next, &xz_path).unwrap();
+
+        let opened2 = h_xz.call(14, ino_xz, &words(&[0, 0]));
+        let fh2 = u64_at(&opened2, 0);
+        assert_eq!(
+            h_xz.call(15, ino_xz, &read_args(fh2, 0, 32)),
+            b"remote-v2\n"
+        );
+        let rel2 = [fh2.to_ne_bytes().to_vec(), words(&[0, 0, 0, 0])].concat();
+        h_xz.call(18, ino_xz, &rel2);
+        h_xz.finish();
+
+        // 3. Local multi-frame `.tar.zst` (`ZstdBackend::File` from #381) IS fd-pinned:
+        //    gets 24h IMMUTABLE_RO_TTL + NO_OPEN + NO_OPENDIR + EXPLICIT_INVAL_DATA,
+        //    and survives on-disk `rename` replacement via its pinned `Arc<File>`.
+        let encode_multiframe_zst = |data: &[u8]| {
+            let mut out = Vec::new();
+            for chunk in data.chunks(data.len() / 2) {
+                out.extend_from_slice(&ratarmount_compress::encode_zstd_frame(chunk, 1).unwrap());
+            }
+            out
+        };
+        let zst_path = dir.path().join("local.tar.zst");
+        std::fs::write(&zst_path, encode_multiframe_zst(&tar_v1)).unwrap();
+        let zst_body = ratarmount_compress::open_seekable_zstd(&zst_path).unwrap();
+        assert_eq!(zst_body.kind(), "zstd-frames");
+        let local_tarzst = Arc::new(
+            SqliteIndexedTar::create_index_body(&zst_path, zst_body, None, &opts, "test")
+                .expect("create_index_body zst"),
+        );
+        assert!(local_tarzst.is_immutable());
+        let fs_zst = RatarmountFs::new(local_tarzst, None).with_passthrough(PassthroughOptions {
+            mode: PassthroughMode::Off,
+            ..Default::default()
+        });
+        let mut h_zst = Harness::with_fs(mount_config(false, "", true), 4096, fs_zst);
+        let init_zst = &h_zst.init[16..];
+        let flags_zst = InitFlags::from_bits_retain(
+            u32_at(init_zst, 12) as u64 | ((u32_at(init_zst, 32) as u64) << 32),
+        );
+        assert!(flags_zst.contains(InitFlags::FUSE_NO_OPEN_SUPPORT));
+        assert!(flags_zst.contains(InitFlags::FUSE_NO_OPENDIR_SUPPORT));
+        assert!(flags_zst.contains(InitFlags::FUSE_EXPLICIT_INVAL_DATA));
+        let pos_zst = h_zst.call(1, 1, b"hello.txt\0");
+        let ino_zst = u64_at(&pos_zst, 0);
+        assert_eq!(u64_at(&pos_zst, 16), IMMUTABLE_RO_TTL.as_secs());
+        assert_eq!(u64_at(&pos_zst, 24), IMMUTABLE_RO_TTL.as_secs());
+
+        // Replace `.tar.zst` on disk via rename; stateless fh=0 read still serves v1.
+        let zst_next = dir.path().join("local.tar.zst.next");
+        std::fs::write(&zst_next, encode_multiframe_zst(&tar_v2)).unwrap();
+        std::fs::rename(&zst_next, &zst_path).unwrap();
+        assert_eq!(
+            h_zst.call(15, ino_zst, &read_args(0, 0, 32)),
+            b"remote-v1\n"
+        );
+        h_zst.finish();
+    }
 }

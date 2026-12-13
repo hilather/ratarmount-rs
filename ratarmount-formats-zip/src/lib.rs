@@ -1521,7 +1521,10 @@ impl MountSource for ZipMountSource {
     }
 
     fn is_immutable(&self) -> bool {
-        true
+        // Only local open-fd-pinned files (`ZipBackend::File`) guarantee an
+        // immutable snapshot; `ZipBackend::Shared` backs remote HTTP/S3 range
+        // readers or arbitrary `Read + Seek` streams.
+        matches!(self.backend, ZipBackend::File { .. })
     }
 
     /// Xattr keys stored in the SQLite index (Python `user.hash.<algo>` content hashes).
@@ -4594,6 +4597,47 @@ mod memory_budget_tests {
                 .snapshot()
                 .high_water
                 <= 64
+        );
+    }
+
+    /// Regression (Keystone follow-up): `ZipMountSource::open_from_reader` uses
+    /// `ZipBackend::Shared` (remote HTTP/S3 or arbitrary reader) and must report
+    /// `is_immutable() == false`, while local fd-pinned `ZipMountSource::open`
+    /// reports `is_immutable() == true`.
+    #[test]
+    fn regression_zip_shared_reader_is_not_immutable() {
+        use std::io::Write;
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        writer
+            .start_file("hello.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(b"zip-payload\n").unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+        let opts = OpenOptions {
+            index_in_memory: true,
+            ..OpenOptions::default()
+        };
+        let remote = ZipMountSource::open_from_reader(
+            std::io::Cursor::new(bytes.clone()),
+            "https://example.invalid/remote.zip",
+            None,
+            &opts,
+            "test",
+        )
+        .expect("open_from_reader");
+        assert!(
+            !remote.is_immutable(),
+            "shared/remote ZIP must report is_immutable() == false"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let local_path = dir.path().join("local.zip");
+        std::fs::write(&local_path, &bytes).unwrap();
+        let local =
+            ZipMountSource::open(&local_path, None, &opts, "test", false).expect("open local");
+        assert!(
+            local.is_immutable(),
+            "local fd-pinned ZIP must report is_immutable() == true"
         );
     }
 }

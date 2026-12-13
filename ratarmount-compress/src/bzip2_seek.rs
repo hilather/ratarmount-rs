@@ -373,6 +373,9 @@ enum CompressedStore {
 struct SharedCompressed {
     inner: Mutex<Box<dyn SeekRead>>,
     len: u64,
+    /// True only when `inner` is an open local [`File`] or private [`NamedTempFile`]
+    /// snapshot (never an arbitrary/remote `Read + Seek` stream).
+    fd_pinned: bool,
     /// Keeps a spool tempfile alive for the lifetime of the store.
     _keep: Option<NamedTempFile>,
 }
@@ -382,8 +385,16 @@ impl CompressedStore {
         CompressedStore::Shared(Arc::new(SharedCompressed {
             inner: Mutex::new(Box::new(file)),
             len,
+            fd_pinned: true,
             _keep: keep,
         }))
+    }
+
+    fn is_immutable(&self) -> bool {
+        match self {
+            CompressedStore::Memory(_) => true,
+            CompressedStore::Shared(s) => s.fd_pinned,
+        }
     }
 
     fn len(&self) -> u64 {
@@ -582,6 +593,10 @@ impl SeekableBody for SeekableBzip2 {
 
     fn checkpoint_count(&self) -> usize {
         self.blocks.len().max(1)
+    }
+
+    fn is_immutable(&self) -> bool {
+        self.store.is_immutable()
     }
 }
 

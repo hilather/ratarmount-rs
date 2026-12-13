@@ -32,6 +32,16 @@ pub trait SeekableBody: Send + Sync {
     fn checkpoint_count(&self) -> usize {
         1
     }
+    /// Whether this body is pinned to an immutable in-memory buffer or an open
+    /// local file descriptor / private `NamedTempFile` (never reopening a host
+    /// path on demand or reading a remote/generic shared stream).
+    ///
+    /// Defaults to `false` (fail-closed) so backends that reopen paths on reads
+    /// or stream from remote range readers do not opt into long FUSE kernel TTLs
+    /// or `FUSE_NO_OPEN_SUPPORT`.
+    fn is_immutable(&self) -> bool {
+        false
+    }
 }
 
 /// Fully decoded body in RAM or a temp file.
@@ -203,6 +213,11 @@ impl SeekableBody for DecodedBody {
 
     fn kind(&self) -> &'static str {
         self.kind
+    }
+
+    fn is_immutable(&self) -> bool {
+        // Always backed by an immutable in-memory Vec or a private NamedTempFile snapshot.
+        true
     }
 }
 
@@ -486,5 +501,109 @@ mod memory_budget_tests {
                 .reserved,
             0
         );
+    }
+
+    /// Regression (Keystone follow-up + #381 synergy): `SeekableBody::is_immutable`
+    /// is a fail-closed allowlist — `DecodedBody`, in-memory/fd-pinned `SeekableBzip2`,
+    /// and fd-pinned local `SeekableZstd` (`ZstdBackend::File`) report `true` (and
+    /// local `.zst` survives on-disk `rename` replacement via its pinned fd);
+    /// path-reopening or shared-stream gzip, xz, and reader-backed zstd report `false`.
+    #[test]
+    fn regression_seekable_body_is_immutable_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let payload = b"0123456789abcdef".repeat(256);
+
+        // DecodedBody (both Memory and Temp) -> true.
+        let mem_body = DecodedBody::from_bytes(Path::new("mem"), "mem", payload.clone()).unwrap();
+        assert!(mem_body.is_immutable());
+        let tmp_body =
+            DecodedBody::from_decoder(Path::new("tmp"), "tmp", payload.as_slice(), 0).unwrap();
+        assert!(tmp_body.is_immutable());
+
+        // Multi-stream SeekableBzip2 (in-memory) -> true.
+        let mut bz2_bytes = Vec::new();
+        for chunk in payload.chunks(payload.len() / 2) {
+            let mut enc = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::fast());
+            enc.write_all(chunk).unwrap();
+            bz2_bytes.extend_from_slice(&enc.finish().unwrap());
+        }
+        let bz2_path = dir.path().join("sample.bz2");
+        std::fs::write(&bz2_path, &bz2_bytes).unwrap();
+        let bz2_body = crate::open_seekable_bzip2(&bz2_path).unwrap();
+        assert_eq!(bz2_body.kind(), "bzip2-blocks");
+        assert!(bz2_body.is_immutable());
+
+        // Gzip (both path and shared reader) -> false.
+        let mut gz_enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz_enc.write_all(&payload).unwrap();
+        let gz_bytes = gz_enc.finish().unwrap();
+        let gz_path = dir.path().join("sample.gz");
+        std::fs::write(&gz_path, &gz_bytes).unwrap();
+        let gz_local = crate::SharedSeekableGzip::open_with_threads(&gz_path, 4096, 1).unwrap();
+        assert!(!gz_local.is_immutable());
+        let gz_shared = crate::SharedSeekableGzip::open_with_threads_from_reader(
+            Cursor::new(gz_bytes),
+            4096,
+            1,
+            "https://example.invalid/sample.gz",
+        )
+        .unwrap();
+        assert!(!gz_shared.is_immutable());
+
+        // XZ (both path and shared reader) -> false.
+        let mut xz_enc = xz2::write::XzEncoder::new(Vec::new(), 1);
+        xz_enc.write_all(&payload).unwrap();
+        let xz_bytes = xz_enc.finish().unwrap();
+        let xz_path = dir.path().join("sample.xz");
+        std::fs::write(&xz_path, &xz_bytes).unwrap();
+        let xz_local = crate::open_seekable_xz(&xz_path).unwrap();
+        assert_eq!(xz_local.kind(), "xz-blocks");
+        assert!(!xz_local.is_immutable());
+        let xz_shared = crate::open_seekable_xz_from_reader(
+            Cursor::new(xz_bytes),
+            "https://example.invalid/sample.xz",
+        )
+        .unwrap();
+        assert!(!xz_shared.is_immutable());
+
+        // Multi-frame Zstd: local `ZstdBackend::File` is fd-pinned -> true (and
+        // survives on-disk `rename` replacement); shared reader -> false.
+        let encode_multiframe_zst = |data: &[u8]| {
+            let mut out = Vec::new();
+            for chunk in data.chunks(data.len() / 2) {
+                let mut enc = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+                enc.write_all(chunk).unwrap();
+                out.extend_from_slice(&enc.finish().unwrap());
+            }
+            out
+        };
+        let zst_bytes = encode_multiframe_zst(&payload);
+        let zst_path = dir.path().join("sample.zst");
+        std::fs::write(&zst_path, &zst_bytes).unwrap();
+        let zst_local = crate::open_seekable_zstd(&zst_path).unwrap();
+        assert_eq!(zst_local.kind(), "zstd-frames");
+        assert!(zst_local.is_immutable());
+
+        // Replace `.zst` on disk via rename before reading frame 2 (uncached):
+        // pinned `Arc<File>` still serves the original bytes cleanly.
+        let replaced_payload = b"ZZZZZZZZZZZZZZZZ".repeat(256);
+        let zst_next = dir.path().join("sample.zst.next");
+        std::fs::write(&zst_next, encode_multiframe_zst(&replaced_payload)).unwrap();
+        std::fs::rename(&zst_next, &zst_path).unwrap();
+        let mut got = Vec::new();
+        zst_local
+            .open_reader()
+            .unwrap()
+            .read_to_end(&mut got)
+            .unwrap();
+        assert_eq!(got, payload);
+
+        let zst_shared = crate::open_seekable_zstd_from_reader(
+            Cursor::new(zst_bytes),
+            "https://example.invalid/sample.zst",
+        )
+        .unwrap();
+        assert_eq!(zst_shared.kind(), "zstd-frames");
+        assert!(!zst_shared.is_immutable());
     }
 }

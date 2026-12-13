@@ -164,7 +164,7 @@ impl SevenZipMountSource {
 
         validate_xattr_slot_ranges(&archive)?;
         reader.seek(SeekFrom::Start(0))?;
-        let archive_io: SharedArchiveIo = Arc::new(Mutex::new(Box::new(reader)));
+        let archive_io = SharedArchiveIo::from_reader(reader);
 
         let (password, content_locked) =
             Self::resolve_password_for_archive(&archive_io, &archive, options)?;
@@ -259,13 +259,14 @@ impl SevenZipMountSource {
             reason = r###"internal-read:v1 {"id":"IR-B0351-M01","item":"<ratarmount_formats_sevenzip::SevenZipMountSource>::open","disposition":"residual","reason":"archive/format backend or probe reader of a mounted base; broader backend migration is excluded and SQLAR's own probes do not protect earlier probes","family":"factory-and-format-readers","issue":"#196","category":"factory-and-format-readers","creation":{"policy":"none","basis":"Existing input, admitted descriptor, or descriptor handoff; this baseline site creates no pathname."}}"###
         )]
         let file = File::open(&archive_path)?;
-        Self::open_from_reader(
+        Self::open_from_reader_inner(
             file,
             &archive_path,
             index_path,
             options,
             product_version,
             recreate,
+            true,
         )
     }
 
@@ -280,6 +281,29 @@ impl SevenZipMountSource {
         options: &OpenOptions,
         product_version: &str,
         recreate: bool,
+    ) -> Result<Self>
+    where
+        R: Read + Seek + Send + 'static,
+    {
+        Self::open_from_reader_inner(
+            reader,
+            archive_label,
+            index_path,
+            options,
+            product_version,
+            recreate,
+            false,
+        )
+    }
+
+    fn open_from_reader_inner<R>(
+        reader: R,
+        archive_label: impl AsRef<Path>,
+        index_path: Option<&Path>,
+        options: &OpenOptions,
+        product_version: &str,
+        recreate: bool,
+        fd_pinned: bool,
     ) -> Result<Self>
     where
         R: Read + Seek + Send + 'static,
@@ -336,6 +360,7 @@ impl SevenZipMountSource {
             index_path_buf.as_deref(),
             options,
             product_version,
+            fd_pinned,
         )
     }
 
@@ -363,7 +388,7 @@ impl SevenZipMountSource {
         })?;
         validate_xattr_slot_ranges(&archive)?;
         file.seek(SeekFrom::Start(0))?;
-        let archive_io: SharedArchiveIo = Arc::new(Mutex::new(Box::new(file)));
+        let archive_io = SharedArchiveIo::from_file(file);
         let (password, content_locked) =
             Self::resolve_password_for_archive(&archive_io, &archive, options)?;
         let entry_by_offsets = entry_offset_map(&archive);
@@ -391,6 +416,7 @@ impl SevenZipMountSource {
         index_path: Option<&Path>,
         options: &OpenOptions,
         product_version: &str,
+        fd_pinned: bool,
     ) -> Result<Self>
     where
         R: Read + Seek + Send + 'static,
@@ -412,7 +438,7 @@ impl SevenZipMountSource {
         validate_xattr_slot_ranges(&archive)?;
 
         reader.seek(SeekFrom::Start(0))?;
-        let archive_io: SharedArchiveIo = Arc::new(Mutex::new(Box::new(reader)));
+        let archive_io = SharedArchiveIo::new(reader, fd_pinned);
 
         let encrypted = archive.folders.iter().any(|f| f.is_encrypted());
         let n_folders = archive.folders.len();
@@ -672,7 +698,7 @@ impl SevenZipMountSource {
         if let Some(want) = entry.crc {
             if lzma2_folder_can_use_decoder(folder) && sizes.is_none() {
                 let pack =
-                    SeekPackSource::new(Arc::clone(archive_io), entry.pack_offset, entry.pack_size);
+                    SeekPackSource::new(archive_io.clone(), entry.pack_offset, entry.pack_size);
                 let (content_folder, content_pack) =
                     make_pack_source(folder, Box::new(pack), Some(password))?;
                 let mut decoder = decode::Lzma2RandomAccessDecoder::from_pack(
@@ -696,7 +722,7 @@ impl SevenZipMountSource {
             }
         }
 
-        let pack = SeekPackSource::new(Arc::clone(archive_io), entry.pack_offset, entry.pack_size);
+        let pack = SeekPackSource::new(archive_io.clone(), entry.pack_offset, entry.pack_size);
         let data = decode::decompress_folder_source(
             folder,
             Box::new(pack),
@@ -883,11 +909,7 @@ impl SevenZipMountSource {
                 return Ok(data.clone());
             }
         }
-        let pack = SeekPackSource::new(
-            Arc::clone(&self.archive_io),
-            entry.pack_offset,
-            entry.pack_size,
-        );
+        let pack = SeekPackSource::new(self.archive_io.clone(), entry.pack_offset, entry.pack_size);
         let packed = decode::PackSource::as_bytes(&pack).map_err(SzError::Seven)?;
         let mut cache = self.packed_cache.lock().unwrap();
         if cache.len() >= 8 {
@@ -979,11 +1001,7 @@ impl SevenZipMountSource {
             }
         }
         let folder = &self.archive.folders[fi];
-        let pack = SeekPackSource::new(
-            Arc::clone(&self.archive_io),
-            entry.pack_offset,
-            entry.pack_size,
-        );
+        let pack = SeekPackSource::new(self.archive_io.clone(), entry.pack_offset, entry.pack_size);
         let (content_folder, content_pack) =
             make_pack_source(folder, Box::new(pack), self.password.as_deref())
                 .map_err(SzError::Seven)?;
@@ -1237,13 +1255,13 @@ fn read_member_bytes_io(
 ) -> Result<Vec<u8>> {
     if folder.is_copy_only() && !folder.is_encrypted() {
         let pack = SeekPackSource::new(
-            Arc::clone(archive_io),
+            archive_io.clone(),
             entry.pack_offset + entry.unpack_offset,
             entry.size,
         );
         return pack.as_bytes().map_err(SzError::Seven);
     }
-    let pack = SeekPackSource::new(Arc::clone(archive_io), entry.pack_offset, entry.pack_size);
+    let pack = SeekPackSource::new(archive_io.clone(), entry.pack_offset, entry.pack_size);
     let packed = pack.as_bytes().map_err(SzError::Seven)?;
     let sizes = pack_stream_sizes(archive, entry);
     let data = decode::decompress_folder_source(
@@ -1644,7 +1662,7 @@ impl MountSource for SevenZipMountSource {
                 entry.path,
                 entry.size
             );
-            let view = SharedArchiveView::new(Arc::clone(&self.archive_io), offset, entry.size);
+            let view = SharedArchiveView::new(self.archive_io.clone(), offset, entry.size);
             return Ok(Box::new(view));
         }
 
@@ -1655,11 +1673,8 @@ impl MountSource for SevenZipMountSource {
                     .iter()
                     .all(|c| c.method.as_slice() == parse::METHOD_COPY));
         if encrypted_copy {
-            let pack = SeekPackSource::new(
-                Arc::clone(&self.archive_io),
-                entry.pack_offset,
-                entry.pack_size,
-            );
+            let pack =
+                SeekPackSource::new(self.archive_io.clone(), entry.pack_offset, entry.pack_size);
             let (_content, content_pack) =
                 make_pack_source(folder, Box::new(pack), self.password.as_deref()).map_err(
                     |e| {
@@ -1753,7 +1768,9 @@ impl MountSource for SevenZipMountSource {
     }
 
     fn is_immutable(&self) -> bool {
-        true
+        // Only local open-fd-pinned 7z files report immutable; generic/remote/nested
+        // `Read + Seek` streams stay fail-closed (`false`).
+        self.archive_io.is_fd_pinned()
     }
 
     fn member_seek_is_cheap(&self, file_info: &FileInfo) -> bool {
@@ -4484,5 +4501,62 @@ sys.stdout.buffer.write(packed)
             .unwrap();
             assert_member_hashes(&warm, expected, &format!("{name} warm"));
         }
+    }
+
+    /// Regression (Keystone follow-up): `SevenZipMountSource::open_from_reader`
+    /// (remote/nested generic reader) must report `is_immutable() == false`,
+    /// while local fd-pinned `SevenZipMountSource::open` (both cold and warm
+    /// sibling-index reopen) reports `is_immutable() == true`.
+    #[test]
+    fn regression_sevenzip_shared_reader_is_not_immutable() {
+        let bytes = prepared_copy_7z();
+        let opts = OpenOptions {
+            index_in_memory: true,
+            ..OpenOptions::default()
+        };
+        let remote = SevenZipMountSource::open_from_reader(
+            std::io::Cursor::new(bytes.clone()),
+            "https://example.invalid/remote.7z",
+            None,
+            &opts,
+            "test",
+            true,
+        )
+        .expect("open_from_reader");
+        assert!(
+            !remote.is_immutable(),
+            "reader-backed 7z must report is_immutable() == false"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let local_path = dir.path().join("local.7z");
+        let idx_path = dir.path().join("local.7z.index.sqlite");
+        std::fs::write(&local_path, &bytes).unwrap();
+        let cold = SevenZipMountSource::open(
+            &local_path,
+            Some(&idx_path),
+            &OpenOptions::default(),
+            "test",
+            true,
+        )
+        .expect("cold local open");
+        assert!(
+            cold.is_immutable(),
+            "local fd-pinned 7z (cold) must report is_immutable() == true"
+        );
+        drop(cold);
+
+        let warm = SevenZipMountSource::open(
+            &local_path,
+            Some(&idx_path),
+            &OpenOptions::default(),
+            "test",
+            false,
+        )
+        .expect("warm local open");
+        assert!(
+            warm.is_immutable(),
+            "local fd-pinned 7z (warm) must report is_immutable() == true"
+        );
     }
 }
