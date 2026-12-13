@@ -1101,3 +1101,398 @@ fn manifest_fixed_layer_capture_overflow() {
         &[name, "u32"],
     );
 }
+
+/// Regression: parallel multi-shard `--hash` with offset-sorted sequential
+/// streaming produces exact hashes and deterministic row order for safetensors
+/// (including out-of-offset-order tensors, zero-byte tensors, and split experts)
+/// and GGUF inputs.
+#[test]
+fn regression_manifest_parallel_hash_multi_shard_out_of_order_and_experts() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut weight_map = serde_json::Map::new();
+    let mut shard_bytes = BTreeMap::<PathBuf, Vec<u8>>::new();
+
+    for shard in 0..4usize {
+        let filename = format!("shard-{shard:02}.safetensors");
+        // Deliberately assign offsets in reverse order of tensor names so
+        // offset-sorted hashing differs from BTreeMap tensor-name order.
+        let expert_name = format!("model.layers.{shard}.mlp.experts.gate_up_proj");
+        let z_name = format!("model.layers.{shard}.z_first_on_disk.weight");
+        let a_name = format!("model.layers.{shard}.a_last_on_disk.weight");
+        let empty_name = format!("model.layers.{shard}.empty.weight");
+
+        let z_payload: Vec<u8> = (0..128).map(|i| ((shard * 31 + i) % 251) as u8).collect();
+        let expert_payload: Vec<u8> = (0..4)
+            .flat_map(|e| vec![(shard * 16 + e + 1) as u8; 48])
+            .collect();
+        let a_payload: Vec<u8> = (0..96)
+            .map(|i| ((shard * 17 + i * 3) % 251) as u8)
+            .collect();
+
+        let off_z = 0u64;
+        let off_exp = off_z + z_payload.len() as u64;
+        let off_a = off_exp + expert_payload.len() as u64;
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&z_payload);
+        payload.extend_from_slice(&expert_payload);
+        payload.extend_from_slice(&a_payload);
+
+        let mut header = serde_json::Map::new();
+        header.insert(
+            a_name.clone(),
+            tensor(
+                "U8",
+                &[a_payload.len() as u64],
+                off_a,
+                off_a + a_payload.len() as u64,
+            ),
+        );
+        header.insert(empty_name.clone(), tensor("U8", &[0], off_exp, off_exp));
+        header.insert(
+            expert_name.clone(),
+            tensor(
+                "BF16",
+                &[4, 6, 4],
+                off_exp,
+                off_exp + expert_payload.len() as u64,
+            ),
+        );
+        header.insert(
+            z_name.clone(),
+            tensor(
+                "U8",
+                &[z_payload.len() as u64],
+                off_z,
+                off_z + z_payload.len() as u64,
+            ),
+        );
+        for name in [&a_name, &empty_name, &expert_name, &z_name] {
+            weight_map.insert(name.clone(), json!(filename));
+        }
+        let bytes = safetensors(Value::Object(header), &payload);
+        let path = save(&dir, &filename, &bytes);
+        shard_bytes.insert(path, bytes);
+    }
+
+    let index_path = save(
+        &dir,
+        "model.safetensors.index.json",
+        &serde_json::to_vec(&json!({"weight_map": weight_map})).unwrap(),
+    );
+
+    // Also include a GGUF file with out-of-offset-order tensors and merged experts.
+    let gguf_exp_bytes: Vec<u8> = (0..3)
+        .flat_map(|e| vec![(0xA0 + e) as u8; 256 * 2])
+        .collect();
+    let gguf_plain_bytes: Vec<u8> = (0..64).map(|i| (0x40 + i) as u8).collect();
+    let gguf_bytes = gguf(
+        3,
+        vec![],
+        32,
+        &[
+            GgTensor {
+                name: "blk.9.ffn_gate_exps.weight",
+                dims: &[256, 1, 3],
+                ty: 1,
+                offset: 64,
+                bytes: gguf_exp_bytes,
+            },
+            GgTensor {
+                name: "blk.9.attn_q.weight",
+                dims: &[16],
+                ty: 0,
+                offset: 0,
+                bytes: gguf_plain_bytes,
+            },
+        ],
+    );
+    let gguf_path = save(&dir, "extra.gguf", &gguf_bytes);
+    shard_bytes.insert(gguf_path.clone(), gguf_bytes);
+
+    let inputs = vec![index_path, gguf_path];
+    let unhashed = build_manifest(&inputs, &ManifestOptions::default()).unwrap();
+    let hashed_1 = build_manifest(
+        &inputs,
+        &ManifestOptions {
+            hash: true,
+            expert_pattern: None,
+        },
+    )
+    .unwrap();
+    let hashed_2 = build_manifest(
+        &inputs,
+        &ManifestOptions {
+            hash: true,
+            expert_pattern: None,
+        },
+    )
+    .unwrap();
+
+    // Deterministic output across repeated parallel runs and identical row order to unhashed.
+    assert_eq!(hashed_1.rows, hashed_2.rows);
+    assert_eq!(hashed_1.rows.len(), unhashed.rows.len());
+    for (h, u) in hashed_1.rows.iter().zip(unhashed.rows.iter()) {
+        assert_eq!(
+            (&h.file, &h.tensor, h.layer, h.expert, h.role, h.offset, h.length, &h.shape),
+            (&u.file, &u.tensor, u.layer, u.expert, u.role, u.offset, u.length, &u.shape)
+        );
+        let raw = &shard_bytes[&h.file];
+        let slice = &raw[h.offset as usize..(h.offset + h.length) as usize];
+        let expected = format!("{:x}", Sha256::digest(slice));
+        assert_eq!(h.sha256.as_deref(), Some(expected.as_str()));
+    }
+
+    let mut jsonl_1 = Vec::new();
+    let mut jsonl_2 = Vec::new();
+    write_jsonl(&hashed_1, "test", &mut jsonl_1).unwrap();
+    write_jsonl(&hashed_2, "test", &mut jsonl_2).unwrap();
+    assert_eq!(jsonl_1, jsonl_2);
+}
+
+/// Regression: offset-sorted `hash_rows` still rejects truncated/grown shards
+/// without populating partial hashes, and layout-only parsing still rejects
+/// invalid metadata maps.
+#[test]
+fn regression_manifest_hash_rejects_mutated_and_truncated_shards() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = safetensors(
+        json!({
+            "a_second": tensor("U8", &[4], 4, 8),
+            "z_first": tensor("U8", &[4], 0, 4),
+        }),
+        b"01234567",
+    );
+    let path = save(&dir, "shard.safetensors", &bytes);
+
+    // Truncating after parse fails with changed file length and leaves all hashes None.
+    let mut reader = File::open(&path).unwrap();
+    let mut rows = build_manifest(std::slice::from_ref(&path), &ManifestOptions::default())
+        .unwrap()
+        .rows;
+    rows[1].length += 1;
+    let err = crate::manifest::hash_rows(&mut reader, &path, bytes.len() as u64, &mut rows)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("file length changed"), "{err}");
+    assert!(rows.iter().all(|r| r.sha256.is_none()));
+
+    // Layout-only parsing must still reject non-string safetensors __metadata__ values
+    // and accept valid escaped string metadata without allocating per-entry strings.
+    refused(
+        &safetensors(json!({"__metadata__": {"bad": 42}}), b""),
+        &["expected a string"],
+    );
+    let escaped_meta = manifest(&safetensors(
+        json!({
+            "__metadata__": {"note": "line1\nline2\"quoted\"", "k": "v"},
+            "w": tensor("U8", &[2], 0, 2),
+        }),
+        b"ok",
+    ));
+    assert_eq!(escaped_meta.rows.len(), 1);
+}
+
+/// Regression: multi-worker parallel `hash_shard_slices` propagates truncation
+/// and growth errors cleanly across worker threads.
+#[test]
+fn regression_manifest_parallel_hash_propagates_shard_mutation_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut paths = Vec::new();
+    let mut parsed_lens = Vec::new();
+    let mut all_rows = Vec::new();
+
+    for shard in 0..4usize {
+        let payload: Vec<u8> = (0..1024).map(|i| ((shard * 19 + i) % 251) as u8).collect();
+        let name = format!("model.layers.{shard}.mlp.experts.gate_up_proj");
+        let bytes = safetensors(json!({&name: tensor("U8", &[16, 8, 8], 0, 1024)}), &payload);
+        let path = save(&dir, &format!("shard-{shard}.safetensors"), &bytes);
+        let rows = build_manifest(std::slice::from_ref(&path), &ManifestOptions::default())
+            .unwrap()
+            .rows;
+        assert_eq!(rows.len(), 16);
+        paths.push(path);
+        parsed_lens.push(bytes.len() as u64);
+        all_rows.push(rows);
+    }
+
+    // Mutate shard 2 (truncate by 1 byte) and shard 3 (grow by 1 byte) after parsing.
+    let f2 = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&paths[2])
+        .unwrap();
+    f2.set_len(parsed_lens[2] - 1).unwrap();
+    let f3 = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&paths[3])
+        .unwrap();
+    f3.set_len(parsed_lens[3] + 1).unwrap();
+
+    let mut files: Vec<File> = paths.iter().map(|p| File::open(p).unwrap()).collect();
+    let mut row_vecs: Vec<Vec<ManifestRow>> = all_rows;
+    let shard_inputs: Vec<_> = files
+        .iter_mut()
+        .zip(paths.iter())
+        .zip(parsed_lens.iter())
+        .zip(row_vecs.iter_mut())
+        .map(|(((file, path), &len), rows)| (file, path.as_path(), len, rows.as_mut_slice()))
+        .collect();
+
+    let err = crate::manifest::hash_shard_slices(shard_inputs)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("file length changed between parse and hash read"),
+        "{err}"
+    );
+    assert!(err.contains("shard-2.safetensors"), "{err}");
+    assert!(row_vecs[2].iter().all(|r| r.sha256.is_none()));
+    assert!(row_vecs[3].iter().all(|r| r.sha256.is_none()));
+}
+
+/// Regression: parallel `hash_shard_slices` must always return the lowest-index
+/// failing shard's error deterministically, even when a later tiny shard fails
+/// immediately while an earlier larger shard fails later during reads.
+#[test]
+fn regression_hash_shard_slices_deterministic_error_with_multiple_bad_shards() {
+    let dir = tempfile::tempdir().unwrap();
+    let large_payload: Vec<u8> = (0..256 * 1024)
+        .map(|i| ((i * 37 + 11) % 251) as u8)
+        .collect();
+    let tiny_payload: Vec<u8> = (0..64).map(|i| ((i * 13 + 5) % 251) as u8).collect();
+
+    let mut paths = Vec::new();
+    let mut parsed_lens = Vec::new();
+    let mut base_rows = Vec::new();
+
+    for shard in 0..6usize {
+        let is_large = shard <= 2;
+        let payload = if is_large {
+            &large_payload
+        } else {
+            &tiny_payload
+        };
+        let bytes = safetensors(
+            json!({
+                "first": tensor("U8", &[payload.len() as u64 - 16], 0, payload.len() as u64 - 16),
+                "tail": tensor("U8", &[16], payload.len() as u64 - 16, payload.len() as u64),
+            }),
+            payload,
+        );
+        let path = save(&dir, &format!("shard-{shard}.safetensors"), &bytes);
+        let mut rows = build_manifest(std::slice::from_ref(&path), &ManifestOptions::default())
+            .unwrap()
+            .rows;
+        if shard == 2 {
+            // Make the tail tensor hit UnexpectedEof only after hashing the 256 KiB prefix.
+            let tail = rows.iter_mut().find(|r| r.tensor == "tail").unwrap();
+            tail.length += 1;
+        }
+        paths.push(path);
+        parsed_lens.push(bytes.len() as u64);
+        base_rows.push(rows);
+    }
+
+    // Mutate tiny shards 4 and 5 so they fail immediately on the pre-hash fstat.
+    for &bad in &[4usize, 5usize] {
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&paths[bad])
+            .unwrap();
+        f.set_len(parsed_lens[bad] - 1).unwrap();
+    }
+
+    for iter in 0..20 {
+        let mut files: Vec<File> = paths.iter().map(|p| File::open(p).unwrap()).collect();
+        let mut row_vecs = base_rows.clone();
+        let shard_inputs: Vec<_> = files
+            .iter_mut()
+            .zip(paths.iter())
+            .zip(parsed_lens.iter())
+            .zip(row_vecs.iter_mut())
+            .map(|(((file, path), &len), rows)| (file, path.as_path(), len, rows.as_mut_slice()))
+            .collect();
+        let err = crate::manifest::hash_shard_slices(shard_inputs)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("shard-2.safetensors") && err.contains("tensor tail"),
+            "iter {iter}: expected lowest-index bad shard-2 error, got: {err}"
+        );
+    }
+}
+
+/// Regression: offset-sorted buffered `hash_rows` with overlapping, duplicate,
+/// zero-length, and descending-offset rows produces digests byte-identical to
+/// sequential per-row hashing in the caller's original row order.
+#[test]
+fn regression_hash_rows_overlapping_and_out_of_order_byte_identical() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw: Vec<u8> = (0..128 * 1024)
+        .map(|i| (((i * 131) ^ (i >> 5) ^ 0x5A) & 0xFF) as u8)
+        .collect();
+    let path = save(&dir, "overlap.bin", &raw);
+
+    let specs: &[(&str, u64, u64)] = &[
+        ("desc_high", 120_000, 4_096),
+        ("overlap_outer", 1_000, 1_500),
+        ("overlap_duplicate", 1_000, 1_500),
+        ("overlap_mid", 1_200, 900),
+        ("overlap_inner", 1_200, 200),
+        ("overlap_tail", 2_000, 1_000),
+        ("zero_at_overlap", 1_200, 0),
+        ("contiguous_a", 5_000, 300),
+        ("contiguous_b", 5_300, 450),
+        ("small_gap_after_b", 5_782, 512),
+        ("desc_low", 64, 512),
+        ("overlap_low", 0, 128),
+        ("zero_at_eof", raw.len() as u64, 0),
+        ("large_span_crossing_buf", 10_000, 90_000),
+        ("inside_large_span", 50_000, 8_192),
+    ];
+
+    let mut rows: Vec<ManifestRow> = specs
+        .iter()
+        .map(|&(name, offset, length)| ManifestRow {
+            file: path.clone(),
+            tensor: name.to_string(),
+            layer: None,
+            expert: None,
+            role: Role::Other,
+            format: "U8".to_string(),
+            shape: vec![length],
+            offset,
+            length,
+            aligned_4k: offset.is_multiple_of(4096),
+            sha256: None,
+        })
+        .collect();
+
+    let expected: Vec<String> = specs
+        .iter()
+        .map(|&(_, offset, length)| {
+            format!(
+                "{:x}",
+                Sha256::digest(&raw[offset as usize..(offset + length) as usize])
+            )
+        })
+        .collect();
+
+    let mut reader = File::open(&path).unwrap();
+    crate::manifest::hash_rows(&mut reader, &path, raw.len() as u64, &mut rows).unwrap();
+
+    for (i, ((&(name, offset, length), row), want)) in specs
+        .iter()
+        .zip(rows.iter())
+        .zip(expected.iter())
+        .enumerate()
+    {
+        assert_eq!(row.tensor, name, "row {i} order shifted");
+        assert_eq!((row.offset, row.length), (offset, length));
+        assert_eq!(
+            row.sha256.as_deref(),
+            Some(want.as_str()),
+            "row {i} ({name} [{offset}..{})) digest mismatch",
+            offset + length
+        );
+    }
+}

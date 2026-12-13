@@ -1099,3 +1099,374 @@ fn regression_prepared_index_warm_open_is_immutable() {
     .is_err());
     assert_eq!(snapshot(), before);
 }
+
+/// Regression: large GGUF arrays (5,000+ strings, f32s, bools) use the buffered
+/// zero-alloc skip path identically in full and layout parses while still
+/// failing closed on invalid UTF-8, invalid booleans, truncation, and header
+/// budget overflow in skipped tails.
+#[test]
+fn regression_gguf_large_arrays_skip_path_and_validation() {
+    let count: u64 = 5_123;
+    let mut string_bytes = Vec::new();
+    for i in 0..count {
+        let token = if i % 100 == 0 {
+            format!("tok_雪_{i}")
+        } else {
+            format!("tok_{i}")
+        };
+        string(&mut string_bytes, &token);
+    }
+    let f32_bytes: Vec<u8> = (0..count)
+        .flat_map(|i| (i as f32 * 0.25).to_le_bytes())
+        .collect();
+    let bool_bytes: Vec<u8> = (0..count).map(|i| (i % 2) as u8).collect();
+    let u64_bytes: Vec<u8> = (0..count).flat_map(|i| (i * 7).to_le_bytes()).collect();
+    let payload: Vec<u8> = (0..32u8).collect();
+    let fixture = gguf(
+        3,
+        vec![
+            kv("tokenizer.ggml.tokens", 9, array(8, count, &string_bytes)),
+            kv("tokenizer.ggml.scores", 9, array(6, count, &f32_bytes)),
+            kv("tokenizer.ggml.flags", 9, array(7, count, &bool_bytes)),
+            kv("tokenizer.ggml.ids", 9, array(10, count, &u64_bytes)),
+            kv("general.alignment", 4, 64u32.to_le_bytes().to_vec()),
+        ],
+        64,
+        &[GgTensor {
+            name: "blk.0.weight",
+            dims: &[8],
+            ty: 0,
+            offset: 0,
+            bytes: payload.clone(),
+        }],
+    );
+
+    let full = parse(&mut Cursor::new(&fixture), fixture.len() as u64).unwrap();
+    let layout = parse_layout(&mut Cursor::new(&fixture), fixture.len() as u64).unwrap();
+    assert_eq!(layout.metadata, Value::Null);
+    assert_eq!(full.tensors.len(), 1);
+    assert_eq!(layout.tensors.len(), 1);
+    assert_eq!(full.tensors[0].name, layout.tensors[0].name);
+    assert_eq!(full.tensors[0].offset, layout.tensors[0].offset);
+    assert_eq!(full.tensors[0].size, layout.tensors[0].size);
+    assert_eq!(layout.tensors[0].sidecar, Value::Null);
+
+    let src = mount(fixture.clone()).unwrap();
+    assert_eq!(read(&src, "/blk/0/weight"), payload);
+    let meta = sidecar(&src, "/__metadata__.json");
+    assert_eq!(meta["tokenizer.ggml.tokens"]["length"], count);
+    assert_eq!(meta["tokenizer.ggml.tokens"]["preview"][0], "tok_雪_0");
+    assert_eq!(meta["tokenizer.ggml.tokens"]["preview"][15], "tok_15");
+    assert_eq!(meta["tokenizer.ggml.scores"]["length"], count);
+    assert_eq!(meta["tokenizer.ggml.scores"]["preview"][4], 1.0);
+    assert_eq!(meta["tokenizer.ggml.flags"]["length"], count);
+    assert_eq!(meta["tokenizer.ggml.flags"]["preview"][1], true);
+
+    // Invalid UTF-8 deep inside the skipped tail (> ARRAY_PREVIEW).
+    let mut bad_strings = string_bytes.clone();
+    let last_byte = bad_strings.len() - 1;
+    bad_strings[last_byte] = 0xFF;
+    let bad_utf8 = gguf(
+        3,
+        vec![kv(
+            "tokenizer.ggml.tokens",
+            9,
+            array(8, count, &bad_strings),
+        )],
+        32,
+        &[],
+    );
+    for res in [
+        parse(&mut Cursor::new(&bad_utf8), bad_utf8.len() as u64),
+        parse_layout(&mut Cursor::new(&bad_utf8), bad_utf8.len() as u64),
+    ] {
+        assert!(res.err().unwrap().to_string().contains("not UTF-8"));
+    }
+
+    // Invalid boolean past the first 4 KiB skip chunk.
+    let mut bad_bools = bool_bytes;
+    bad_bools[5000] = 2;
+    let bad_bool_gguf = gguf(
+        3,
+        vec![kv("tokenizer.ggml.flags", 9, array(7, count, &bad_bools))],
+        32,
+        &[],
+    );
+    for res in [
+        parse(&mut Cursor::new(&bad_bool_gguf), bad_bool_gguf.len() as u64),
+        parse_layout(&mut Cursor::new(&bad_bool_gguf), bad_bool_gguf.len() as u64),
+    ] {
+        assert!(res
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("invalid GGUF boolean"));
+    }
+
+    // Truncated f32 array fails closed in both full and layout parsers.
+    let f32_only = gguf(
+        3,
+        vec![kv("scores", 9, array(6, count, &f32_bytes))],
+        32,
+        &[],
+    );
+    let trunc = &f32_only[..f32_only.len() - 1];
+    assert!(parse(&mut Cursor::new(trunc), trunc.len() as u64).is_err());
+    assert!(parse_layout(&mut Cursor::new(trunc), trunc.len() as u64).is_err());
+
+    // Declared f32 array whose byte length exceeds MAX_HEADER_SIZE fails before reading.
+    let mut oversized = tempfile::tempfile().unwrap();
+    let huge_count = MAX_HEADER_SIZE / 4 + 100;
+    let mut prefix = b"GGUF".to_vec();
+    prefix.extend(3u32.to_le_bytes());
+    prefix.extend(0u64.to_le_bytes());
+    prefix.extend(1u64.to_le_bytes());
+    string(&mut prefix, "scores");
+    prefix.extend(9u32.to_le_bytes());
+    prefix.extend(6u32.to_le_bytes());
+    prefix.extend(huge_count.to_le_bytes());
+    // Provide preview elements so the skip path triggers the budget failure.
+    prefix.extend(vec![0u8; (16 * 4) as usize]);
+    oversized.write_all(&prefix).unwrap();
+    oversized.set_len(MAX_HEADER_SIZE + 1024).unwrap();
+    let err = parse(&mut oversized, MAX_HEADER_SIZE + 1024)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("oversized GGUF header"), "{err}");
+    let err_layout = parse_layout(&mut oversized, MAX_HEADER_SIZE + 1024)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err_layout.contains("oversized GGUF header"), "{err_layout}");
+
+    // Deeply nested arrays exceeding MAX_ARRAY_DEPTH must fail closed in both
+    // full `gguf::parse` and `gguf::parse_layout`.
+    let mut nested = array(0, 1, &[7]);
+    for _ in 0..17 {
+        nested = array(9, 1, &nested);
+    }
+    let deep_gguf = gguf(3, vec![kv("deep", 9, nested)], 32, &[]);
+    for res in [
+        gguf::parse(&mut Cursor::new(&deep_gguf), deep_gguf.len() as u64),
+        gguf::parse_layout(&mut Cursor::new(&deep_gguf), deep_gguf.len() as u64),
+    ] {
+        assert!(res
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("GGUF array nesting too deep"));
+    }
+}
+
+/// Regression: file-backed TensorsMountSource exposes exact backing extents for
+/// tensor slices (and None for sidecars/directories/reader backends), and serves
+/// concurrent multi-threaded reads without sharing a seek cursor.
+#[test]
+fn regression_tensors_backing_extent_and_concurrent_path_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let st_data_a: Vec<u8> = (0..16_384).map(|i| (i % 251) as u8).collect();
+    let st_data_b: Vec<u8> = (0..16_384).map(|i| ((i * 3 + 7) % 251) as u8).collect();
+    let mut st_payload = Vec::new();
+    st_payload.extend_from_slice(&st_data_a);
+    st_payload.extend_from_slice(&st_data_b);
+    let st_bytes = safetensors(
+        json!({
+            "layer.0.a": tensor("U8", &[16_384], 0, 16_384),
+            "layer.0.b": tensor("U8", &[16_384], 16_384, 32_768),
+        }),
+        &st_payload,
+    );
+    let st_start = 8 + u64::from_le_bytes(st_bytes[..8].try_into().unwrap());
+    let st_path = dir.path().join("model.safetensors");
+    let st_index = dir.path().join("model.safetensors.index.sqlite");
+    std::fs::write(&st_path, &st_bytes).unwrap();
+
+    let (gg_bytes, gg_start) = gguf_with_start(
+        3,
+        vec![
+            kv("general.name", 8, string_value("extent-test")),
+            kv("general.alignment", 4, 64u32.to_le_bytes().to_vec()),
+        ],
+        64,
+        &[
+            GgTensor {
+                name: "blk.0.a",
+                dims: &[16_384],
+                ty: 24,
+                offset: 0,
+                bytes: st_data_a.clone(),
+            },
+            GgTensor {
+                name: "blk.0.b",
+                dims: &[16_384],
+                ty: 24,
+                offset: 16_384,
+                bytes: st_data_b.clone(),
+            },
+        ],
+    );
+    let gg_path = dir.path().join("model.gguf");
+    let gg_index = dir.path().join("model.gguf.index.sqlite");
+    std::fs::write(&gg_path, &gg_bytes).unwrap();
+
+    // Reader-backed source must report no backing extents.
+    let reader_src = mount(st_bytes.clone()).unwrap();
+    assert!(!reader_src.supports_backing_extents());
+    let reader_fi = reader_src.lookup("/layer/0/a", 0).unwrap();
+    assert!(reader_src.backing_extent(&reader_fi).is_none());
+
+    for (path, index, tensor_a, tensor_b, sidecar_a, dir_path, start) in [
+        (
+            &st_path,
+            &st_index,
+            "/layer/0/a",
+            "/layer/0/b",
+            "/layer/0/a.json",
+            "/layer/0",
+            st_start,
+        ),
+        (
+            &gg_path,
+            &gg_index,
+            "/blk/0/a",
+            "/blk/0/b",
+            "/blk/0/a.json",
+            "/blk/0",
+            gg_start as u64,
+        ),
+    ] {
+        // Test both cold build and warm index reuse.
+        for recreate in [true, false] {
+            let src = Arc::new(
+                TensorsMountSource::open(
+                    path,
+                    Some(index),
+                    &OpenOptions::default(),
+                    "test",
+                    recreate,
+                )
+                .unwrap(),
+            );
+            assert!(src.supports_backing_extents());
+
+            let fi_a = src.lookup(tensor_a, 0).unwrap();
+            let mut ext_a = src.backing_extent(&fi_a).expect("tensor a backing extent");
+            assert_eq!(ext_a.offset, start);
+            assert_eq!(ext_a.len, 16_384);
+            ext_a.file.seek(SeekFrom::Start(ext_a.offset)).unwrap();
+            let mut got = vec![0u8; ext_a.len as usize];
+            ext_a.file.read_exact(&mut got).unwrap();
+            assert_eq!(got, st_data_a);
+
+            let fi_b = src.lookup(tensor_b, 0).unwrap();
+            let ext_b = src.backing_extent(&fi_b).expect("tensor b backing extent");
+            assert_eq!(ext_b.offset, start + 16_384);
+            assert_eq!(ext_b.len, 16_384);
+
+            // Sidecars, metadata, and directories must not expose backing extents.
+            for virtual_path in [sidecar_a, "/__metadata__.json", dir_path] {
+                let fi = src.lookup(virtual_path, 0).unwrap();
+                assert!(
+                    src.backing_extent(&fi).is_none(),
+                    "{virtual_path} must not return a backing extent"
+                );
+            }
+
+            // Concurrent reads across threads interleaved with continuous
+            // `seek()+read()` on a `backing_extent()` fd (same kernel OFD) must
+            // never corrupt any reader's cursor.
+            let stop_extent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut ext_mutator = src.backing_extent(&fi_a).expect("extent mutator");
+            let ext_expected = st_data_a.clone();
+            let stop_flag = Arc::clone(&stop_extent);
+            let ext_thread = std::thread::spawn(move || {
+                let mut pos = 0u64;
+                let mut buf = [0u8; 32];
+                while !stop_flag.load(Ordering::Relaxed) {
+                    ext_mutator
+                        .file
+                        .seek(SeekFrom::Start(ext_mutator.offset + pos))
+                        .unwrap();
+                    let want = buf.len().min((16_384 - pos) as usize);
+                    ext_mutator.file.read_exact(&mut buf[..want]).unwrap();
+                    assert_eq!(
+                        &buf[..want],
+                        &ext_expected[pos as usize..pos as usize + want]
+                    );
+                    pos = (pos + 173) % 16_384;
+                }
+            });
+
+            let mut handles = Vec::new();
+            for tid in 0..8 {
+                let src = Arc::clone(&src);
+                let target = if tid % 2 == 0 {
+                    tensor_a.to_string()
+                } else {
+                    tensor_b.to_string()
+                };
+                let expected = if tid % 2 == 0 {
+                    st_data_a.clone()
+                } else {
+                    st_data_b.clone()
+                };
+                handles.push(std::thread::spawn(move || {
+                    let fi = src.lookup(&target, 0).unwrap();
+                    let mut reader = MountSource::open(&*src, &fi, 0).unwrap();
+                    let mut buf = [0u8; 64];
+                    for pos in (0..16_384u64).step_by(257) {
+                        reader.seek(SeekFrom::Start(pos)).unwrap();
+                        let want = buf.len().min((16_384 - pos) as usize);
+                        reader.read_exact(&mut buf[..want]).unwrap();
+                        assert_eq!(&buf[..want], &expected[pos as usize..pos as usize + want]);
+                    }
+                    assert_eq!(reader.seek(SeekFrom::End(-16)).unwrap(), 16_368);
+                    let mut tail = [0u8; 16];
+                    reader.read_exact(&mut tail).unwrap();
+                    assert_eq!(&tail[..], &expected[16_368..]);
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+            stop_extent.store(true, Ordering::Relaxed);
+            ext_thread.join().unwrap();
+        }
+    }
+}
+
+/// Regression: batched SQLite index insertion across multiple flush windows
+/// preserves every tensor, sidecar, and parent directory in both SQL and compact modes.
+#[test]
+fn regression_tensors_batched_index_across_flush_boundary() {
+    let count = 2_500usize;
+    let mut header = serde_json::Map::new();
+    let mut payload = Vec::with_capacity(count);
+    for i in 0..count {
+        let name = format!("blocks.{}.w.{}", i / 50, i % 50);
+        header.insert(name, tensor("U8", &[1], i as u64, i as u64 + 1));
+        payload.push((i % 251) as u8);
+    }
+    let bytes = safetensors(Value::Object(header), &payload);
+    for compact in [false, true] {
+        let src = TensorsMountSource::open_from_reader(
+            Cursor::new(bytes.clone()),
+            "batched.safetensors",
+            None,
+            &OpenOptions {
+                index_compact_only: compact,
+                index_in_memory: !compact,
+                ..OpenOptions::default()
+            },
+            "test",
+        )
+        .unwrap();
+        for idx in [0, 1, 1024, 2048, count - 1] {
+            let p = format!("/blocks/{}/w/{}", idx / 50, idx % 50);
+            assert_eq!(read(&src, &p), vec![(idx % 251) as u8]);
+            assert_eq!(sidecar(&src, &format!("{p}.json"))["byte_length"], 1);
+        }
+        assert_eq!(src.list_dirents("/blocks").unwrap().len(), 50);
+    }
+}

@@ -4,7 +4,7 @@
 //! Read-only safetensors and GGUF v2/v3 mounts with SQLite listings and stenciled
 //! tensor ranges. Nested readers are retained in place, without a temporary body.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs::File;
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -12,10 +12,10 @@ use std::sync::{Arc, Mutex};
 
 use ratarmount_compress::{SeekRead, StenciledFile};
 use ratarmount_core::{
-    CheapDirent, CheapSearchHit, FileInfo, ListModeResult, ListResult, MountSource, OpenOptions,
-    UserData,
+    BackingExtent, CheapDirent, CheapSearchHit, FileInfo, ListModeResult, ListResult, MountSource,
+    OpenOptions, UserData,
 };
-use ratarmount_index::{IndexError, NestedBodyFingerprint, SqliteIndex};
+use ratarmount_index::{FileRow, IndexError, NestedBodyFingerprint, SqliteIndex};
 use serde_json::{json, Value};
 use thiserror::Error;
 
@@ -107,6 +107,71 @@ fn parse<R: Read + Seek>(reader: &mut R, size: u64) -> Result<Parsed> {
     }
 }
 
+pub(crate) fn parse_layout<R: Read + Seek>(reader: &mut R, size: u64) -> Result<Parsed> {
+    reader.seek(SeekFrom::Start(0))?;
+    let mut magic = [0; 4];
+    reader.read_exact(&mut magic)?;
+    reader.seek(SeekFrom::Start(0))?;
+    if &magic == b"GGUF" || &magic == b"FUGG" {
+        gguf::parse_layout(reader, size)
+    } else {
+        safetensors::parse_layout(reader, size)
+    }
+}
+
+/// File reader with a private logical cursor and no shared seek state or lock.
+struct PositionalFile {
+    file: Arc<File>,
+    position: u64,
+}
+
+impl PositionalFile {
+    fn read_at(&self, buf: &mut [u8]) -> io::Result<usize> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            self.file.read_at(buf, self.position)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileExt;
+            // seek_read changes the OS cursor, but every reader supplies its
+            // own offset and never relies on that shared cursor.
+            self.file.seek_read(buf, self.position)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = buf;
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "positional file reads are unavailable on this platform",
+            ))
+        }
+    }
+}
+
+impl Read for PositionalFile {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.read_at(buf)?;
+        self.position += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for PositionalFile {
+    fn seek(&mut self, seek: SeekFrom) -> io::Result<u64> {
+        let (base, offset) = match seek {
+            SeekFrom::Start(n) => (n, 0),
+            SeekFrom::Current(n) => (self.position, n),
+            SeekFrom::End(n) => (self.file.metadata()?.len(), n),
+        };
+        self.position = base
+            .checked_add_signed(offset)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid tensor seek"))?;
+        Ok(self.position)
+    }
+}
+
 struct SharedReader(Mutex<Box<dyn SeekRead>>);
 
 struct PositionedReader {
@@ -149,7 +214,7 @@ impl Seek for PositionedReader {
 }
 
 enum Backend {
-    Path(PathBuf),
+    Path(Arc<File>),
     Shared(Arc<SharedReader>),
 }
 
@@ -172,41 +237,43 @@ impl TensorsMountSource {
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| default_index_path(path))
         });
-        if !recreate && !options.clear_index_cache {
+        let existing_index = if !recreate && !options.clear_index_cache {
             if options.read_only_index {
                 if let Some(ip) = &ip {
                     let index = Self::existing(ip, options)?;
                     index.check_tarstats_matches_archive(path)?;
-                    return Ok(Self {
-                        backend: Backend::Path(path.to_path_buf()),
-                        index,
-                    });
+                    Some(index)
+                } else {
+                    None
                 }
+            } else if let Some(ip) = &ip {
+                Self::existing(ip, options)
+                    .ok()
+                    .filter(|index| index.check_tarstats_matches_archive(path).is_ok())
+            } else {
+                None
             }
-            if let Some(ip) = &ip {
-                if let Ok(index) = Self::existing(ip, options) {
-                    if index.check_tarstats_matches_archive(path).is_ok() {
-                        return Ok(Self {
-                            backend: Backend::Path(path.to_path_buf()),
-                            index,
-                        });
-                    }
-                }
-            }
-        }
+        } else {
+            None
+        };
         #[expect(
             clippy::disallowed_methods,
             reason = r###"internal-read:v1 {"id":"IR-B0369-M01","item":"<ratarmount_formats_tensors::TensorsMountSource>::open","disposition":"residual","reason":"archive/format backend or probe reader of a mounted base; broader backend migration is excluded and SQLAR's own probes do not protect earlier probes","family":"factory-and-format-readers","issue":"#196","category":"factory-and-format-readers","creation":{"policy":"none","basis":"Existing input, admitted descriptor, or descriptor handoff; this baseline site creates no pathname."}}"###
         )]
         let mut reader = File::open(path)?;
-        let size = reader.metadata()?.len();
-        let parsed = parse(&mut reader, size)?;
-        let index = build_index(parsed, ip.as_deref(), options, product_version)?;
-        index.store_tarstats_for_path(path)?;
-        index.commit_write()?;
+        let index = if let Some(index) = existing_index {
+            index
+        } else {
+            let size = reader.metadata()?.len();
+            let parsed = parse(&mut reader, size)?;
+            let index = build_index(parsed, ip.as_deref(), options, product_version)?;
+            index.store_tarstats_for_path(path)?;
+            index.commit_write()?;
+            index.into_read_only()?
+        };
         Ok(Self {
-            backend: Backend::Path(path.to_path_buf()),
-            index: index.into_read_only()?,
+            backend: Backend::Path(Arc::new(reader)),
+            index,
         })
     }
 
@@ -308,6 +375,8 @@ fn tensor_path(name: &str) -> String {
         .join("/")
 }
 
+const INDEX_BATCH_SIZE: usize = 4096;
+
 fn build_index(
     mut parsed: Parsed,
     path: Option<&Path>,
@@ -315,18 +384,23 @@ fn build_index(
     version: &str,
 ) -> Result<SqliteIndex> {
     parsed.tensors.sort_by(|a, b| a.name.cmp(&b.name));
-    let paths: BTreeSet<_> = parsed
+    let tensor_paths: Vec<String> = parsed
         .tensors
         .iter()
         .map(|t| tensor_path(&t.name))
         .collect();
-    if paths.len() != parsed.tensors.len() {
-        return Err(invalid("duplicate tensor name"));
+    {
+        let mut unique = HashSet::with_capacity(tensor_paths.len());
+        for p in &tensor_paths {
+            if !unique.insert(p.as_str()) {
+                return Err(invalid("duplicate tensor name"));
+            }
+        }
     }
     let mut directories = BTreeSet::new();
-    for path in &paths {
+    for path in &tensor_paths {
         for (i, _) in path.match_indices('/') {
-            directories.insert(path[..i].to_string());
+            directories.insert(&path[..i]);
         }
     }
     // Sweep ranges once; mark every participant without a quadratic overlap list.
@@ -335,14 +409,14 @@ fn build_index(
         .collect();
     order.sort_by_key(|&i| parsed.tensors[i].offset);
     let mut furthest: Option<(u64, usize)> = None;
-    let mut overlaps = BTreeSet::new();
+    let mut overlaps = vec![false; parsed.tensors.len()];
     for i in order {
         let t = &parsed.tensors[i];
         let end = checked_add(t.offset, t.size)?;
         if let Some((max_end, j)) = furthest {
             if t.offset < max_end {
-                overlaps.insert(i);
-                overlaps.insert(j);
+                overlaps[i] = true;
+                overlaps[j] = true;
             }
         }
         if furthest.is_none_or(|(max_end, _)| end > max_end) {
@@ -351,42 +425,66 @@ fn build_index(
     }
     let index = SqliteIndex::create_writable_for_open(path, options)?;
     index.begin_write()?;
+    let mut batch = Vec::with_capacity(
+        (directories.len() + parsed.tensors.len() * 2 + 2).min(INDEX_BATCH_SIZE),
+    );
+    let push_row = |batch: &mut Vec<FileRow>, row: FileRow| -> Result<()> {
+        batch.push(row);
+        if batch.len() >= INDEX_BATCH_SIZE {
+            index.insert_files_batch(batch)?;
+            batch.clear();
+        }
+        Ok(())
+    };
     // Every intermediate component needs its own directory row: readdir of the
     // parent and path-walking lookups (FUSE resolves `/layer/0/weight` one
     // component at a time) only see rows, never implied prefixes. Without these
     // a standalone mount listed just the root JSON files. BTreeSet order puts
     // parents before children.
-    for directory in &directories {
-        insert_directory(&index, directory)?;
+    for &directory in &directories {
+        push_row(&mut batch, directory_row(directory))?;
     }
-    for (i, tensor) in parsed.tensors.iter_mut().enumerate() {
-        let mut path = tensor_path(&tensor.name);
-        if directories.contains(&path) {
-            path.push_str(".tensor");
-        }
+    for (i, (tensor, raw_path)) in parsed
+        .tensors
+        .iter_mut()
+        .zip(tensor_paths.iter())
+        .enumerate()
+    {
+        let suffixed;
+        let path: &str = if directories.contains(raw_path.as_str()) {
+            suffixed = format!("{raw_path}.tensor");
+            &suffixed
+        } else {
+            raw_path.as_str()
+        };
         tensor.sidecar["name"] = json!(tensor.name);
         tensor.sidecar["path"] = json!(path);
-        tensor.sidecar["overlapping"] = json!(overlaps.contains(&i));
-        insert(&index, &path, tensor.offset, tensor.size, "")?;
+        tensor.sidecar["overlapping"] = json!(overlaps[i]);
+        push_row(
+            &mut batch,
+            file_row(path, tensor.offset, tensor.size, String::new())?,
+        )?;
         let sidecar = serde_json::to_string_pretty(&tensor.sidecar)?;
-        insert(
-            &index,
-            &format!("{path}.json"),
-            0,
-            sidecar.len() as u64,
-            &sidecar,
+        let sidecar_len = sidecar.len() as u64;
+        push_row(
+            &mut batch,
+            file_row(&format!("{path}.json"), 0, sidecar_len, sidecar)?,
         )?;
     }
     let metadata = serde_json::to_string_pretty(&parsed.metadata)?;
-    insert(
-        &index,
-        "__metadata__.json",
-        0,
-        metadata.len() as u64,
-        &metadata,
+    let metadata_len = metadata.len() as u64;
+    push_row(
+        &mut batch,
+        file_row("__metadata__.json", 0, metadata_len, metadata)?,
     )?;
     if let Some((offset, size)) = parsed.raw_header {
-        insert(&index, "__header__.json", offset, size, "")?;
+        push_row(
+            &mut batch,
+            file_row("__header__.json", offset, size, String::new())?,
+        )?;
+    }
+    if !batch.is_empty() {
+        index.insert_files_batch(&batch)?;
     }
     index.store_versions(version)?;
     index.store_metadata_key_value("backendName", BACKEND_NAME)?;
@@ -406,10 +504,10 @@ fn split_parent(full: &str) -> (String, &str) {
 }
 
 /// A generated, read-only directory row for one tensor path prefix.
-fn insert_directory(index: &SqliteIndex, full: &str) -> Result<()> {
+fn directory_row(full: &str) -> FileRow {
     let (path, name) = split_parent(full);
-    index.insert_file(
-        &path,
+    FileRow::new(
+        path,
         name,
         0,
         0,
@@ -424,17 +522,17 @@ fn insert_directory(index: &SqliteIndex, full: &str) -> Result<()> {
         false,
         true,
         0,
-    )?;
-    Ok(())
+    )
 }
 
-fn insert(index: &SqliteIndex, full: &str, offset: u64, size: u64, inline: &str) -> Result<()> {
+fn file_row(full: &str, offset: u64, size: u64, inline: String) -> Result<FileRow> {
     let (path, name) = split_parent(full);
     let offset =
         i64::try_from(offset).map_err(|_| invalid("tensor offset exceeds SQLite range"))?;
     let size = i64::try_from(size).map_err(|_| invalid("tensor size exceeds SQLite range"))?;
-    index.insert_file(
-        &path,
+    let is_generated = !inline.is_empty();
+    Ok(FileRow::new(
+        path,
         name,
         offset,
         offset,
@@ -447,10 +545,9 @@ fn insert(index: &SqliteIndex, full: &str, offset: u64, size: u64, inline: &str)
         0,
         false,
         false,
-        !inline.is_empty(),
+        is_generated,
         0,
-    )?;
-    Ok(())
+    ))
 }
 
 impl MountSource for TensorsMountSource {
@@ -514,15 +611,11 @@ impl MountSource for TensorsMountSource {
             })?;
         let regions = vec![(offset, file_info.size)];
         match &self.backend {
-            Backend::Path(path) => Ok(Box::new(StenciledFile::new(
-                {
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = r###"internal-read:v1 {"id":"IR-B0370-M01","item":"<ratarmount_formats_tensors::TensorsMountSource as ratarmount_core::MountSource<ratarmount_formats_tensors::TensorsMountSource>>::open","disposition":"residual","reason":"archive/format backend or probe reader of a mounted base; broader backend migration is excluded and SQLAR's own probes do not protect earlier probes","family":"factory-and-format-readers","issue":"#196","category":"factory-and-format-readers","creation":{"policy":"none","basis":"Existing input, admitted descriptor, or descriptor handoff; this baseline site creates no pathname."}}"###
-                    )]
-                    let __inventory_value_0 = File::open(path);
-                    __inventory_value_0
-                }?,
+            Backend::Path(file) => Ok(Box::new(StenciledFile::new(
+                PositionalFile {
+                    file: Arc::clone(file),
+                    position: 0,
+                },
                 regions,
             ))),
             Backend::Shared(shared) => Ok(Box::new(StenciledFile::new(
@@ -533,6 +626,42 @@ impl MountSource for TensorsMountSource {
                 regions,
             ))),
         }
+    }
+    fn supports_backing_extents(&self) -> bool {
+        matches!(self.backend, Backend::Path(_))
+    }
+    fn backing_extent(&self, fi: &FileInfo) -> Option<BackingExtent> {
+        let Backend::Path(file) = &self.backend else {
+            return None;
+        };
+        if fi.mode & ratarmount_core::S_IFMT != ratarmount_core::S_IFREG || !fi.linkname.is_empty()
+        {
+            return None;
+        }
+        let ud = fi.userdata.iter().rev().find_map(|ud| match ud {
+            UserData::Tar(t) => Some(t),
+            _ => None,
+        })?;
+        if ud.issparse || ud.isgenerated || ud.recursiondepth != 0 || ud.offsetheader.is_none() {
+            return None;
+        }
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || ud.offset.checked_add(fi.size)? > meta.len() {
+            return None;
+        }
+        Some(BackingExtent {
+            file: {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = r###"internal-read:v1 {"id":"IR-R6-TENSORS-EXTENT","item":"<ratarmount_formats_tensors::TensorsMountSource as ratarmount_core::MountSource<ratarmount_formats_tensors::TensorsMountSource>>::backing_extent","disposition":"residual","reason":"long-lived tensor backend and backing-extent owner","family":"factory-and-format-readers","issue":"#196","category":"factory-and-format-readers","creation":{"policy":"none","basis":"try_clone duplicates the already-held tensor archive descriptor; it opens no pathname."}}"###
+                )]
+                let __inventory_value_0 = file.as_ref().try_clone();
+                __inventory_value_0
+            }
+            .ok()?,
+            offset: ud.offset,
+            len: fi.size,
+        })
     }
     fn is_immutable(&self) -> bool {
         true
