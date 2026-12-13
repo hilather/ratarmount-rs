@@ -659,11 +659,21 @@ fn open_uncompressed_path(
     options: &OpenOptions,
     recreate: bool,
     plain_tar: &mut bool,
+    local_extent: &mut Option<LocalExtentKind>,
 ) -> Result<Arc<dyn MountSource>, String> {
     for backend in ordered_format_backends(&options.use_backends) {
         if let Some(src) = try_open_format_backend(path, backend, resolve_index, options, recreate)?
         {
             *plain_tar = backend == FormatBackend::Tar;
+            let is_indexed_extent = match backend {
+                FormatBackend::Tar => true,
+                #[cfg(feature = "tensors")]
+                FormatBackend::Tensors => true,
+                _ => false,
+            };
+            if is_indexed_extent {
+                *local_extent = Some(LocalExtentKind::IndexedFile);
+            }
             return Ok(src);
         }
     }
@@ -673,6 +683,7 @@ fn open_uncompressed_path(
         .unwrap_or("file")
         .to_string();
     let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
+    *local_extent = Some(LocalExtentKind::SingleFile);
     Ok(Arc::new(
         SingleFileMountSource::new(name, path.to_path_buf(), size, None)
             .map_err(|e| e.to_string())?,
@@ -2286,6 +2297,26 @@ impl IndexUsed {
     }
 }
 
+/// Kind of local backing eligible for [`crate::Session::member_extent`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LocalExtentKind {
+    /// Local plain TAR or tensor file (`.safetensors` / `.gguf`) whose regular,
+    /// non-sparse, non-generated, non-link `UserData::Tar` rows map directly to
+    /// `(ud.offset, fi.size)` in the backing file.
+    IndexedFile,
+    /// Local uncompressed single file (`SingleFileMountSource` from disk).
+    SingleFile,
+    /// Local host directory (`FolderMountSource`).
+    Folder,
+}
+
+/// Provenance from the successful local probe, before compositing.
+#[derive(Clone, Debug)]
+pub(crate) struct LocalExtentBacking {
+    pub(crate) kind: LocalExtentKind,
+    pub(crate) path: PathBuf,
+}
+
 /// What [`open_path_impl`] opened: the source and, for the base-identity
 /// token, what kind of source it is and where it was opened.
 pub(crate) struct PathOpened {
@@ -2295,6 +2326,7 @@ pub(crate) struct PathOpened {
     pub location: PathBuf,
     pub index: IndexUsed,
     pub actual_artifact: Option<PathBuf>,
+    pub local_extent: Option<LocalExtentKind>,
 }
 
 impl PathOpened {
@@ -2305,6 +2337,7 @@ impl PathOpened {
             location: location.to_path_buf(),
             index,
             actual_artifact: None,
+            local_extent: None,
         }
     }
 }
@@ -2382,6 +2415,7 @@ fn open_path_impl(
                 location: git_path.to_path_buf(),
                 index: IndexUsed::none(),
                 actual_artifact: None,
+                local_extent: None,
             });
         }
     }
@@ -2411,6 +2445,7 @@ fn open_path_impl(
                 location: path.to_path_buf(),
                 index: IndexUsed::none(),
                 actual_artifact: None,
+                local_extent: Some(LocalExtentKind::Folder),
             })
             .map_err(|e| e.to_string());
     }
@@ -2488,13 +2523,19 @@ fn open_path_impl(
     }
     let options = &adjusted;
     let mut body_artifact = None;
+    let mut local_extent = None;
     let source_result = (|| -> Result<Arc<dyn MountSource>, String> {
         Ok(match compression {
             // Outer compression still wins (detect_compression first). Format
             // backends are reordered via options.use_backends only for plain files.
-            CompressionFormat::None => {
-                open_uncompressed_path(path, &mut resolve_index, options, recreate, plain_tar)?
-            }
+            CompressionFormat::None => open_uncompressed_path(
+                path,
+                &mut resolve_index,
+                options,
+                recreate,
+                plain_tar,
+                &mut local_extent,
+            )?,
             CompressionFormat::Gzip => open_gzip(path, index_path, options, recreate)?,
             CompressionFormat::Bzip2 => open_bzip2(path, index_path, options, recreate)?,
             CompressionFormat::Xz => {
@@ -2618,6 +2659,7 @@ fn open_path_impl(
         },
     );
     opened.actual_artifact = actual_artifact;
+    opened.local_extent = local_extent;
     Ok(opened)
 }
 
@@ -4660,9 +4702,9 @@ pub struct MountBundle {
     pub served: Option<Served>,
     /// Actual local persistent artifacts used or produced, excluding unused candidates.
     pub prepared_artifacts: Vec<PathBuf>,
-    /// Provenance from the successful local TAR probe, before compositing.
+    /// Provenance from the successful local probe, before compositing.
     /// No remote, split, compressed, recursive, or path-transforming source.
-    pub(crate) plain_tar_file: Option<PathBuf>,
+    pub(crate) local_extent: Option<LocalExtentBacking>,
     /// Fetched HTTP bodies etc. must outlive `source`.
     _remotes: Vec<ratarmount_remote::RemoteLocal>,
 }
@@ -5421,7 +5463,7 @@ pub fn build_mount_source_with_bindings(
     }
     let mut remotes = Vec::new();
     let mut prepared_artifacts = Vec::new();
-    let mut plain_tar_file = None;
+    let mut local_extent = None;
     // Per-input clone of the CLI options. `read_only_index` may clear write
     // flags on that clone only. A discovered `index_file_path` is copied back
     // onto `options` (the value `spawn_interval_commits` clones). Do not inject
@@ -5512,14 +5554,17 @@ pub fn build_mount_source_with_bindings(
                 fetched: false,
             };
             let src = opened.source;
-            if plain_tar
-                && source_count == 1
-                && mount_path.is_none()
-                && !comp.recursive
-                && comp.transform.is_none()
-                && comp.prefix.as_deref().is_none_or(str::is_empty)
-            {
-                plain_tar_file = std::fs::canonicalize(&local_path).ok();
+            if let Some(kind) = opened.local_extent {
+                if source_count == 1
+                    && mount_path.is_none()
+                    && !comp.recursive
+                    && comp.transform.is_none()
+                    && comp.prefix.as_deref().is_none_or(str::is_empty)
+                {
+                    if let Ok(path) = std::fs::canonicalize(&local_path) {
+                        local_extent = Some(LocalExtentBacking { kind, path });
+                    }
+                }
             }
             (local_path, src, input_served)
         };
@@ -5570,7 +5615,7 @@ pub fn build_mount_source_with_bindings(
     Ok(MountBundle {
         source,
         served,
-        plain_tar_file,
+        local_extent,
         prepared_artifacts,
         _remotes: remotes,
     })

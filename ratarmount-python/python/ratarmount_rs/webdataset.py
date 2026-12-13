@@ -8,10 +8,13 @@ from ._datasets import shard_paths, shuffle_shards, split_by_worker
 
 __all__ = ["samples", "base_plus_ext", "shuffle_shards", "split_by_worker"]
 
+_BASE_PLUS_EXT_RE = re.compile(r"^((?:.*/|)[^.]+)[.]([^/]*)$")
+_METADATA_EXCLUDE_RE = re.compile(r"__[^/]*__($|/)")
+
 
 def base_plus_ext(path):
     """Split at the first dot in the basename, as WebDataset tariterators do."""
-    match = re.match(r"^((?:.*/|)[^.]+)[.]([^/]*)$", path)
+    match = _BASE_PLUS_EXT_RE.match(path)
     return match.groups() if match else (None, None)
 
 
@@ -39,7 +42,7 @@ def samples(
                 if key is None:
                     continue
                 # Match WebDataset's metadata-file exclusion.
-                if re.match(r"__[^/]*__($|/)", name):
+                if _METADATA_EXCLUDE_RE.match(name):
                     continue
                 suffix = suffix.lower()
                 if current is None or key != current["__key__"]:

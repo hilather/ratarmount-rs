@@ -7,6 +7,7 @@ while in-flight work finishes.
 from __future__ import annotations
 
 import builtins
+import collections
 import heapq
 import io
 import mmap as _mmap
@@ -42,10 +43,16 @@ class Archive:
     stat() requests complete metadata.
     """
 
+    _MMAP_CACHE_MAX = 64
+
     def __init__(self, native: _native.Archive, source=None, process_options=None) -> None:
         self._native = native
         self._source = source
         self._process_options = process_options or {}
+        self._mmaps: collections.OrderedDict[str, _mmap.mmap] = collections.OrderedDict()
+        self._mmap_lock = threading.Lock()
+        self._closed = False
+        self._mmap_cache_max = self._MMAP_CACHE_MAX
 
     @property
     def index(self) -> ArchiveIndex:
@@ -63,7 +70,7 @@ class Archive:
     @property
     def closed(self) -> bool:
         """Whether close() has released this archive's Session reference."""
-        return self._native.closed
+        return self._closed or self._native.closed
 
     def _check_open(self) -> None:
         if self.closed:
@@ -85,34 +92,90 @@ class Archive:
         """
         return self._native.read(path, offset, size)
 
+    def read_into(self, path: str, buffer: object, offset: int = 0) -> int:
+        """Read bytes from offset into a C-contiguous writable buffer object.
+
+        v1 supported inputs:
+        - path: str archive member path (missing -> MemberNotFound, directory -> IsADirectoryError).
+        - buffer: any C-contiguous writable Python buffer-protocol object
+          (bytearray, writable memoryview/slice, numpy.ndarray, torch.Tensor,
+          array.array, writable mmap). Non-buffers or read-only buffers raise
+          TypeError; non-C-contiguous buffers raise ValueError.
+        - offset: non-negative int (bool raises TypeError; < 0 raises ValueError).
+
+        Streams in bounded Rust-owned chunks with the GIL released during I/O
+        and returns the number of bytes written.
+        """
+        if isinstance(offset, bool):
+            raise TypeError("offset must be an int, not bool")
+        offset = operator.index(offset)
+        return self._native.read_into(path, buffer, offset)
+
     def open(self, path: str) -> BinaryIO:
         """Open a readable, seekable binary stream with its own file position.
 
-        The parent Archive must remain open. Closing this file leaves the
-        Archive open. Blocking reads release the GIL.
+        The stream keeps a persistent native reader handle across sequential
+        reads so compressed archives keep decode-ahead state hot. The parent
+        Archive must remain open. Closing this file leaves the Archive open.
+        Blocking reads release the GIL.
         """
-        entry = self.stat(path)
-        if entry.is_dir:
-            raise IsADirectoryError(path)
-        return cast(BinaryIO, _MemberFile(self, path, entry.size))
+        handle = self._native.open_member(path)
+        return cast(BinaryIO, _MemberFile(self, path, handle))
 
-    def mmap(self, path: str) -> memoryview:
-        """Map a local plain-TAR payload read-only without copying.
+    def mmap(self, path: str, *, allow_mutable: bool = False) -> memoryview:
+        """Map a local contiguous payload read-only without copying.
 
-        Returns a memoryview over an mmap, sliced to the exact member range.
-        Unsupported members raise NotMappable; use read() for those members.
-        Keep the archive file unchanged for the entire mapping lifetime.
+        Reuses a bounded LRU cache (up to 64 entries) of read-only whole-file
+        mmaps per backing file path on this Archive and returns a memoryview
+        sliced to the exact member range. Unsupported members (compressed,
+        remote, split, recursive, sparse, generated, directories, symlinks)
+        raise NotMappable; use read() or read_into() for those members.
+
+        Safety (SIGBUS hazard):
+        - Immutable archive/tensor containers (plain TAR, .safetensors, .gguf)
+          are mappable by default (allow_mutable=False).
+        - Mutable local sources (local folders and plain single files) are
+          refused by default with NotMappable because truncating a mapped file
+          triggers SIGBUS and terminates the Python interpreter. Pass
+          allow_mutable=True only when you guarantee the backing file will not
+          be truncated or modified for the entire lifetime of the mapping.
         """
-        file, offset, length = self._native.extent(path)
-        anchor = offset if length else max(offset - 1, 0)
-        aligned = anchor - anchor % _mmap.ALLOCATIONGRANULARITY
-        start = offset - aligned
-        with builtins.open(file, "rb") as backing:
-            mapping = _mmap.mmap(
-                backing.fileno(), max(start + length, 1),
-                access=_mmap.ACCESS_READ, offset=aligned,
-            )
-        return memoryview(mapping)[start:start + length]
+        if not isinstance(allow_mutable, bool):
+            raise TypeError("allow_mutable must be a bool")
+        file, offset, length = self._native.extent(path, allow_mutable=allow_mutable)
+        key = os.fspath(file)
+        evicted: list[_mmap.mmap] = []
+        with self._mmap_lock:
+            if self._closed or self._native.closed:
+                raise ValueError("archive is closed")
+            mapping = self._mmaps.get(key)
+            if mapping is not None and not mapping.closed:
+                self._mmaps.move_to_end(key)
+            else:
+                with builtins.open(key, "rb") as backing:
+                    size = os.fstat(backing.fileno()).st_size
+                    if size == 0:
+                        if length == 0 and offset == 0:
+                            return memoryview(b"")
+                        raise NotMappable("backing file is empty; use read() instead")
+                    mapping = _mmap.mmap(backing.fileno(), 0, access=_mmap.ACCESS_READ)
+                self._mmaps[key] = mapping
+                self._mmaps.move_to_end(key)
+                while len(self._mmaps) > self._mmap_cache_max:
+                    _, old = self._mmaps.popitem(last=False)
+                    evicted.append(old)
+            if offset + length > len(mapping):
+                raise NotMappable(
+                    "backing file is shorter than the member extent; use read() instead"
+                )
+            view = memoryview(mapping)[offset:offset + length]
+        for old in evicted:
+            if not old.closed:
+                try:
+                    old.close()
+                except BufferError:
+                    pass
+        return view
 
     def iter(
         self, prefix: str = "/", order: Literal["archive", "name"] = "archive"
@@ -168,11 +231,23 @@ class Archive:
         self._native.extract(list(members), os.fspath(dest), existing)
 
     def close(self) -> None:
-        """Release the Session, idempotently; new operations raise ValueError.
+        """Release the Session and cached mmaps, idempotently; new operations raise ValueError.
 
         Existing mmap views remain valid while their backing file is unchanged.
         """
+        with self._mmap_lock:
+            self._closed = True
+            mmaps = list(self._mmaps.values())
+            self._mmaps.clear()
         self._native.close()
+        for mapping in mmaps:
+            if not mapping.closed:
+                try:
+                    mapping.close()
+                except BufferError:
+                    # Caller still holds an exported memoryview; Python will
+                    # unmap the backing mmap once all views are released.
+                    pass
         self._process_options.pop("password", None)
 
     def __enter__(self) -> Archive:
@@ -184,16 +259,14 @@ class Archive:
 
 
 class _MemberFile(io.RawIOBase):
-    """Binary archive stream; a lock protects the independent file position."""
+    """Binary archive stream backed by a persistent native MemberHandle."""
 
-    def __init__(self, archive: Archive, path: str, size: int) -> None:
+    def __init__(self, archive: Archive, path: str, handle: _native.MemberHandle) -> None:
         super().__init__()
         self._archive = archive
+        self._handle = handle
         self.name = path
         self.mode = "rb"
-        self._size = size
-        self._position = 0
-        self._lock = threading.RLock()
 
     def _check(self) -> None:
         self._checkClosed()
@@ -212,65 +285,70 @@ class _MemberFile(io.RawIOBase):
         return False
 
     def read(self, size: int = -1) -> bytes:
-        with self._lock:
-            self._check()
-            size = -1 if size is None else operator.index(size)
-            if size < 0:
-                size = -1
-            data = self._archive.read(self.name, self._position, size)
-            self._position += len(data)
-            return data
+        self._check()
+        size = -1 if size is None else operator.index(size)
+        if size < 0:
+            size = -1
+        return self._handle.read(size)
 
     def readinto(self, buffer: object) -> int:
-        with self._lock:
-            self._check()
-            with memoryview(buffer) as view:
-                if view.readonly:
-                    raise TypeError("readinto() requires a writable buffer")
-                with view.cast("B") as bytes_view:
-                    data = self.read(len(bytes_view))
-                    bytes_view[:len(data)] = data
-                    return len(data)
+        self._check()
+        return self._handle.readinto(buffer)
 
     def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
-        with self._lock:
-            self._check()
-            offset, whence = operator.index(offset), operator.index(whence)
-            if whence == os.SEEK_SET:
-                position = offset
-            elif whence == os.SEEK_CUR:
-                position = self._position + offset
-            elif whence == os.SEEK_END:
-                position = self._size + offset
-            else:
-                raise ValueError("invalid whence")
-            if position < 0:
-                raise ValueError("negative seek position")
-            self._position = position
-            return position
+        self._check()
+        return self._handle.seek(operator.index(offset), operator.index(whence))
 
     def tell(self) -> int:
-        with self._lock:
-            self._check()
-            return self._position
+        self._check()
+        return self._handle.tell()
 
     def close(self) -> None:
-        with self._lock:
-            super().close()
+        self._handle.close()
+        super().close()
 
 
 def open(
     path_or_url: Path, *, password: Optional[str] = None,
     index: Optional[Path] = None, recursive: bool = False, parallelization: int = 1,
+    recreate: Optional[Literal["if_invalid", "never", "always"]] = None,
+    read_only: bool = False,
 ) -> Archive:
     """Open a local archive or any URL scheme supported by Session.
 
-    index=None or 'temp' uses a temporary disk index, deleted on close();
-    'sidecar' uses the sibling index; any other path selects an explicit index.
-    recursive enables nested archives. parallelization=0 uses available CPUs;
-    the default is one codec thread. Remote credentials follow Session's usual
-    environment and configuration, with password for encrypted archives.
+    v1 supported inputs:
+    - path_or_url: str or os.PathLike[str] (local path or supported URL).
+    - password: Optional[str] for encrypted archives.
+    - index: None, 'temp', 'sidecar', or an explicit non-empty filesystem path.
+      When recreate='never' or read_only=True, index=None defaults to 'sidecar'
+      and index='temp' raises ValueError.
+    - recursive: bool (default False) enables nested archives.
+    - parallelization: int in [0, 2**32-1] (0 uses available CPUs; default 1).
+    - recreate: None or one of 'if_invalid', 'never', 'always'.
+    - read_only: bool (default False). Shorthand for recreate='never'; passing
+      read_only=True with recreate='if_invalid' or recreate='always' raises
+      ValueError.
+
+    SQLite immutable=1 contract (recreate='never' / read_only=True):
+    Opening a prepared sidecar index with recreate='never' or read_only=True
+    uses SQLite `immutable=1` lock-free mode for high-concurrency multi-worker
+    reads (e.g. PyTorch DataLoader workers). SQLite skips file locking in this
+    mode, so NO process may rewrite, replace, or checkpoint the sidecar file
+    while any Archive holds it open (violating this contract causes undefined
+    results or errors). Archive-vs-sidecar tarstats identity and open-time
+    sidecar stat identity are verified on open, failing closed with
+    RatarmountError on mismatch.
     """
+    if password is not None and not isinstance(password, str):
+        raise TypeError("password must be str or None")
+    if not isinstance(recursive, bool):
+        raise TypeError("recursive must be a bool")
+    if not isinstance(read_only, bool):
+        raise TypeError("read_only must be a bool")
+    if recreate is not None and not isinstance(recreate, str):
+        raise TypeError("recreate must be None or one of 'if_invalid', 'never', 'always'")
+    if isinstance(parallelization, bool):
+        raise TypeError("parallelization must be an int, not bool")
     parallelization = operator.index(parallelization)
     if parallelization < 0 or parallelization > 2**32 - 1:
         raise ValueError("parallelization must be between 0 and 2**32-1")
@@ -281,4 +359,5 @@ def open(
         source, password=password,
         index=None if index is None else _path(index),
         recursive=recursive, parallelization=parallelization,
+        recreate=recreate, read_only=read_only,
     ), source, {"password": password, "recursive": recursive, "parallelization": parallelization})
