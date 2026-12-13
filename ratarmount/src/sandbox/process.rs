@@ -2,17 +2,32 @@
 
 use super::protocol::{ApiError, Attempt, Base, JournalReads, JournalSpec, OverlayDurability};
 use ratarmount_compositing::LowerLayerRecord;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io;
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStringExt;
 #[cfg(target_os = "linux")]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// Fast adaptive polling backoff: 1 ms → 2 ms → 5 ms → 20 ms.
+pub(super) fn next_poll_delay(delay: &mut Duration) -> Duration {
+    let current = *delay;
+    *delay = match current.as_millis() {
+        0..=1 => Duration::from_millis(2),
+        2..=4 => Duration::from_millis(5),
+        _ => Duration::from_millis(20),
+    };
+    current
+}
 
 type Result<T> = std::result::Result<T, ApiError>;
 
@@ -70,6 +85,12 @@ pub trait Mounter {
         spec: &SpawnSpec<'_>,
     ) -> Result<()>;
     fn poll(&mut self, attempt: &Attempt) -> Result<MountState>;
+    /// Polls a batch of attempts against a single mount-table snapshot.
+    /// Test fakes inherit the default per-attempt delegation; `ProcessMounter`
+    /// overrides this to avoid O(N²) mount-table reads.
+    fn poll_all(&mut self, attempts: &[&Attempt]) -> Vec<Result<MountState>> {
+        attempts.iter().map(|attempt| self.poll(attempt)).collect()
+    }
     fn deleted_paths(&mut self, attempt: &Attempt) -> Result<Option<Vec<String>>>;
     /// The lower layers a ready child composed, as its own overlay recorded
     /// them, answered within `timeout`. Never goes through FUSE.
@@ -80,6 +101,11 @@ pub trait Mounter {
     ) -> Result<Vec<LowerLayerRecord>>;
     /// Must leave no mounts below path, and stop/reap any owned child, before success.
     fn cleanup(&mut self, path: &Path) -> Result<()>;
+    /// Cleans up multiple attempt mount paths, returning one result per path in
+    /// input order. `ProcessMounter` runs multi-path cleanups concurrently.
+    fn cleanup_many(&mut self, paths: &[&Path]) -> Vec<Result<()>> {
+        paths.iter().map(|path| self.cleanup(path)).collect()
+    }
     /// Stops a finalizing attempt without forcing anything (R1c-1 §5.4):
     /// the unmount helper's normal unmount only, then up to `wait` for its
     /// child to exit.
@@ -229,6 +255,80 @@ pub fn mount_args(
     args
 }
 
+#[cfg(target_os = "linux")]
+fn open_mountinfo() -> io::Result<fs::File> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = r###"internal-read:v1 {"id":"IR-SANDBOX-MOUNTINFO-WATCH-M01","item":"ratarmount::sandbox::process::open_mountinfo","disposition":"out-of-family","category":"kernel-or-process-introspection","reason":"/proc or mount-table introspection with POLLPRI change detection","creation":{"policy":"none","basis":"Existing kernel procfs pseudo-file; opens read-only with CLOEXEC and creates no pathname."}}"###
+    )]
+    let file = fs::File::open("/proc/self/mountinfo");
+    file
+}
+
+/// Persistent `/proc/self/mountinfo` handle using Linux `POLLPRI | POLLERR`
+/// change notification so idle supervision sweeps avoid re-reading and
+/// re-parsing the mount table when no mount has changed.
+#[cfg(target_os = "linux")]
+struct MountinfoCache {
+    file: fs::File,
+    buf: Vec<u8>,
+    mounts: HashSet<PathBuf>,
+    #[cfg(test)]
+    reads: usize,
+}
+
+#[cfg(target_os = "linux")]
+impl MountinfoCache {
+    fn open() -> io::Result<Self> {
+        let mut cache = Self {
+            file: open_mountinfo()?,
+            buf: Vec::new(),
+            mounts: HashSet::new(),
+            #[cfg(test)]
+            reads: 0,
+        };
+        cache.reload()?;
+        Ok(cache)
+    }
+
+    fn reload(&mut self) -> io::Result<()> {
+        use std::io::{Read, Seek};
+        self.file.seek(io::SeekFrom::Start(0))?;
+        self.buf.clear();
+        self.file.read_to_end(&mut self.buf)?;
+        self.mounts.clear();
+        self.mounts.extend(parse_mountinfo(&self.buf));
+        #[cfg(test)]
+        {
+            self.reads += 1;
+        }
+        Ok(())
+    }
+
+    fn refresh(&mut self) -> io::Result<&HashSet<PathBuf>> {
+        let mut pfd = libc::pollfd {
+            fd: self.file.as_raw_fd(),
+            events: libc::POLLPRI | libc::POLLERR,
+            revents: 0,
+        };
+        let changed = loop {
+            // SAFETY: pfd points to a valid pollfd with a live descriptor.
+            let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+            if rc >= 0 {
+                break rc > 0;
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        };
+        if changed {
+            self.reload()?;
+        }
+        Ok(&self.mounts)
+    }
+}
+
 pub struct ProcessMounter {
     binary: PathBuf,
     children: BTreeMap<PathBuf, Child>,
@@ -236,6 +336,8 @@ pub struct ProcessMounter {
     /// `stop`, kept until `cleanup`: a finalize reads the status of a child
     /// `supervise()` reaped earlier (§5.4 step 4b).
     exits: BTreeMap<PathBuf, ExitStatus>,
+    #[cfg(target_os = "linux")]
+    mountinfo: Option<MountinfoCache>,
     /// Test seams: the unmount helper `stop` runs instead of the daemon's
     /// binary, and a file listing the mounted paths (one per line) read
     /// instead of the mount table.
@@ -243,6 +345,8 @@ pub struct ProcessMounter {
     pub helper: Option<PathBuf>,
     #[cfg(test)]
     mount_table: Option<PathBuf>,
+    #[cfg(test)]
+    mount_table_reads: std::cell::Cell<usize>,
 }
 
 impl ProcessMounter {
@@ -251,10 +355,14 @@ impl ProcessMounter {
             binary,
             children: BTreeMap::new(),
             exits: BTreeMap::new(),
+            #[cfg(target_os = "linux")]
+            mountinfo: None,
             #[cfg(test)]
             helper: None,
             #[cfg(test)]
             mount_table: None,
+            #[cfg(test)]
+            mount_table_reads: std::cell::Cell::new(0),
         }
     }
 
@@ -268,6 +376,8 @@ impl ProcessMounter {
     fn mounted(&self) -> io::Result<Vec<PathBuf>> {
         #[cfg(test)]
         if let Some(table) = &self.mount_table {
+            self.mount_table_reads
+                .set(self.mount_table_reads.get().saturating_add(1));
             return Ok(fs::read_to_string(table)?
                 .lines()
                 .filter(|line| !line.is_empty())
@@ -275,6 +385,33 @@ impl ProcessMounter {
                 .collect());
         }
         mountpoints()
+    }
+
+    /// Runs `check` against a single mount-table `HashSet` snapshot.
+    /// On Linux (when no test `mount_table` override is active), reuses a
+    /// persistent `/proc/self/mountinfo` fd with `POLLPRI | POLLERR` so idle
+    /// sweeps avoid re-reading or re-parsing `mountinfo`.
+    fn with_mounted_set<T>(&mut self, check: impl FnOnce(&HashSet<PathBuf>) -> T) -> io::Result<T> {
+        #[cfg(test)]
+        if self.mount_table.is_some() {
+            let set: HashSet<PathBuf> = self.mounted()?.into_iter().collect();
+            return Ok(check(&set));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(cache) = &mut self.mountinfo {
+                match cache.refresh() {
+                    Ok(mounts) => return Ok(check(mounts)),
+                    Err(_) => self.mountinfo = None,
+                }
+            }
+            if let Ok(cache) = MountinfoCache::open() {
+                let cache = self.mountinfo.insert(cache);
+                return Ok(check(&cache.mounts));
+            }
+        }
+        let set: HashSet<PathBuf> = self.mounted()?.into_iter().collect();
+        Ok(check(&set))
     }
 
     /// Runs the unmount helper `<binary> -u -- PATH`, which runs only a
@@ -331,16 +468,19 @@ impl ProcessMounter {
             });
         };
         let deadline = Instant::now() + wait;
+        let mut delay = Duration::from_millis(1);
         loop {
             if let Some(status) = child.try_wait()? {
                 self.children.remove(path);
                 self.exits.insert(path.into(), status);
                 return Ok(StopOutcome::Stopped { exit: Some(status) });
             }
-            if Instant::now() >= deadline {
+            let now = Instant::now();
+            if now >= deadline {
                 return Ok(StopOutcome::Detaching);
             }
-            thread::sleep(Duration::from_millis(20));
+            let step = next_poll_delay(&mut delay).min(deadline - now);
+            thread::sleep(step);
         }
     }
 }
@@ -421,19 +561,66 @@ impl Mounter for ProcessMounter {
     }
 
     fn poll(&mut self, attempt: &Attempt) -> Result<MountState> {
-        let Some(child) = self.children.get_mut(&attempt.path) else {
-            return Ok(MountState::Crashed);
-        };
-        if let Some(status) = child.try_wait()? {
-            self.children.remove(&attempt.path);
-            self.exits.insert(attempt.path.clone(), status);
-            return Ok(MountState::Crashed);
+        self.poll_all(&[attempt]).pop().expect("single poll result")
+    }
+
+    fn poll_all(&mut self, attempts: &[&Attempt]) -> Vec<Result<MountState>> {
+        if attempts.is_empty() {
+            return Vec::new();
         }
-        if self.mounted()?.contains(&attempt.path) {
-            Ok(MountState::Ready)
-        } else {
-            Ok(MountState::Starting)
+        // First reap/check child processes; only live attempts need a mount check.
+        let mut results: Vec<Option<Result<MountState>>> = Vec::with_capacity(attempts.len());
+        let mut live_indices = Vec::new();
+        for (idx, attempt) in attempts.iter().enumerate() {
+            let Some(child) = self.children.get_mut(&attempt.path) else {
+                results.push(Some(Ok(MountState::Crashed)));
+                continue;
+            };
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    self.children.remove(&attempt.path);
+                    self.exits.insert(attempt.path.clone(), status);
+                    results.push(Some(Ok(MountState::Crashed)));
+                }
+                Ok(None) => {
+                    results.push(None);
+                    live_indices.push(idx);
+                }
+                Err(err) => {
+                    results.push(Some(Err(err.into())));
+                }
+            }
         }
+        if !live_indices.is_empty() {
+            match self.with_mounted_set(|mounts| {
+                live_indices
+                    .iter()
+                    .map(|&idx| {
+                        if mounts.contains(&attempts[idx].path) {
+                            MountState::Ready
+                        } else {
+                            MountState::Starting
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            }) {
+                Ok(states) => {
+                    for (idx, state) in live_indices.into_iter().zip(states) {
+                        results[idx] = Some(Ok(state));
+                    }
+                }
+                Err(err) => {
+                    let message = err.to_string();
+                    for idx in live_indices {
+                        results[idx] = Some(Err(ApiError::new("io", message.clone())));
+                    }
+                }
+            }
+        }
+        results
+            .into_iter()
+            .map(|entry| entry.expect("poll result populated"))
+            .collect()
     }
 
     /// Through the inspection socket while the child serves (`starting`,
@@ -484,6 +671,120 @@ impl Mounter for ProcessMounter {
             detach(&self.binary, &mount)?;
         }
         Ok(())
+    }
+
+    fn cleanup_many(&mut self, paths: &[&Path]) -> Vec<Result<()>> {
+        if paths.is_empty() {
+            return Vec::new();
+        }
+        if paths.len() == 1 {
+            return vec![self.cleanup(paths[0])];
+        }
+        let initial_mounts: HashSet<PathBuf> = match mountpoints() {
+            Ok(points) => points.into_iter().collect(),
+            Err(err) => {
+                let message = err.to_string();
+                return paths
+                    .iter()
+                    .map(|_| Err(ApiError::new("io", message.clone())))
+                    .collect();
+            }
+        };
+        let children: Vec<Mutex<Option<Child>>> = paths
+            .iter()
+            .map(|path| {
+                self.exits.remove(*path);
+                Mutex::new(self.children.remove(*path))
+            })
+            .collect();
+        let results: Vec<Mutex<Result<()>>> = paths.iter().map(|_| Mutex::new(Ok(()))).collect();
+        let binary = &self.binary;
+        let workers = paths.len().min(16);
+        let next = AtomicUsize::new(0);
+        // Phase 1: detach initially-mounted paths and stop/reap owned children in parallel.
+        thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    if idx >= paths.len() {
+                        break;
+                    }
+                    let path = paths[idx];
+                    if initial_mounts.contains(path) {
+                        let _ = detach(binary, path);
+                    }
+                    let child = children[idx].lock().unwrap().take();
+                    if let Some(mut child) = child {
+                        let reap = (|| -> io::Result<()> {
+                            if !wait_bounded(&mut child, Duration::from_millis(100))? {
+                                let _ = child.kill();
+                                child.wait()?;
+                            }
+                            Ok(())
+                        })();
+                        if let Err(err) = reap {
+                            *results[idx].lock().unwrap() = Err(err.into());
+                        }
+                    }
+                });
+            }
+        });
+        drop(children);
+        // Phase 2: single mount-table scan for any remaining submounts, detached in parallel.
+        let remaining = match mountpoints() {
+            Ok(points) => points,
+            Err(err) => {
+                let message = err.to_string();
+                for slot in &results {
+                    let mut guard = slot.lock().unwrap();
+                    if guard.is_ok() {
+                        *guard = Err(ApiError::new("io", message.clone()));
+                    }
+                }
+                return results
+                    .into_iter()
+                    .map(|slot| slot.into_inner().unwrap())
+                    .collect();
+            }
+        };
+        let submounts: Vec<Vec<PathBuf>> = paths
+            .iter()
+            .map(|path| {
+                let mut mounts: Vec<PathBuf> = remaining
+                    .iter()
+                    .filter(|p| p.starts_with(path))
+                    .cloned()
+                    .collect();
+                mounts.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+                mounts
+            })
+            .collect();
+        if submounts.iter().any(|m| !m.is_empty()) {
+            let next = AtomicUsize::new(0);
+            thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| loop {
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        if idx >= paths.len() {
+                            break;
+                        }
+                        if submounts[idx].is_empty() || results[idx].lock().unwrap().is_err() {
+                            continue;
+                        }
+                        for mount in &submounts[idx] {
+                            if let Err(err) = detach(binary, mount) {
+                                *results[idx].lock().unwrap() = Err(err);
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+        }
+        results
+            .into_iter()
+            .map(|slot| slot.into_inner().unwrap())
+            .collect()
     }
 
     /// The non-forcing stop (R1c-1 §5.4 Stop): if the attempt's path is
@@ -573,10 +874,9 @@ impl Mounter for ProcessMounter {
 
 impl Drop for ProcessMounter {
     fn drop(&mut self) {
-        let paths: Vec<_> = self.children.keys().cloned().collect();
-        for path in paths {
-            let _ = self.cleanup(&path);
-        }
+        let paths: Vec<PathBuf> = self.children.keys().cloned().collect();
+        let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+        let _ = self.cleanup_many(&refs);
     }
 }
 
@@ -588,14 +888,25 @@ fn wait_bounded(child: &mut Child, timeout: Duration) -> io::Result<bool> {
 /// killed and reaped at the bound.
 fn wait_status_bounded(child: &mut Child, timeout: Duration) -> io::Result<Option<ExitStatus>> {
     let deadline = Instant::now() + timeout;
+    let mut delay = Duration::from_millis(1);
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return Ok(Some(status)),
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
-            result => {
+            Ok(None) => {
+                let now = Instant::now();
+                if now < deadline {
+                    let step = next_poll_delay(&mut delay).min(deadline - now);
+                    thread::sleep(step);
+                } else {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Ok(None);
+                }
+            }
+            Err(err) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return result.map(|_| None);
+                return Err(err);
             }
         }
     }
@@ -1325,6 +1636,91 @@ mod tests {
             assert!(
                 held >= timeout * 8 / 10 && held < timeout + Duration::from_secs(1),
                 "full backlog {full_backlog}: held {held:?} for a {timeout:?} timeout"
+            );
+        }
+    }
+
+    /// Regression: `supervise()` polled `/proc/self/mountinfo` once per attempt
+    /// (O(N²)). `ProcessMounter::poll_all` must read the mount table at most
+    /// once per sweep across all live attempts, and `MountinfoCache` must skip
+    /// re-reading when the mount table has not changed.
+    #[test]
+    fn regression_process_mounter_poll_all_uses_single_mount_table_snapshot() {
+        let _processes = ratarmount_index::test_process::spawning();
+        let dir = tempfile::tempdir().unwrap();
+        let table = dir.path().join("mounts");
+        let mounted_paths: Vec<PathBuf> = (0..6)
+            .map(|i| dir.path().join(format!("a-{i}/mnt")))
+            .collect();
+        // First 4 are mounted, 5th is still starting, 6th has no live child (crashed).
+        let mut content = String::new();
+        for p in &mounted_paths[..4] {
+            content.push_str(&format!("{}\n", p.display()));
+        }
+        fs::write(&table, &content).unwrap();
+
+        let mut mounter = ProcessMounter::new(PathBuf::from("/bin/true"));
+        mounter.mount_table = Some(table);
+        let attempts: Vec<Attempt> = mounted_paths
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let mut a = attempt_at(p, "starting");
+                a.id = format!("attempt-{i}");
+                a
+            })
+            .collect();
+        for path in &mounted_paths[..5] {
+            mounter.adopt(path, Command::new("sleep").arg("60").spawn().unwrap());
+        }
+        let refs: Vec<&Attempt> = attempts.iter().collect();
+        let states: Vec<MountState> = mounter
+            .poll_all(&refs)
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            states,
+            vec![
+                MountState::Ready,
+                MountState::Ready,
+                MountState::Ready,
+                MountState::Ready,
+                MountState::Starting,
+                MountState::Crashed,
+            ]
+        );
+        assert_eq!(
+            mounter.mount_table_reads.get(),
+            1,
+            "poll_all must read the mount table exactly once across all attempts"
+        );
+        // If no attempts have live children, poll_all does not read the mount table at all.
+        let crashed_only = mounter
+            .poll_all(&[&attempts[5]])
+            .into_iter()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>();
+        assert_eq!(crashed_only, vec![MountState::Crashed]);
+        assert_eq!(mounter.mount_table_reads.get(), 1);
+        for (_, mut child) in std::mem::take(&mut mounter.children) {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let mut cache = MountinfoCache::open().unwrap();
+            assert_eq!(cache.reads, 1);
+            assert!(cache.mounts.contains(Path::new("/")));
+            // Without mount changes, repeated refreshes skip re-reading mountinfo.
+            for _ in 0..5 {
+                let mounts = cache.refresh().unwrap();
+                assert!(mounts.contains(Path::new("/")));
+            }
+            assert_eq!(
+                cache.reads, 1,
+                "idle refresh should skip re-reading mountinfo"
             );
         }
     }

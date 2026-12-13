@@ -11,7 +11,7 @@
 use super::protocol::{ApiError, Base};
 use crate::overlay_pack::DecodeBudget;
 use ratarmount_compositing::{redact_meta_values, Immutability, LowerLayerRecord, OverlayMeta};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::fs;
 use std::io;
@@ -517,10 +517,23 @@ fn check_stack(lowers: &[Lower]) -> Result<(), ApiError> {
 /// metadata of what it composed, read again now, must equal what was
 /// validated. A difference is `lower_changed`; a failed read `mount_failed`.
 /// Messages are cut to [`MESSAGE_BYTES`].
+#[cfg(test)]
 pub fn recheck(
     attempt: &str,
     validated: &[Lower],
     records: &[LowerLayerRecord],
+) -> Result<(), ApiError> {
+    let mut cache = HashMap::new();
+    recheck_with_cache(attempt, validated, records, &mut cache)
+}
+
+/// Like [`recheck`], deduplicating `OverlayMeta` SQLite reads across a batch of
+/// attempts that share the same lower paths.
+pub fn recheck_with_cache(
+    attempt: &str,
+    validated: &[Lower],
+    records: &[LowerLayerRecord],
+    cache: &mut HashMap<PathBuf, BTreeMap<String, String>>,
 ) -> Result<(), ApiError> {
     let changed = |message: String| {
         let message = format!("attempt {attempt}: {message}");
@@ -554,21 +567,26 @@ pub fn recheck(
                 short(&record.sealed_at)
             )));
         }
-        let now = OverlayMeta::read_no_recovery(&record.path)
-            .map_err(|e| {
-                let message = format!(
-                    "attempt {attempt}: cannot read lower {i} ({}) again: {e}",
-                    record.path.display()
-                );
-                ApiError::new("mount_failed", excerpt(&message, MESSAGE_BYTES))
-            })?
-            .map(|meta| meta.values().clone())
-            .unwrap_or_default();
-        if now != lower.meta {
+        let now = if let Some(cached) = cache.get(&record.path) {
+            cached
+        } else {
+            let fresh = OverlayMeta::read_no_recovery(&record.path)
+                .map_err(|e| {
+                    let message = format!(
+                        "attempt {attempt}: cannot read lower {i} ({}) again: {e}",
+                        record.path.display()
+                    );
+                    ApiError::new("mount_failed", excerpt(&message, MESSAGE_BYTES))
+                })?
+                .map(|meta| meta.values().clone())
+                .unwrap_or_default();
+            cache.entry(record.path.clone()).or_insert(fresh)
+        };
+        if *now != lower.meta {
             // Values are shown redacted: a layer an older build wrote may
             // still hold a credentialed `base_url` (`redact_meta_values` also
             // drops the `base_index_path` that embeds it).
-            let (was, is) = (redact_meta_values(&lower.meta), redact_meta_values(&now));
+            let (was, is) = (redact_meta_values(&lower.meta), redact_meta_values(now));
             let differing: Vec<String> = lower
                 .meta
                 .keys()
@@ -581,7 +599,7 @@ pub fn recheck(
                         "{}: {} -> {}",
                         short(key),
                         shown(&lower.meta, &was, key),
-                        shown(&now, &is, key)
+                        shown(now, &is, key)
                     )
                 })
                 .collect();

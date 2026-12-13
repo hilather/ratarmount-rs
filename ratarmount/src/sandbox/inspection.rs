@@ -5,6 +5,7 @@ use ratarmount_compositing::relaxed_durability;
 use ratarmount_compositing::{LowerLayerRecord, OverlayQuota, WriteOverlay};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -15,13 +16,15 @@ use std::time::{Duration, Instant};
 
 pub(crate) struct Inspector {
     stop: Arc<AtomicBool>,
+    wake_tx: Option<io::PipeWriter>,
     thread: Option<JoinHandle<()>>,
     path: PathBuf,
 }
 
 impl Drop for Inspector {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
+        drop(self.wake_tx.take());
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -110,79 +113,129 @@ pub(crate) fn start(
     let listener = UnixListener::bind(path)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     listener.set_nonblocking(true)?;
+    let (wake_rx, wake_tx) = io::pipe()?;
     let stop = Arc::new(AtomicBool::new(false));
     let stopping = stop.clone();
     let overlay = Arc::downgrade(overlay);
     let thread = thread::spawn(move || {
-        while !stopping.load(Ordering::Relaxed) {
-            match listener.accept() {
-                Ok((mut stream, _)) => {
-                    if let Err(error) = configure_accepted_stream(&stream) {
-                        log::warn!("cannot configure inspection socket: {error}");
-                        continue;
+        'serve: while !stopping.load(Ordering::Acquire) {
+            loop {
+                if stopping.load(Ordering::Acquire) {
+                    break 'serve;
+                }
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        if let Err(error) = configure_accepted_stream(&stream) {
+                            log::warn!("cannot configure inspection socket: {error}");
+                            continue;
+                        }
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                        let mut command = String::new();
+                        if BufReader::new(&stream)
+                            .take(64)
+                            .read_line(&mut command)
+                            .is_err()
+                            || !matches!(
+                                command.as_str(),
+                                "deleted_paths\n" | "lower_layers\n" | "status\n"
+                            )
+                        {
+                            continue;
+                        }
+                        let Some(overlay) = overlay.upgrade() else {
+                            break 'serve;
+                        };
+                        let reply = if command == "deleted_paths\n" {
+                            let checked = overlay
+                                .meta_value(relaxed_durability::RELAXED_DURABILITY_KEY)
+                                .and_then(|marker| {
+                                    relaxed_durability::refuse_unclean_marker(marker.as_deref())
+                                });
+                            let reply = match checked {
+                                Ok(()) => {
+                                    let mut deleted: Vec<_> =
+                                        overlay.load_tombstone_paths().into_iter().collect();
+                                    deleted.sort();
+                                    DeletedPaths::Paths(deleted)
+                                }
+                                Err(error) => DeletedPaths::Refused {
+                                    error: error.to_string(),
+                                },
+                            };
+                            serde_json::to_vec(&reply).ok()
+                        } else if command == "status\n" {
+                            let erofs_denied = quota.as_ref().map_or(0, |q| q.usage().erofs_denied);
+                            serde_json::to_vec(&Status { erofs_denied }).ok()
+                        } else {
+                            // The layers this mount composed, through its own connection.
+                            overlay
+                                .meta_value("lower_layers")
+                                .ok()
+                                .map(|layers| layers.unwrap_or_else(|| "[]".into()).into_bytes())
+                        };
+                        drop(overlay);
+                        if let Some(mut reply) = reply {
+                            if reply.len() < MAX_RESPONSE {
+                                reply.push(b'\n');
+                                let _ = stream.write_all(&reply);
+                            }
+                        }
                     }
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
-                    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-                    let mut command = String::new();
-                    if BufReader::new(&stream)
-                        .take(64)
-                        .read_line(&mut command)
-                        .is_err()
-                        || !matches!(
-                            command.as_str(),
-                            "deleted_paths\n" | "lower_layers\n" | "status\n"
-                        )
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::Interrupted
+                                | io::ErrorKind::ConnectionAborted
+                                | io::ErrorKind::ConnectionReset
+                        ) =>
                     {
                         continue;
                     }
-                    let Some(overlay) = overlay.upgrade() else {
-                        break;
-                    };
-                    let reply = if command == "deleted_paths\n" {
-                        let checked = overlay
-                            .meta_value(relaxed_durability::RELAXED_DURABILITY_KEY)
-                            .and_then(|marker| {
-                                relaxed_durability::refuse_unclean_marker(marker.as_deref())
-                            });
-                        let reply = match checked {
-                            Ok(()) => {
-                                let mut deleted: Vec<_> =
-                                    overlay.load_tombstone_paths().into_iter().collect();
-                                deleted.sort();
-                                DeletedPaths::Paths(deleted)
-                            }
-                            Err(error) => DeletedPaths::Refused {
-                                error: error.to_string(),
-                            },
-                        };
-                        serde_json::to_vec(&reply).ok()
-                    } else if command == "status\n" {
-                        let erofs_denied = quota.as_ref().map_or(0, |q| q.usage().erofs_denied);
-                        serde_json::to_vec(&Status { erofs_denied }).ok()
-                    } else {
-                        // The layers this mount composed, through its own connection.
-                        overlay
-                            .meta_value("lower_layers")
-                            .ok()
-                            .map(|layers| layers.unwrap_or_else(|| "[]".into()).into_bytes())
-                    };
-                    drop(overlay);
-                    if let Some(mut reply) = reply {
-                        if reply.len() < MAX_RESPONSE {
-                            reply.push(b'\n');
-                            let _ = stream.write_all(&reply);
-                        }
+                    Err(_) => break 'serve,
+                }
+            }
+            let mut pollfds = [
+                libc::pollfd {
+                    fd: listener.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: wake_rx.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            loop {
+                if stopping.load(Ordering::Acquire) {
+                    break 'serve;
+                }
+                // SAFETY: pollfds holds two live descriptors owned by this thread.
+                let rc =
+                    unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, -1) };
+                if rc < 0 {
+                    if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                        continue;
                     }
+                    break 'serve;
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(10))
+                if pollfds[1].revents != 0 {
+                    break 'serve;
                 }
-                Err(_) => break,
+                if (pollfds[0].revents & libc::POLLIN) == 0
+                    && (pollfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
+                {
+                    break 'serve;
+                }
+                break;
             }
         }
     });
     Ok(Inspector {
         stop,
+        wake_tx: Some(wake_tx),
         thread: Some(thread),
         path: path.into(),
     })
@@ -310,5 +363,60 @@ mod accepted_socket_tests {
         let flags = unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_GETFL) };
         assert_ne!(flags, -1);
         assert_eq!(flags & libc::O_NONBLOCK, 0);
+    }
+
+    /// Regression: Inspector previously polled `accept()` every 10 ms, causing
+    /// continuous idle wakeups and up to 10 ms RPC / drop latency. With a
+    /// wakeup pipe + `libc::poll`, requests and shutdown complete promptly.
+    #[test]
+    fn regression_inspector_wakeup_pipe_responds_and_drops_promptly() {
+        let dir = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let base = dir.path().join("base");
+        let overlay_dir = dir.path().join("overlay");
+        fs::create_dir(&base).unwrap();
+        let source = Arc::new(ratarmount_compositing::FolderMountSource::new(&base).unwrap());
+        let overlay = Arc::new(
+            crate::base_identity::fixtures::overlay_over(
+                source,
+                &overlay_dir,
+                &base.to_string_lossy(),
+                Vec::new(),
+            )
+            .unwrap(),
+        );
+        let attempt = Attempt {
+            id: "attempt-1".into(),
+            base: "task".into(),
+            path: dir.path().join("mnt"),
+            overlay_dir,
+            status: "ready".into(),
+        };
+        let sock = socket_path(&attempt);
+        let inspector = start(&sock, &overlay, None).unwrap();
+        // Send several sequential inspection RPCs; without the 10 ms sleep loop
+        // each completes in sub-millisecond time.
+        for _ in 0..5 {
+            assert_eq!(
+                status(&attempt, Duration::from_secs(2))
+                    .unwrap()
+                    .erofs_denied,
+                0
+            );
+            assert!(deleted_paths(&attempt).unwrap().is_empty());
+            assert!(lower_layers(&attempt, Duration::from_secs(2))
+                .unwrap()
+                .is_empty());
+        }
+        let drop_start = Instant::now();
+        drop(inspector);
+        assert!(
+            drop_start.elapsed() < Duration::from_secs(1),
+            "Inspector drop stalled: {:?}",
+            drop_start.elapsed()
+        );
+        assert!(!sock.exists());
     }
 }

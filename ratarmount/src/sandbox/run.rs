@@ -20,6 +20,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
 const POLL: Duration = Duration::from_millis(25);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
 static SIGNAL: AtomicI32 = AtomicI32::new(0);
@@ -581,12 +582,14 @@ fn supervised(command: &mut Command) -> &mut Command {
 }
 
 fn wait_bounded(child: &mut Child, timeout: Duration) -> io::Result<ExitStatus> {
-    let start = Instant::now();
+    let deadline = Instant::now() + timeout;
+    let mut delay = Duration::from_millis(1);
     loop {
         if let Some(status) = child.try_wait()? {
             return Ok(status);
         }
-        if start.elapsed() >= timeout {
+        let now = Instant::now();
+        if now >= deadline {
             child.kill()?;
             child.wait()?;
             return Err(io::Error::new(
@@ -594,7 +597,8 @@ fn wait_bounded(child: &mut Child, timeout: Duration) -> io::Result<ExitStatus> 
                 "child cleanup timed out",
             ));
         }
-        std::thread::sleep(POLL);
+        let step = super::process::next_poll_delay(&mut delay).min(deadline - now);
+        std::thread::sleep(step);
     }
 }
 fn runtime_control(record: &PidRecord, verb: &str) -> io::Result<()> {
@@ -644,11 +648,13 @@ fn runtime_control(record: &PidRecord, verb: &str) -> io::Result<()> {
 fn mounted(path: &Path) -> io::Result<bool> {
     Ok(super::process::mountpoints()?.iter().any(|p| p == path))
 }
-fn unmount(path: &Path) -> io::Result<()> {
+/// Unmounts `path` if mounted. Returns `Ok(true)` if an active mount was
+/// unmounted, or `Ok(false)` if `path` was not mounted.
+fn unmount(path: &Path) -> io::Result<bool> {
     #[cfg(all(test, target_os = "linux"))]
     cleanup_test_hooks::unmount(path)?;
     if !mounted(path)? {
-        return Ok(());
+        return Ok(false);
     }
     #[cfg(target_os = "linux")]
     let attempts = [
@@ -669,7 +675,7 @@ fn unmount(path: &Path) -> io::Result<()> {
             let _ = wait_bounded(&mut child, CLEANUP_TIMEOUT);
         }
         if !mounted(path)? {
-            return Ok(());
+            return Ok(true);
         }
     }
     Err(io::Error::other(format!(
@@ -682,12 +688,18 @@ fn wait_database(top: &Path) -> io::Result<()> {
     if ratarmount_compositing::overlay_db_absent(top) {
         return Ok(());
     }
-    let start = Instant::now();
+    let deadline = Instant::now() + CLEANUP_TIMEOUT;
+    let mut delay = Duration::from_millis(1);
     loop {
         match OverlayMeta::read(top) {
             Ok(_) => return Ok(()),
-            Err(error) if error.is_locked() && start.elapsed() < CLEANUP_TIMEOUT => {
-                std::thread::sleep(POLL)
+            Err(error) if error.is_locked() => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(io::Error::other(error));
+                }
+                let step = super::process::next_poll_delay(&mut delay).min(deadline - now);
+                std::thread::sleep(step);
             }
             Err(error) => return Err(io::Error::other(error)),
         }
@@ -804,6 +816,20 @@ impl Cleanup {
         Ok(())
     }
 
+    /// Records that the owned `runtime_child` has exited and been reaped.
+    /// When it exited cleanly (`status.success()`), `--rm` already cleaned up
+    /// the container, so `stop_runtime_steps` can skip redundant `kill`/`rm`
+    /// subprocess spawns. Non-zero or signal exits still run `kill`/`rm`.
+    fn record_runtime_exit(&mut self, status: ExitStatus) -> i32 {
+        use std::os::unix::process::ExitStatusExt;
+        self.runtime_child = None;
+        self.record.runtime_child = None;
+        if status.success() {
+            self.runtime_stopped = true;
+        }
+        status.code().unwrap_or(128 + status.signal().unwrap_or(0))
+    }
+
     fn stop_runtime(&mut self) -> io::Result<()> {
         let mut signal_error = None;
         let result = self.stop_runtime_steps(&mut signal_error);
@@ -848,28 +874,43 @@ impl Cleanup {
         let mut signal_error = None;
         let runtime_result = self.stop_runtime_steps(&mut signal_error);
         let unmount_result = unmount(&self.record.mountpoint);
-        if let Some(mut child) = self.mount_child.take() {
-            let _ = wait_bounded(&mut child, CLEANUP_TIMEOUT);
-        } else if let Some(child) = &self.record.mount_child {
-            // A stale foreground child may still be initializing.
-            match signal_recorded(child, libc::SIGTERM) {
-                Ok(true) => {
-                    let start = Instant::now();
-                    while child.alive() && start.elapsed() < CLEANUP_TIMEOUT {
-                        std::thread::sleep(POLL);
+        let owned_mount_reaped = if let Some(mut child) = self.mount_child.take() {
+            wait_bounded(&mut child, CLEANUP_TIMEOUT).is_ok()
+        } else {
+            if let Some(child) = &self.record.mount_child {
+                // A stale foreground child may still be initializing.
+                match signal_recorded(child, libc::SIGTERM) {
+                    Ok(true) => {
+                        let deadline = Instant::now() + CLEANUP_TIMEOUT;
+                        let mut delay = Duration::from_millis(1);
+                        while child.alive() {
+                            let now = Instant::now();
+                            if now >= deadline {
+                                break;
+                            }
+                            let step =
+                                super::process::next_poll_delay(&mut delay).min(deadline - now);
+                            std::thread::sleep(step);
+                        }
+                        if let Err(error) = signal_recorded(child, libc::SIGKILL) {
+                            signal_error.get_or_insert(error);
+                        }
                     }
-                    if let Err(error) = signal_recorded(child, libc::SIGKILL) {
+                    Ok(false) => {}
+                    Err(error) => {
                         signal_error.get_or_insert(error);
                     }
                 }
-                Ok(false) => {}
-                Err(error) => {
-                    signal_error.get_or_insert(error);
-                }
             }
-        }
-        // Catch a mount that completed while the stale child was being stopped.
-        let second_unmount_result = unmount(&self.record.mountpoint);
+            false
+        };
+        // Catch a mount that completed while an initializing or stale child was
+        // being stopped; skip when our own mount was already unmounted and reaped.
+        let second_unmount_result = if matches!(unmount_result, Ok(true)) && owned_mount_reaped {
+            Ok(false)
+        } else {
+            unmount(&self.record.mountpoint)
+        };
         // Return the first signal failure after the remaining stop steps, and
         // before marking success, so Drop retries and retains the PID record.
         if let Some(error) = signal_error {
@@ -1059,16 +1100,15 @@ fn refuse_top_inside_base(args: &RunArgs) -> io::Result<()> {
 }
 
 fn mount_ready(cleanup: &mut Cleanup, stderr: &mut File, base: &Path) -> io::Result<()> {
-    let start = Instant::now();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut delay = Duration::from_millis(1);
     loop {
         if mounted(&cleanup.record.mountpoint)? {
             return Ok(());
         }
         let exited = cleanup.mount_child.as_mut().unwrap().try_wait()?.is_some();
-        if exited
-            || start.elapsed() >= Duration::from_secs(60)
-            || SIGNAL.load(Ordering::Relaxed) != 0
-        {
+        let now = Instant::now();
+        if exited || now >= deadline || SIGNAL.load(Ordering::Relaxed) != 0 {
             stderr.rewind()?;
             let mut diagnostic = String::new();
             stderr.take(64 * 1024).read_to_string(&mut diagnostic)?;
@@ -1085,7 +1125,8 @@ fn mount_ready(cleanup: &mut Cleanup, stderr: &mut File, base: &Path) -> io::Res
                 "mount did not become ready: {diagnostic}"
             )));
         }
-        std::thread::sleep(POLL);
+        let step = super::process::next_poll_delay(&mut delay).min(deadline - now);
+        std::thread::sleep(step);
     }
 }
 
@@ -1277,23 +1318,28 @@ __inventory_value_0
     cleanup.save()?;
     let command_start = Instant::now();
     let mut timed_out = false;
+    let mut poll_delay = Duration::from_millis(1);
     let exit_code = loop {
         let signal = SIGNAL.load(Ordering::Relaxed);
         if signal != 0 {
             break 128 + signal;
         }
         if let Some(status) = cleanup.runtime_child.as_mut().unwrap().try_wait()? {
-            use std::os::unix::process::ExitStatusExt;
-            break status.code().unwrap_or(128 + status.signal().unwrap_or(0));
+            break cleanup.record_runtime_exit(status);
         }
-        if args
-            .timeout
-            .is_some_and(|s| command_start.elapsed() >= Duration::from_secs(s))
-        {
-            timed_out = true;
-            break 124;
+        if let Some(limit) = args.timeout {
+            let limit = Duration::from_secs(limit);
+            let elapsed = command_start.elapsed();
+            if elapsed >= limit {
+                timed_out = true;
+                break 124;
+            }
+            let step = super::process::next_poll_delay(&mut poll_delay).min(limit - elapsed);
+            std::thread::sleep(step);
+        } else {
+            let step = super::process::next_poll_delay(&mut poll_delay);
+            std::thread::sleep(step);
         }
-        std::thread::sleep(POLL);
     };
     // Stop all writers before reading counters, then drop the mount's DB lock.
     cleanup.stop_runtime()?;
@@ -2835,5 +2881,118 @@ mod tests {
         assert_eq!(counters(&socket).unwrap(), 0);
         server.join().unwrap();
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Regression: `sandbox run` spawned 4 redundant `kill`/`rm` runtime CLI
+    /// commands even after `runtime_child` exited cleanly with status 0. Clean
+    /// exits must skip redundant `kill`/`rm`, while non-clean exits and
+    /// timeouts/interrupts must still run `kill`/`rm`.
+    #[test]
+    fn regression_run_clean_exit_skips_redundant_kill_rm() {
+        let _processes = ratarmount_index::test_process::exclusive();
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = temp.path().join("runtime");
+        fs::write(
+            &runtime,
+            b"#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"$0.log\"\nexit 0\n",
+        )
+        .unwrap();
+        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+        let log_path = sidecar(&runtime, ".log");
+
+        // Case 1: Clean exit (status 0) skips all redundant kill/rm spawns.
+        let mut child = Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap();
+        let status = child.wait().unwrap();
+        let top = temp.path().join("top-clean");
+        let mut cleanup = Cleanup {
+            control_dir: None,
+            record: PidRecord {
+                owner: ProcessIdentity::new(std::process::id()),
+                mountpoint: temp.path().join("mnt-clean"),
+                container: "ratarmount-run-clean".into(),
+                runtime: runtime.clone(),
+                mount_child: None,
+                runtime_child: Some(ProcessIdentity::new(child.id())),
+                ram_top: None,
+            },
+            pid_file: pid_path(&top),
+            top,
+            mount_child: None,
+            runtime_child: Some(child),
+            stopped: false,
+            runtime_stopped: false,
+        };
+        assert_eq!(cleanup.record_runtime_exit(status), 0);
+        assert!(cleanup.runtime_child.is_none());
+        assert!(cleanup.record.runtime_child.is_none());
+        assert!(cleanup.runtime_stopped);
+        cleanup.stop_runtime().unwrap();
+        cleanup.stopped = true;
+        assert!(
+            !log_path.exists(),
+            "clean exit must not spawn kill/rm: {:?}",
+            fs::read_to_string(&log_path)
+        );
+
+        // Case 2: Non-zero exit still runs kill and rm.
+        let mut child = Command::new("sh").args(["-c", "exit 7"]).spawn().unwrap();
+        let status = child.wait().unwrap();
+        let top = temp.path().join("top-nonzero");
+        let mut cleanup = Cleanup {
+            control_dir: None,
+            record: PidRecord {
+                owner: ProcessIdentity::new(std::process::id()),
+                mountpoint: temp.path().join("mnt-nonzero"),
+                container: "ratarmount-run-nonzero".into(),
+                runtime: runtime.clone(),
+                mount_child: None,
+                runtime_child: Some(ProcessIdentity::new(child.id())),
+                ram_top: None,
+            },
+            pid_file: pid_path(&top),
+            top,
+            mount_child: None,
+            runtime_child: Some(child),
+            stopped: false,
+            runtime_stopped: false,
+        };
+        assert_eq!(cleanup.record_runtime_exit(status), 7);
+        assert!(cleanup.runtime_child.is_none());
+        assert!(!cleanup.runtime_stopped);
+        cleanup.stop_runtime().unwrap();
+        cleanup.stopped = true;
+        assert_eq!(fs::read_to_string(&log_path).unwrap(), "kill\nrm\n");
+
+        // Case 3: Timeout/interrupt (still running child) runs full double kill/rm.
+        fs::remove_file(&log_path).unwrap();
+        let child = Command::new("sh")
+            .args(["-c", "sleep 0.05"])
+            .spawn()
+            .unwrap();
+        let top = temp.path().join("top-timeout");
+        let mut cleanup = Cleanup {
+            control_dir: None,
+            record: PidRecord {
+                owner: ProcessIdentity::new(std::process::id()),
+                mountpoint: temp.path().join("mnt-timeout"),
+                container: "ratarmount-run-timeout".into(),
+                runtime,
+                mount_child: None,
+                runtime_child: Some(ProcessIdentity::new(child.id())),
+                ram_top: None,
+            },
+            pid_file: pid_path(&top),
+            top,
+            mount_child: None,
+            runtime_child: Some(child),
+            stopped: false,
+            runtime_stopped: false,
+        };
+        cleanup.stop_runtime().unwrap();
+        cleanup.stopped = true;
+        assert_eq!(
+            fs::read_to_string(&log_path).unwrap(),
+            "kill\nrm\nkill\nrm\n"
+        );
     }
 }

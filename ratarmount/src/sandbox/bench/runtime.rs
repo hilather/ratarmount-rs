@@ -351,6 +351,7 @@ pub(super) fn inspect(
         rustix::fs::fcntl_setfl(&stdout, rustix::fs::OFlags::NONBLOCK)?;
         let started = Instant::now();
         let mut bytes = Vec::new();
+        let mut delay = Duration::from_millis(1);
         loop {
             let mut buffer = [0; 4096];
             match stdout.read(&mut buffer) {
@@ -375,12 +376,17 @@ pub(super) fn inspect(
                 }
                 break;
             }
-            if INTERRUPTED.load(Ordering::Relaxed) != 0 || started.elapsed() >= timeout(30)? {
+            let limit = timeout(30)?;
+            let elapsed = started.elapsed();
+            if INTERRUPTED.load(Ordering::Relaxed) != 0 || elapsed >= limit {
                 return Err(io::Error::other(
                     "image inspection interrupted or timed out",
                 ));
             }
-            std::thread::sleep(Duration::from_millis(10));
+            let step = crate::sandbox::process::next_poll_delay(&mut delay)
+                .min(Duration::from_millis(10))
+                .min(limit - elapsed);
+            std::thread::sleep(step);
         }
         #[derive(Deserialize)]
         struct Identity {

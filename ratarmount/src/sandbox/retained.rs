@@ -346,6 +346,11 @@ impl StateLog<RetainedRecords> {
         self.records.live.keys()
     }
 
+    /// Number of live retained records.
+    pub fn live_len(&self) -> usize {
+        self.records.live.len()
+    }
+
     pub fn broken(&self) -> bool {
         self.broken.is_some()
     }
@@ -583,6 +588,7 @@ impl<M: Mounter> Supervisor<M> {
     /// record whose rename never happened), the names found under
     /// `retained/` without a record, and the live attempts created with
     /// `retain`. Each once.
+    #[cfg(test)]
     pub(super) fn held(&self) -> BTreeSet<String> {
         self.retained_log
             .live_ids()
@@ -595,6 +601,34 @@ impl<M: Mounter> Supervisor<M> {
                     .map(|(id, _)| id.clone()),
             )
             .collect()
+    }
+
+    /// O(1) membership check equivalent to `self.held().contains(id)`.
+    pub(super) fn is_held(&self, id: &str) -> bool {
+        self.retained_log.live(id).is_some()
+            || self.bare_retained.contains(id)
+            || (self.attempts.contains_key(id)
+                && self.attempt_state.get(id).is_some_and(|state| state.retain))
+    }
+
+    /// Zero-allocation cardinality equivalent to `self.held().len()`.
+    pub(super) fn held_count(&self) -> usize {
+        let mut count = self.retained_log.live_len();
+        for id in &self.bare_retained {
+            if self.retained_log.live(id).is_none() {
+                count += 1;
+            }
+        }
+        for (id, state) in &self.attempt_state {
+            if state.retain
+                && self.attempts.contains_key(id)
+                && self.retained_log.live(id).is_none()
+                && !self.bare_retained.contains(id)
+            {
+                count += 1;
+            }
+        }
+        count
     }
 
     pub(super) fn not_served(&self, id: &str) -> ApiError {
@@ -641,9 +675,7 @@ impl<M: Mounter> Supervisor<M> {
     /// `destroy {id}` of a retained-map entry, acknowledged or not, or of an
     /// ID a retained record holds that names no live attempt: `retained`.
     pub(super) fn refuse_retained_destroy(&self, id: &str) -> Result<()> {
-        if self.retained.contains_key(id)
-            || (!self.attempts.contains_key(id) && self.held().contains(id))
-        {
+        if self.retained.contains_key(id) || (!self.attempts.contains_key(id) && self.is_held(id)) {
             return Err(retained_error(id));
         }
         Ok(())
@@ -663,7 +695,7 @@ impl<M: Mounter> Supervisor<M> {
         if let Some(entry) = self.retained.get(id) {
             return Ok((entry.attempt.clone(), entry.records.clone().map(Some)));
         }
-        if self.held().contains(id) {
+        if self.is_held(id) {
             return Err(not_served_error(id));
         }
         Err(ApiError::new("not_found", "unknown attempt"))
@@ -736,7 +768,7 @@ impl<M: Mounter> Supervisor<M> {
                 "retain needs a disk overlay: a RAM overlay lives outside attempts/ID, so the commit could not move it into retained/",
             ));
         }
-        let held = self.held().len();
+        let held = self.held_count();
         if held + count > self.max_retained {
             return Err(ApiError::new(
                 "capacity",
