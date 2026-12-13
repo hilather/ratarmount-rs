@@ -1,14 +1,15 @@
 //! Read-only views of write-overlay directories, composed from bottom to top.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{self, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ratarmount_core::{
-    create_root_file_info, metadata_mode, normpath, read_exact_or_short, ArchiveRead,
+    create_root_file_info, metadata_mode, normpath, normpath_cow, read_exact_or_short, ArchiveRead,
     BackingExtent, CheapDirent, FileInfo, ListModeResult, ListResult, MountSource, UserData,
+    S_IFMT, S_IFREG,
 };
 use rusqlite::OpenFlags;
 
@@ -42,6 +43,183 @@ impl std::fmt::Display for LayerIndex {
     }
 }
 
+/// Pre-scanned host entry index for sealed (`Immutability::Immutable`) layers.
+/// Caches host `FileInfo` (including mode overrides, symlink targets, and layer
+/// cookies) so sealed-layer lookups and directory listings do 0 host syscalls.
+struct SealedHostEntry {
+    is_dir: bool,
+    info: Option<FileInfo>,
+}
+
+struct SealedHostIndex {
+    /// Normalized mount path (e.g. `"/lib/Foo.pm"`) -> directory flag + cached `FileInfo`.
+    entries: HashMap<String, SealedHostEntry>,
+    /// Normalized parent dir (e.g. `"/"` or `"/lib"`) -> non-internal child names.
+    children: HashMap<String, Vec<String>>,
+}
+
+enum SealedPathStatus<'a> {
+    /// Entry exists on host (all proper ancestors are real directories).
+    Present(Option<&'a FileInfo>),
+    /// A proper ancestor on host is a non-directory (file or symlink); hide descendants.
+    BlockedByNonDir,
+    /// Not present on host and no non-directory ancestor blocks it.
+    Absent,
+}
+
+enum SealedDirStatus<'a> {
+    /// Path or an ancestor on host is a non-directory; directory listing must fail.
+    BlockedByNonDir,
+    /// Directory exists on host with these non-internal child names.
+    HostDir(&'a [String]),
+    /// Directory does not exist on host (and no non-directory ancestor blocks it).
+    NotOnHost,
+}
+
+impl SealedHostIndex {
+    fn build(
+        root: &Path,
+        layer_index: usize,
+        metadata: &HashMap<String, OverlayMetadata>,
+    ) -> Option<Self> {
+        let mut entries = HashMap::new();
+        let mut children: HashMap<String, Vec<String>> = HashMap::new();
+        fn walk(
+            dir: &Path,
+            mount_dir: &str,
+            layer_index: usize,
+            metadata: &HashMap<String, OverlayMetadata>,
+            entries: &mut HashMap<String, SealedHostEntry>,
+            children: &mut HashMap<String, Vec<String>>,
+        ) -> io::Result<()> {
+            let mut dir_children = Vec::new();
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if is_overlay_internal_path(&name) {
+                    continue;
+                }
+                let child_path = entry.path();
+                let meta = fs::symlink_metadata(&child_path)?;
+                let is_dir = meta.is_dir();
+                let full = join(mount_dir, &name);
+                let mut fi = file_info_from_overlay_meta(&full, &child_path, &meta);
+                if let Some(mode) = metadata.get(&full).and_then(|m| m.mode) {
+                    fi.mode = (fi.mode & !0o7777) | (mode & 0o7777);
+                }
+                fi.userdata.pop();
+                fi.userdata.push(UserData::Other(format!(
+                    "overlay-layer:{layer_index}:host:{full}"
+                )));
+                entries.insert(
+                    full.clone(),
+                    SealedHostEntry {
+                        is_dir,
+                        info: Some(fi),
+                    },
+                );
+                dir_children.push(name);
+                if is_dir {
+                    walk(&child_path, &full, layer_index, metadata, entries, children)?;
+                }
+            }
+            if !dir_children.is_empty() {
+                children.insert(mount_dir.to_string(), dir_children);
+            }
+            Ok(())
+        }
+        walk(
+            root,
+            "/",
+            layer_index,
+            metadata,
+            &mut entries,
+            &mut children,
+        )
+        .ok()?;
+        Some(Self { entries, children })
+    }
+
+    fn from_relative_entries(rel_entries: impl IntoIterator<Item = (String, bool)>) -> Self {
+        let mut entries = HashMap::new();
+        let mut children: HashMap<String, Vec<String>> = HashMap::new();
+        for (rel, is_dir) in rel_entries {
+            if rel.is_empty() {
+                continue;
+            }
+            let full = format!("/{rel}");
+            let (parent, name) = match full.rsplit_once('/') {
+                Some(("", name)) => ("/", name.to_string()),
+                Some((p, name)) => (p, name.to_string()),
+                None => continue,
+            };
+            entries.insert(full.clone(), SealedHostEntry { is_dir, info: None });
+            children.entry(parent.to_string()).or_default().push(name);
+        }
+        Self { entries, children }
+    }
+
+    fn has_nondir_ancestor(&self, norm_path: &str) -> bool {
+        if self.entries.is_empty() || norm_path == "/" {
+            return false;
+        }
+        let bytes = norm_path.as_bytes();
+        for (i, &b) in bytes.iter().enumerate().skip(1) {
+            if b == b'/' {
+                match self.entries.get(&norm_path[..i]) {
+                    Some(e) if !e.is_dir => return true,
+                    Some(_) => {}
+                    None => return false,
+                }
+            }
+        }
+        false
+    }
+
+    fn lookup_status(&self, norm_path: &str) -> SealedPathStatus<'_> {
+        if self.entries.is_empty() {
+            return SealedPathStatus::Absent;
+        }
+        if let Some(entry) = self.entries.get(norm_path) {
+            return SealedPathStatus::Present(entry.info.as_ref());
+        }
+        if self.has_nondir_ancestor(norm_path) {
+            return SealedPathStatus::BlockedByNonDir;
+        }
+        SealedPathStatus::Absent
+    }
+
+    fn cached_info(&self, norm_path: &str) -> Option<&FileInfo> {
+        self.entries.get(norm_path).and_then(|e| e.info.as_ref())
+    }
+
+    fn dir_status(&self, norm_path: &str) -> SealedDirStatus<'_> {
+        if norm_path == "/" {
+            return match self.children.get("/") {
+                Some(names) => SealedDirStatus::HostDir(names.as_slice()),
+                None => SealedDirStatus::NotOnHost,
+            };
+        }
+        if self.entries.is_empty() {
+            return SealedDirStatus::NotOnHost;
+        }
+        match self.entries.get(norm_path) {
+            Some(e) if !e.is_dir => SealedDirStatus::BlockedByNonDir,
+            Some(_) => match self.children.get(norm_path) {
+                Some(names) => SealedDirStatus::HostDir(names.as_slice()),
+                None => SealedDirStatus::HostDir(&[]),
+            },
+            None => {
+                if self.has_nondir_ancestor(norm_path) {
+                    SealedDirStatus::BlockedByNonDir
+                } else {
+                    SealedDirStatus::NotOnHost
+                }
+            }
+        }
+    }
+}
+
 /// One overlay directory over an existing view. Construction reads all SQL rows
 /// in one transaction and closes the database; lookups never query SQLite.
 /// Host files remain on disk and are opened independently for each reader.
@@ -59,6 +237,7 @@ pub struct ReadOnlyOverlayLayer {
     rows: HashMap<String, bool>,
     metadata: HashMap<String, OverlayMetadata>,
     xattrs: HashMap<String, BTreeMap<String, Option<Vec<u8>>>>,
+    sealed_host: Option<SealedHostIndex>,
 }
 
 impl ReadOnlyOverlayLayer {
@@ -190,6 +369,11 @@ impl ReadOnlyOverlayLayer {
             .and_then(|fi| fi.userdata.iter().rev().find_map(layer_tag).map(|t| t.0))
             .unwrap_or(0)
             + 1;
+        let sealed_host = if immutability == Immutability::Immutable {
+            SealedHostIndex::build(&root, index, &metadata)
+        } else {
+            None
+        };
         Ok(Self {
             inner,
             root,
@@ -198,7 +382,189 @@ impl ReadOnlyOverlayLayer {
             rows,
             metadata,
             xattrs,
+            sealed_host,
         })
+    }
+
+    /// Open a read-only layer and collect validated `mentioned_paths` in a single
+    /// SQLite transaction and host walk, avoiding duplicate DB opens and tree walks.
+    pub(crate) fn open_with_mentioned_paths(
+        inner: Arc<dyn MountSource>,
+        overlay: impl AsRef<Path>,
+        immutability: Immutability,
+        host_entries: Vec<(String, bool)>,
+    ) -> io::Result<(Self, BTreeSet<String>)> {
+        let dir = overlay.as_ref();
+        let root = dir.canonicalize().map_err(|e| directory_error(dir, e))?;
+        let db_path = root.join(HIDDEN_DB);
+        let db_meta = fs::symlink_metadata(&db_path).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("overlay database {}: {e}", db_path.display()),
+            )
+        })?;
+        if !db_meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "overlay database {} is not a regular file",
+                    db_path.display()
+                ),
+            ));
+        }
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let name = match immutability {
+            Immutability::Immutable => crate::DbName::Immutable,
+            Immutability::Shared => crate::DbName::Path,
+        };
+        let conn = crate::open_overlay_db(&db_path, flags, name)
+            .map_err(|e| e.into_io_with(|e| database_error(&root, e)))?;
+        conn.busy_timeout(std::time::Duration::ZERO)
+            .map_err(|e| database_error(&root, e))?;
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| database_error(&root, e))?;
+        let marker = crate::relaxed_durability::read_marker(&tx).map_err(|error| match error {
+            crate::OverlayError::Sqlite(error) => database_error(&root, error),
+            other => io::Error::other(other),
+        })?;
+        crate::relaxed_durability::refuse_unclean_marker(marker.as_deref())
+            .map_err(|e| io::Error::other(format!("overlay {}: {e}", root.display())))?;
+        let tables: Vec<String> = tx
+            .prepare("SELECT name FROM sqlite_master WHERE type='table'")
+            .and_then(|mut stmt| stmt.query_map([], |r| r.get(0))?.collect())
+            .map_err(|e| database_error(&root, e))?;
+        if !tables.iter().any(|t| t == "files") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "overlay database {} has no files table; its deletions would be lost \
+                     (unlinked archive members reappear). Restore it, or use a new empty folder",
+                    db_path.display()
+                ),
+            ));
+        }
+        let mut rows = HashMap::new();
+        let mut mentioned = BTreeSet::new();
+        {
+            let mut stmt = tx
+                .prepare("SELECT path,name,deleted FROM files")
+                .map_err(|e| database_error(&root, e))?;
+            let mapped = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<i64>>(2)?,
+                    ))
+                })
+                .map_err(|e| database_error(&root, e))?;
+            for row in mapped {
+                let (folder, name, deleted) = row.map_err(|e| database_error(&root, e))?;
+                let original = format!("({folder:?}, {name:?})");
+                if folder.is_empty() && name.is_empty() {
+                    mentioned.insert(String::new());
+                } else {
+                    if name.contains('/') {
+                        return Err(crate::overlay_changes::corrupt_row(&original));
+                    }
+                    crate::overlay_changes::validate_relative_path(&name)
+                        .map_err(|_| crate::overlay_changes::corrupt_row(&original))?;
+                    let parent = folder.strip_prefix('/').unwrap_or(&folder);
+                    if !parent.is_empty() {
+                        crate::overlay_changes::validate_relative_path(parent)
+                            .map_err(|_| crate::overlay_changes::corrupt_row(&original))?;
+                    }
+                    mentioned.insert(if parent.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{parent}/{name}")
+                    });
+                }
+                rows.insert(normpath(&join(&folder, &name)), deleted == Some(1));
+            }
+        }
+        let mut metadata = HashMap::new();
+        if tables.iter().any(|t| t == "overlay_metadata") {
+            let mut stmt = tx
+                .prepare("SELECT path,mode,atime,mtime FROM overlay_metadata")
+                .map_err(|e| database_error(&root, e))?;
+            let attrs = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        OverlayMetadata {
+                            mode: r.get(1)?,
+                            atime: r.get(2)?,
+                            mtime: r.get(3)?,
+                            ..Default::default()
+                        },
+                    ))
+                })
+                .map_err(|e| database_error(&root, e))?;
+            for row in attrs {
+                let (path, attrs) = row.map_err(|e| database_error(&root, e))?;
+                if path != "/" {
+                    let rel = path.strip_prefix('/').unwrap_or(&path);
+                    crate::overlay_changes::validate_relative_path(rel)
+                        .map_err(|_| crate::overlay_changes::corrupt_row(&path))?;
+                    mentioned.insert(rel.to_owned());
+                }
+                metadata.insert(normpath(&path), attrs);
+            }
+        }
+        let mut xattrs = HashMap::<_, BTreeMap<_, _>>::new();
+        if tables.iter().any(|t| t == "xattrs") {
+            let mut stmt = tx
+                .prepare("SELECT path,name,value FROM xattrs")
+                .map_err(|e| database_error(&root, e))?;
+            let attrs = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<Vec<u8>>>(2)?,
+                    ))
+                })
+                .map_err(|e| database_error(&root, e))?;
+            for row in attrs {
+                let (path, name, value) = row.map_err(|e| database_error(&root, e))?;
+                xattrs
+                    .entry(normpath(&path))
+                    .or_default()
+                    .insert(name, value);
+            }
+        }
+        tx.commit().map_err(|e| database_error(&root, e))?;
+
+        for (rel, _) in &host_entries {
+            mentioned.insert(rel.clone());
+        }
+        mentioned.retain(|path| !crate::overlay_changes::internal_path(path));
+
+        let index = inner
+            .lookup("/", 0)
+            .and_then(|fi| fi.userdata.iter().rev().find_map(layer_tag).map(|t| t.0))
+            .unwrap_or(0)
+            + 1;
+        let sealed_host = if immutability == Immutability::Immutable {
+            Some(SealedHostIndex::from_relative_entries(host_entries))
+        } else {
+            None
+        };
+        Ok((
+            Self {
+                inner,
+                root,
+                immutability,
+                index,
+                rows,
+                metadata,
+                xattrs,
+                sealed_host,
+            },
+            mentioned,
+        ))
     }
 
     /// Top-most layer supplying an entry or overriding its metadata/xattrs.
@@ -238,33 +604,41 @@ impl ReadOnlyOverlayLayer {
         Ok(host)
     }
 
-    fn host_info(&self, path: &str) -> Option<FileInfo> {
-        let host = self.host_path(path).ok()?;
-        let meta = fs::symlink_metadata(&host).ok()?;
-        let mut fi = file_info_from_overlay_meta(path, &host, &meta);
+    fn host_info_at(&self, host: &Path, meta: &fs::Metadata, path: &str) -> FileInfo {
+        let mut fi = file_info_from_overlay_meta(path, host, meta);
         if let Some(mode) = self.metadata.get(path).and_then(|m| m.mode) {
             fi.mode = (fi.mode & !0o7777) | (mode & 0o7777);
         }
         fi.userdata.pop(); // Replace WriteOverlay's cookie with this layer's cookie.
         self.tag(&mut fi, "host", path);
-        Some(fi)
+        fi
     }
 
-    fn host_entries(&self, path: &str) -> Option<fs::ReadDir> {
-        let host = self.host_path(path).ok()?;
-        if !fs::symlink_metadata(&host).ok()?.is_dir() {
+    fn host_path_direct(&self, norm_path: &str) -> PathBuf {
+        if norm_path == "/" {
+            self.root.clone()
+        } else {
+            self.root.join(norm_path.trim_start_matches('/'))
+        }
+    }
+
+    /// Resolve a directory on host once for `list`/`list_dirents`, avoiding
+    /// separate `can_list` and `host_entries` ancestor walks.
+    /// Returns `None` if listing must be denied (tombstoned or non-directory on host).
+    /// Returns `Some(Ok(Some(rd)))` for a host directory, `Some(Ok(None))` when not on host.
+    fn prepare_shared_dir(&self, path: &str) -> Option<Option<fs::ReadDir>> {
+        if self.is_deleted(path) {
             return None;
         }
-        fs::read_dir(host).ok()
-    }
-
-    fn can_list(&self, path: &str) -> bool {
-        if self.is_deleted(path) {
-            return false;
-        }
-        match self.host_path(path).and_then(fs::symlink_metadata) {
-            Ok(meta) => meta.is_dir(),
-            Err(e) => e.kind() == io::ErrorKind::NotFound,
+        match self.host_path(path) {
+            Ok(host) => match fs::symlink_metadata(&host) {
+                Ok(meta) if meta.is_dir() => Some(fs::read_dir(&host).ok()),
+                Ok(_) => None,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Some(None),
+                Err(_) => None,
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Some(None),
+            Err(_) => None,
         }
     }
 
@@ -347,7 +721,7 @@ impl ReadOnlyOverlayLayer {
                     .open(&self.root);
                 __inventory_value_1
             }?;
-            let path = normpath(path);
+            let path = normpath_cow(path);
             let mut parts = path.trim_start_matches('/').split('/').peekable();
             while let Some(part) = parts.next() {
                 let flags = libc::O_RDONLY
@@ -421,10 +795,22 @@ impl MountSource for ReadOnlyOverlayLayer {
         if is_overlay_internal_path(path) {
             return None;
         }
-        let path = normpath(path);
-        if !self.can_list(&path) {
+        let path = normpath_cow(path);
+        if self.is_deleted(&path) {
             return None;
         }
+        let mut host_dir_rd = None;
+        let mut sealed_children: Option<&[String]> = None;
+        if let Some(index) = &self.sealed_host {
+            match index.dir_status(&path) {
+                SealedDirStatus::BlockedByNonDir => return None,
+                SealedDirStatus::HostDir(names) => sealed_children = Some(names),
+                SealedDirStatus::NotOnHost => {}
+            }
+        } else {
+            host_dir_rd = self.prepare_shared_dir(&path)?;
+        }
+
         let mut entries = BTreeMap::new();
         if let Some(base) = self.inner.list(&path) {
             let base = match base {
@@ -446,13 +832,33 @@ impl MountSource for ReadOnlyOverlayLayer {
                 }
             }
         }
-        if let Some(rd) = self.host_entries(&path) {
+        if let Some(names) = sealed_children {
+            let index = self.sealed_host.as_ref().expect("sealed host index");
+            let mut parent_host: Option<PathBuf> = None;
+            for name in names {
+                let full = join(&path, name);
+                if !self.is_deleted(&full) {
+                    if let Some(fi) = index.cached_info(&full) {
+                        entries.insert(name.clone(), fi.clone());
+                    } else {
+                        let parent =
+                            parent_host.get_or_insert_with(|| self.host_path_direct(&path));
+                        let child_host = parent.join(name);
+                        if let Ok(meta) = fs::symlink_metadata(&child_host) {
+                            entries
+                                .insert(name.clone(), self.host_info_at(&child_host, &meta, &full));
+                        }
+                    }
+                }
+            }
+        } else if let Some(rd) = host_dir_rd {
             for ent in rd.flatten() {
                 let name = ent.file_name().to_string_lossy().into_owned();
                 let full = join(&path, &name);
                 if !is_overlay_internal_path(&name) && !self.is_deleted(&full) {
-                    if let Some(fi) = self.host_info(&full) {
-                        entries.insert(name, fi);
+                    let child_host = ent.path();
+                    if let Ok(meta) = fs::symlink_metadata(&child_host) {
+                        entries.insert(name, self.host_info_at(&child_host, &meta, &full));
                     }
                 }
             }
@@ -468,10 +874,22 @@ impl MountSource for ReadOnlyOverlayLayer {
         if is_overlay_internal_path(path) {
             return None;
         }
-        let path = normpath(path);
-        if !self.can_list(&path) {
+        let path = normpath_cow(path);
+        if self.is_deleted(&path) {
             return None;
         }
+        let mut host_dir_rd = None;
+        let mut sealed_children: Option<&[String]> = None;
+        if let Some(index) = &self.sealed_host {
+            match index.dir_status(&path) {
+                SealedDirStatus::BlockedByNonDir => return None,
+                SealedDirStatus::HostDir(names) => sealed_children = Some(names),
+                SealedDirStatus::NotOnHost => {}
+            }
+        } else {
+            host_dir_rd = self.prepare_shared_dir(&path)?;
+        }
+
         let mut entries = BTreeMap::new();
         if let Some(base) = self.inner.list_dirents(&path) {
             for mut d in base {
@@ -485,7 +903,44 @@ impl MountSource for ReadOnlyOverlayLayer {
                 entries.insert(d.name.clone(), d);
             }
         }
-        if let Some(rd) = self.host_entries(&path) {
+        if let Some(names) = sealed_children {
+            let index = self.sealed_host.as_ref().expect("sealed host index");
+            let mut parent_host: Option<PathBuf> = None;
+            for name in names {
+                let full = join(&path, name);
+                if self.is_deleted(&full) {
+                    continue;
+                }
+                if let Some(fi) = index.cached_info(&full) {
+                    entries.insert(
+                        name.clone(),
+                        CheapDirent {
+                            name: name.clone(),
+                            mode: fi.mode,
+                            size: fi.size,
+                        },
+                    );
+                } else {
+                    let parent = parent_host.get_or_insert_with(|| self.host_path_direct(&path));
+                    if let Ok(meta) = fs::symlink_metadata(parent.join(name)) {
+                        entries.insert(
+                            name.clone(),
+                            CheapDirent {
+                                name: name.clone(),
+                                mode: self
+                                    .metadata
+                                    .get(&full)
+                                    .and_then(|m| m.mode)
+                                    .map_or(metadata_mode(&meta), |mode| {
+                                        (metadata_mode(&meta) & !0o7777) | (mode & 0o7777)
+                                    }),
+                                size: meta.len(),
+                            },
+                        );
+                    }
+                }
+            }
+        } else if let Some(rd) = host_dir_rd {
             for ent in rd.flatten() {
                 let name = ent.file_name().to_string_lossy().into_owned();
                 let full = join(&path, &name);
@@ -530,7 +985,7 @@ impl MountSource for ReadOnlyOverlayLayer {
         if is_overlay_internal_path(path) {
             return None;
         }
-        let path = normpath(path);
+        let path = normpath_cow(path);
         if path == "/" {
             let mut fi = create_root_file_info();
             self.apply_metadata(&path, &mut fi);
@@ -540,16 +995,32 @@ impl MountSource for ReadOnlyOverlayLayer {
         if self.is_deleted(&path) {
             return None;
         }
-        if let Err(e) = self.host_path(&path) {
-            if e.kind() != io::ErrorKind::NotFound {
-                return None;
+        if let Some(index) = &self.sealed_host {
+            match index.lookup_status(&path) {
+                SealedPathStatus::Present(Some(fi)) => return Some(fi.clone()),
+                SealedPathStatus::Present(None) => {
+                    let host = self.host_path_direct(&path);
+                    if let Ok(meta) = fs::symlink_metadata(&host) {
+                        return Some(self.host_info_at(&host, &meta, &path));
+                    }
+                }
+                SealedPathStatus::BlockedByNonDir => return None,
+                SealedPathStatus::Absent => {}
+            }
+        } else {
+            match self.host_path(&path) {
+                Ok(host) => {
+                    if let Ok(meta) = fs::symlink_metadata(&host) {
+                        return Some(self.host_info_at(&host, &meta, &path));
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => return None,
             }
         }
-        self.host_info(&path).or_else(|| {
-            self.inner.lookup(&path, file_version).map(|mut fi| {
-                self.tag_inner(&mut fi, &path);
-                fi
-            })
+        self.inner.lookup(&path, file_version).map(|mut fi| {
+            self.tag_inner(&mut fi, &path);
+            fi
         })
     }
 
@@ -578,12 +1049,24 @@ impl MountSource for ReadOnlyOverlayLayer {
     }
 
     fn supports_backing_extents(&self) -> bool {
-        self.inner.supports_backing_extents()
+        true
     }
 
     fn backing_extent(&self, fi: &FileInfo) -> Option<BackingExtent> {
-        if matches!(self.cookie(fi), Some(("host", _))) {
-            return None;
+        if let Some(("host", path)) = self.cookie(fi) {
+            if fi.mode & S_IFMT != S_IFREG || !fi.linkname.is_empty() {
+                return None;
+            }
+            let file = self.open_host(path).ok()?;
+            let meta = file.metadata().ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            return Some(BackingExtent {
+                file,
+                offset: 0,
+                len: meta.len(),
+            });
         }
         self.inner.backing_extent(&self.inner_info(fi))
     }
@@ -601,7 +1084,30 @@ impl MountSource for ReadOnlyOverlayLayer {
     }
 
     fn get_xattr(&self, fi: &FileInfo, key: &str) -> Option<Vec<u8>> {
-        self.attrs(fi).remove(key)
+        let Some((kind, path)) = self.cookie(fi) else {
+            return self.inner.get_xattr(fi, key);
+        };
+        if self.is_deleted(path) {
+            return None;
+        }
+        if let Some(rows) = self.xattrs.get(path) {
+            if let Some(val) = rows.get(key) {
+                return val.clone();
+            }
+            if rows.contains_key("") {
+                return None;
+            }
+        }
+        if kind == "host" {
+            if !key.starts_with("user.") {
+                return None;
+            }
+            return self
+                .inner
+                .lookup(path, 0)
+                .and_then(|bfi| self.inner.get_xattr(&bfi, key));
+        }
+        self.inner.get_xattr(&self.inner_info(fi), key)
     }
 }
 
@@ -616,18 +1122,21 @@ pub fn compose_stack(
     Ok(base)
 }
 
+/// Extract provenance from an already-resolved [`FileInfo`] without another `lookup`.
+pub(crate) fn serving_layer_from_info(fi: &FileInfo) -> LayerIndex {
+    fi.userdata
+        .iter()
+        .rev()
+        .filter_map(layer_tag)
+        .find(|(_, kind, _)| *kind != "inner")
+        .map_or(LayerIndex::Base, |(index, _, _)| LayerIndex::Lower(index))
+}
+
 /// Provenance for a path in the view returned by [`compose_stack`]. Metadata-only
 /// mentions count as this layer; an untouched entry retains its lower origin.
 pub fn serving_layer(source: &dyn MountSource, path: &str) -> Option<LayerIndex> {
     let fi = source.lookup(path, 0)?;
-    Some(
-        fi.userdata
-            .iter()
-            .rev()
-            .filter_map(layer_tag)
-            .find(|(_, kind, _)| *kind != "inner")
-            .map_or(LayerIndex::Base, |(index, _, _)| LayerIndex::Lower(index)),
-    )
+    Some(serving_layer_from_info(&fi))
 }
 
 fn layer_tag(data: &UserData) -> Option<(usize, &str, &str)> {
@@ -1471,5 +1980,75 @@ mod tests {
         let error = result.err().unwrap();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert!(error.to_string().contains(dir.path().to_str().unwrap()));
+    }
+
+    /// Regression: sealed layers index host entries at open time so untouched
+    /// base paths avoid host syscalls, symlink ancestors still block descendants,
+    /// `backing_extent` works for regular host entries (and forwards through `WriteOverlay`).
+    #[cfg(unix)]
+    #[test]
+    fn regression_sealed_layer_host_index_and_backing_extent() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer_dir = dir.path().join("sealed");
+        let top_dir = dir.path().join("top");
+        let base: Arc<dyn MountSource> = Arc::new(Base::new());
+        let writer = WriteOverlay::new_for_tests(base.clone(), &layer_dir).unwrap();
+        write(&writer, "/resident", 0, b"sealed-extent-payload");
+        writer.create_symlink("/sym", "resident").unwrap();
+        writer.mkdir("/sub", 0o755).unwrap();
+        write(&writer, "/sub/nested", 0, b"nested-bytes");
+        drop(writer);
+
+        let layer = Arc::new(
+            ReadOnlyOverlayLayer::new(base.clone(), &layer_dir, Immutability::Immutable).unwrap(),
+        );
+        assert!(layer.sealed_host.is_some());
+        assert!(layer.supports_backing_extents());
+
+        // Host regular file provides a BackingExtent with exact bytes.
+        let res_fi = layer.lookup("/resident", 0).unwrap();
+        let mut ext = layer
+            .backing_extent(&res_fi)
+            .expect("host regular file must supply backing_extent");
+        assert_eq!(ext.offset, 0);
+        assert_eq!(ext.len, b"sealed-extent-payload".len() as u64);
+        let mut buf = Vec::new();
+        ext.file.read_to_end(&mut buf).unwrap();
+        assert_eq!(buf, b"sealed-extent-payload");
+
+        // Symlink and directory do not provide backing extents, and symlink blocks descendants.
+        assert!(layer
+            .backing_extent(&layer.lookup("/sym", 0).unwrap())
+            .is_none());
+        assert!(layer
+            .backing_extent(&layer.lookup("/sub", 0).unwrap())
+            .is_none());
+        assert!(layer.lookup("/sym/child", 0).is_none());
+        assert!(layer.list("/sym").is_none());
+        assert!(layer.list_dirents("/sym").is_none());
+
+        // Fast-path get_xattr for non-user keys and inherited base xattrs.
+        assert_eq!(layer.get_xattr(&res_fi, "security.capability"), None);
+        let chmod_fi = layer.lookup("/chmod", 0).unwrap();
+        assert_eq!(
+            layer.get_xattr(&chmod_fi, "user.keep"),
+            Some(b"inherited".to_vec())
+        );
+
+        // WriteOverlay forwards backing_extent to current_base() for non-overlay files,
+        // and returns None for files materialized in the writable top overlay.
+        let top = WriteOverlay::new_for_tests(layer.clone(), &top_dir).unwrap();
+        assert!(top.supports_backing_extents());
+        let inherited = top.lookup("/resident", 0).unwrap();
+        let mut top_ext = top
+            .backing_extent(&inherited)
+            .expect("WriteOverlay must forward backing_extent for non-overlay file");
+        let mut top_buf = Vec::new();
+        top_ext.file.read_to_end(&mut top_buf).unwrap();
+        assert_eq!(top_buf, b"sealed-extent-payload");
+
+        write(&top, "/top-only", 0, b"mutable");
+        let top_only = top.lookup("/top-only", 0).unwrap();
+        assert!(top.backing_extent(&top_only).is_none());
     }
 }

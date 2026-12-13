@@ -1240,7 +1240,7 @@
     {
       "configured_path": "ratarmount_compositing::write_overlay::open_admitted_file",
       "item": "<ratarmount_compositing::write_overlay::WriteOverlay>::create_file_inner",
-      "leaf_digest": "14fe72f91a98bf68fd3a27fc95dc4aa9020eb2951fc1955e82f05e08f747cb6c",
+      "leaf_digest": "2cc6b3e3d3ebc77a7d4f88057e9f4d75ec0131529ad5ded3a6f486fc61dc24d1",
       "lint": "clippy::disallowed_methods",
       "metadata": {
         "category": "overlay-content",
@@ -1422,7 +1422,7 @@
     {
       "configured_path": "ratarmount_core::db_inodes::open_admitted",
       "item": "<ratarmount_compositing::write_overlay::WriteOverlay>::open_overlay_fd_with_mode",
-      "leaf_digest": "477fac9a1482f18f38eba1eb5231e786f30edb01fcc81508810529084739ca44",
+      "leaf_digest": "7e01a89ad1406dce6e6620673d27c8a00dfa07afe88118440ec1809703568610",
       "lint": "clippy::disallowed_methods",
       "metadata": {
         "category": "payload-admitted-readers",
@@ -8185,35 +8185,6 @@
         "default"
       ],
       "reason": "internal-read:v1 {\"id\":\"IR-B0055-M01\",\"item\":\"ratarmount::overlay_pack::pack\",\"disposition\":\"output-owner\",\"mode_policy\":\"unchanged-from-e6ca64e\",\"category\":\"output-owner\",\"reason\":\"Preserve this reviewed output acquisition and its existing permissions.\",\"creation\":{\"policy\":\"unchanged-from-e6ca64e\",\"basis\":\"Retain the individually reviewed baseline creation and permission policy at this site.\"}}",
-      "resolved": "tempfile::file::tempfile",
-      "rule_reason": "inventory-op:tempfile"
-    },
-    {
-      "configured_path": "tempfile::tempfile",
-      "item": "ratarmount::overlay_pack::pack",
-      "leaf_digest": "ca0f7e5640d79ec91e4c254ff7b26921a40bd2913d7f4535e7400e473b8c407d",
-      "lint": "clippy::disallowed_methods",
-      "metadata": {
-        "category": "output-owner",
-        "creation": {
-          "basis": "Retain the individually reviewed baseline creation and permission policy at this site.",
-          "policy": "unchanged-from-e6ca64e"
-        },
-        "disposition": "output-owner",
-        "id": "IR-B0056-M01",
-        "item": "ratarmount::overlay_pack::pack",
-        "mode_policy": "unchanged-from-e6ca64e",
-        "reason": "Preserve this reviewed output acquisition and its existing permissions."
-      },
-      "multiplicity": 1,
-      "native_observed": true,
-      "profiles": [
-        "all-features",
-        "cli-nfsv4",
-        "cli-no-default",
-        "default"
-      ],
-      "reason": "internal-read:v1 {\"id\":\"IR-B0056-M01\",\"item\":\"ratarmount::overlay_pack::pack\",\"disposition\":\"output-owner\",\"mode_policy\":\"unchanged-from-e6ca64e\",\"category\":\"output-owner\",\"reason\":\"Preserve this reviewed output acquisition and its existing permissions.\",\"creation\":{\"policy\":\"unchanged-from-e6ca64e\",\"basis\":\"Retain the individually reviewed baseline creation and permission policy at this site.\"}}",
       "resolved": "tempfile::file::tempfile",
       "rule_reason": "inventory-op:tempfile"
     },

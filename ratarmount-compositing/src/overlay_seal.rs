@@ -13,7 +13,9 @@ use rusqlite::{params, OpenFlags};
 use rustix::fs::{self as host, AtFlags, Dir, Mode, OFlags};
 
 use crate::overlay_changes::{self as changes, ChangeOptions};
-use crate::{Immutability, OverlayError, OverlayMeta, ReadOnlyOverlayLayer, HIDDEN_DB};
+#[cfg(test)]
+use crate::ReadOnlyOverlayLayer;
+use crate::{Immutability, OverlayError, OverlayMeta, HIDDEN_DB};
 
 pub(crate) const SENTINEL: &str = ".ratarmount-sealed";
 const SEAL_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS seal_rows (path TEXT PRIMARY KEY, row_hash TEXT NOT NULL);
@@ -357,17 +359,22 @@ fn connection_required(
     Ok(conn)
 }
 
-// The directory FDs and no-follow opens keep chmod confined to the tree, even
-// for dangling links or links to a directory outside it. No symlink is chmodded.
+#[cfg(test)]
 fn walk_modes(fd: &OwnedFd, parent: &str, modes: &mut BTreeMap<String, u32>) -> io::Result<()> {
     let mut hosts = BTreeMap::new();
     changes::walk_host_entries(fd, parent, &mut hosts)?;
+    modes.extend(modes_from_hosts(&hosts));
+    Ok(())
+}
+
+fn modes_from_hosts(hosts: &BTreeMap<String, host::Stat>) -> BTreeMap<String, u32> {
+    let mut modes = BTreeMap::new();
     for (path, stat) in hosts {
         // mode_t is u16 on macOS, u32 on Linux.
         #[allow(clippy::unnecessary_cast)]
-        modes.insert(path, stat.st_mode as u32);
+        modes.insert(path.clone(), stat.st_mode as u32);
     }
-    Ok(())
+    modes
 }
 
 fn chmod_tree(fd: &OwnedFd, writable: bool) -> io::Result<()> {
@@ -488,33 +495,25 @@ fn options() -> ChangeOptions {
 /// `verify` computes it (immutable view): what the seal recorded, when
 /// `lower_view` is the base it was sealed on.
 pub fn current_layer_digest(dir: &Path, lower_view: Arc<dyn MountSource>) -> io::Result<String> {
-    Ok(digest_rows(dir, lower_view, true)?.0)
+    Ok(digest_rows(dir, lower_view, true, None)?.0)
 }
 
 fn digest_rows(
     dir: &Path,
     lower: Arc<dyn MountSource>,
     immutable: bool,
+    prewalked_hosts: Option<Vec<(String, bool)>>,
 ) -> io::Result<(String, BTreeMap<String, String>, Pins)> {
-    let paths = changes::mentioned_paths_with_immutability(
-        dir,
-        if immutable {
-            Immutability::Immutable
-        } else {
-            Immutability::Shared
-        },
-    )?;
-    let top = Arc::new(ReadOnlyOverlayLayer::new(
-        lower.clone(),
-        dir,
-        if immutable {
-            Immutability::Immutable
-        } else {
-            Immutability::Shared
-        },
-    )?);
+    let imm = if immutable {
+        Immutability::Immutable
+    } else {
+        Immutability::Shared
+    };
+    let (paths, top) =
+        changes::mentioned_paths_with_immutability(dir, imm, Some(lower.clone()), prewalked_hosts)?;
+    let top: Arc<dyn MountSource> = Arc::new(top.expect("overlay layer"));
     let opts = options();
-    let changes = changes::compare_paths(paths, top, Some(lower), &opts)?;
+    let changes = changes::compare_paths_inner(paths, top, Some(lower), &opts, true)?;
     let digest = changes::canonical_hash(&changes, &opts)?;
     let rows = changes
         .iter()
@@ -720,23 +719,17 @@ fn seal_impl_locked(
     // Readers can still take snapshots for canonical hashing. Competing writers,
     // including mounts in exclusive locking mode, cannot enter this interval.
     conn.execute_batch("BEGIN IMMEDIATE").map_err(sql_error)?;
-    if OverlayMeta::from_opened(&conn)
-        .map_err(overlay_error)?
-        .is_some_and(|m| m.layer_sealed())
-    {
+    let mut tx_meta = OverlayMeta::from_opened(&conn).map_err(overlay_error)?;
+    if tx_meta.as_ref().is_some_and(|m| m.layer_sealed()) {
         return Err(io::Error::other("overlay was sealed while starting; retry"));
     }
     // #328: re-checked under the writer reservation. A marker of this boot (a
     // killed relaxed mount) is safe and must not be sealed into the layer:
     // after a reboot it would read as unclean and nothing could clear it.
-    crate::relaxed_durability::refuse_unclean(
-        OverlayMeta::from_opened(&conn)
-            .map_err(overlay_error)?
-            .as_ref(),
-    )
-    .map_err(overlay_error)?;
+    crate::relaxed_durability::refuse_unclean(tx_meta.as_ref()).map_err(overlay_error)?;
     crate::relaxed_durability::clear_marker(&conn).map_err(overlay_error)?;
-    let report = crate::overlay_fsck::check_connection(&conn, &root, false, false)?;
+    let (report, hosts) =
+        crate::overlay_fsck::check_connection_with_hosts(&conn, &root, false, false)?;
     if report.import_incomplete > 0 {
         return Err(io::Error::other(
             "overlay import did not finish (import_in_progress is set); \
@@ -749,80 +742,89 @@ fn seal_impl_locked(
             report.errors()
         )));
     }
-    if let (Some((_, path)), Some(guard), Some(meta)) = (
-        archive,
-        archive_guard.as_ref(),
-        OverlayMeta::from_opened(&conn).map_err(overlay_error)?,
-    ) {
-        if let Some(stamp) = check_archive_baseline(&meta, path, guard)? {
+    if let (Some((_, path)), Some(guard), Some(meta)) =
+        (archive, archive_guard.as_ref(), tx_meta.as_ref())
+    {
+        if let Some(stamp) = check_archive_baseline(meta, path, guard)? {
+            let size_str = stamp.size.to_string();
+            let mtime_str = stamp.mtime_ns.to_string();
             OverlayMeta::set_many(
                 &conn,
-                &[
-                    ("base_size", &stamp.size.to_string()),
-                    ("base_mtime_ns", &stamp.mtime_ns.to_string()),
-                ],
+                &[("base_size", &size_str), ("base_mtime_ns", &mtime_str)],
             )
             .map_err(overlay_error)?;
+            tx_meta = Some(meta.with_rows(&BTreeMap::from([
+                ("base_size".to_string(), size_str),
+                ("base_mtime_ns".to_string(), mtime_str),
+            ])));
         }
     }
-    let mut modes = BTreeMap::new();
-    walk_modes(&root, "", &mut modes)?;
-    let (layer_digest, rows, pins) = digest_rows(dir, lower_view, false)?;
+    let modes = modes_from_hosts(&hosts);
+    let prewalked: Vec<(String, bool)> = hosts
+        .into_iter()
+        .map(|(path, stat)| (path, stat.st_mode & libc::S_IFMT == libc::S_IFDIR))
+        .collect();
+    let (layer_digest, rows, pins) = digest_rows(dir, lower_view, false, Some(prewalked))?;
     if let Some(base) = identity {
         // The caller's gate already accepted (or forced) this base. A released
         // overlay recorded no kind: the seal writes it now (no digest). An
         // accepted move to another place (a local copy of a remote archive)
         // is recorded too, so the sealed layer names the base it was sealed on.
-        let meta = OverlayMeta::from_opened(&conn).map_err(overlay_error)?;
         if !matches!(
-            crate::overlay_gate::Recorded::from_meta(meta.as_ref()),
+            crate::overlay_gate::Recorded::from_meta(tx_meta.as_ref()),
             crate::overlay_gate::Recorded::Nothing | crate::overlay_gate::Recorded::Unknown
         ) {
-            crate::overlay_gate::write_accepted_identity(&conn, meta.as_ref(), base)
+            crate::overlay_gate::write_accepted_identity(&conn, tx_meta.as_ref(), base)
                 .map_err(overlay_error)?;
+            tx_meta = OverlayMeta::from_opened(&conn).map_err(overlay_error)?;
         }
     }
     let sealed_at = chrono::Utc::now().to_rfc3339();
     conn.execute_batch(SEAL_SCHEMA).map_err(sql_error)?;
-    for (path, mode) in &modes {
-        conn.execute(
-            "INSERT INTO overlay_metadata(path,mode) VALUES (?1,?2)
-            ON CONFLICT(path) DO UPDATE SET mode=COALESCE(overlay_metadata.mode,excluded.mode)",
-            params![format!("/{path}"), mode & 0o7777],
-        )
-        .map_err(sql_error)?;
+    {
+        let mut stmt = conn
+            .prepare(
+                "INSERT INTO overlay_metadata(path,mode) VALUES (?1,?2)
+                 ON CONFLICT(path) DO UPDATE SET mode=COALESCE(overlay_metadata.mode,excluded.mode)",
+            )
+            .map_err(sql_error)?;
+        for (path, mode) in &modes {
+            stmt.execute(params![format!("/{path}"), mode & 0o7777])
+                .map_err(sql_error)?;
+        }
     }
     conn.execute("DELETE FROM seal_rows", [])
         .map_err(sql_error)?;
-    for (path, hash) in rows {
-        conn.execute(
-            "INSERT INTO seal_rows(path,row_hash) VALUES (?1,?2)",
-            params![path, hash],
-        )
-        .map_err(sql_error)?;
+    {
+        let mut stmt = conn
+            .prepare("INSERT INTO seal_rows(path,row_hash) VALUES (?1,?2)")
+            .map_err(sql_error)?;
+        for (path, hash) in rows {
+            stmt.execute(params![path, hash]).map_err(sql_error)?;
+        }
     }
     // Pins (#341) are decided by the rows written above: the base this seal
     // was gated (or forced) against, never by the caller's token.
-    if OverlayMeta::from_opened(&conn)
-        .map_err(overlay_error)?
-        .as_ref()
-        .is_some_and(pins_preimages)
-    {
+    if tx_meta.as_ref().is_some_and(pins_preimages) {
         conn.execute_batch(PREIMAGE_SCHEMA).map_err(sql_error)?;
         conn.execute("DELETE FROM seal_preimages", [])
             .map_err(sql_error)?;
-        for (path, pin) in &pins {
-            conn.execute(
-                "INSERT INTO seal_preimages(path,kind,mode,size,hash) VALUES (?1,?2,?3,?4,?5)",
-                params![
+        {
+            let mut stmt = conn
+                .prepare(
+                    "INSERT INTO seal_preimages(path,kind,mode,size,hash) VALUES (?1,?2,?3,?4,?5)",
+                )
+                .map_err(sql_error)?;
+            for (path, pin) in &pins {
+                stmt.execute(params![
                     path,
                     pin.kind,
                     pin.mode,
                     i64::try_from(pin.size).map_err(io::Error::other)?,
                     pin.hash
-                ],
-            )
-            .map_err(sql_error)?;
+                ])
+                .map_err(sql_error)?;
+            }
         }
         OverlayMeta::set(
             &conn,
@@ -835,8 +837,8 @@ fn seal_impl_locked(
             .map_err(sql_error)?;
         OverlayMeta::remove(&conn, PREIMAGE_DIGEST_KEY).map_err(overlay_error)?;
     }
-    if OverlayMeta::from_opened(&conn)
-        .map_err(overlay_error)?
+    if tx_meta
+        .as_ref()
         .is_none_or(|m| m.format_version().ok().flatten().is_none())
     {
         OverlayMeta::set(&conn, "format_version", "1").map_err(overlay_error)?;
@@ -1068,7 +1070,7 @@ pub fn verify(dir: &Path, lower_view: Arc<dyn MountSource>) -> io::Result<Verify
         .collect::<rusqlite::Result<BTreeMap<_, _>>>()
         .map_err(sql_error)?;
     let pinned = recorded_pins(&conn, &meta)?;
-    let (computed, current, now_pins) = digest_rows(dir, lower_view, true)?;
+    let (computed, current, now_pins) = digest_rows(dir, lower_view, true, None)?;
     let paths: BTreeSet<_> = rows.keys().chain(current.keys()).collect();
     let mismatched: Vec<_> = paths
         .into_iter()

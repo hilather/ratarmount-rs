@@ -292,6 +292,15 @@ pub(crate) fn check_connection(
     repair: bool,
     sealed: bool,
 ) -> io::Result<FsckReport> {
+    Ok(check_connection_with_hosts(conn, root, repair, sealed)?.0)
+}
+
+pub(crate) fn check_connection_with_hosts(
+    conn: &Connection,
+    root: &OwnedFd,
+    repair: bool,
+    sealed: bool,
+) -> io::Result<(FsckReport, BTreeMap<String, Stat>)> {
     let has_metadata: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='overlay_metadata')", [], |r| r.get(0),
     ).map_err(io::Error::other)?;
@@ -429,7 +438,7 @@ pub(crate) fn check_connection(
         )
         .map_err(overlay_error)?;
     }
-    Ok(report)
+    Ok((report, hosts))
 }
 
 #[cfg(test)]

@@ -25,8 +25,8 @@ use ratarmount_compress::{
 };
 use ratarmount_core::{
     create_root_file_info, metadata_gid, metadata_mode, metadata_mtime_secs, metadata_uid,
-    normpath, CheapDirent, CheapSearchHit, FileInfo, ListModeResult, ListResult, MountSource,
-    OpenOptions, UserData,
+    normpath, normpath_cow, BackingExtent, CheapDirent, CheapSearchHit, FileInfo, ListModeResult,
+    ListResult, MountSource, OpenOptions, UserData,
 };
 use ratarmount_formats_tar::{
     find_last_tar_eof, rewrite_tar_suffix, window_has_member_boundary, RewriteTarSuffix,
@@ -95,7 +95,7 @@ pub fn is_overlay_internal_path(path: &str) -> bool {
 /// normalized path (`./`, `//`, `..` collapsed): the folder itself and
 /// everything under it, at the mount root only.
 pub fn is_control_reserved_path(path: &str) -> bool {
-    let n = normpath(path);
+    let n = normpath_cow(path);
     n == "/.ratarmount-control" || n.starts_with("/.ratarmount-control/")
 }
 
@@ -707,10 +707,17 @@ enum PendingFilesOp {
         to: String,
         mode: u32,
         hides_from: bool,
+        /// True when the lower view has xattrs at `to` (needs a `('', NULL)` reset row).
+        reset_to_xattrs: bool,
         xattrs: BTreeMap<String, Vec<u8>>,
     },
     /// Host unlink or rmdir finished.
-    Deleted { path: String, hides_base: bool },
+    Deleted {
+        path: String,
+        hides_base: bool,
+        /// True when the lower view has xattrs at `path` (needs a `('', NULL)` reset row).
+        reset_xattrs: bool,
+    },
     /// Host create finished (file, directory, or symlink).
     Present { path: String, mode: u32 },
     /// Open cleared `deleted` without inserting a row.
@@ -799,6 +806,12 @@ pub enum OverlayMutation {
 /// Initialize usage from the overlay folder before installing a policy on an
 /// existing overlay. External host writes are outside this interface.
 pub trait OverlayPolicy: Send + Sync {
+    /// Whether `write_at` requires size/append inspection (`fstat` / `F_GETFL`),
+    /// `check_write`, `bytes_changed`, and holding `policy_gate` across `pwrite`.
+    /// Read-only glob rules return `false`; quota/accounting policies return `true`.
+    fn needs_write_accounting(&self) -> bool {
+        true
+    }
     fn check_mutation(&self, op: OverlayMutation, paths: &[&str]) -> io::Result<()>;
     /// Authorize removing the directory `path`. `exists_in_lower` says whether
     /// the composed lower view (base plus any `--lower` layers) has `path`;
@@ -808,6 +821,20 @@ pub trait OverlayPolicy: Send + Sync {
         self.check_mutation(OverlayMutation::Rmdir, &[path])
     }
     fn check_write(&self, path: &str, offset: u64, len: u64, current_size: u64) -> io::Result<()>;
+    /// Extent check immediately after `check_mutation` has already authorized `path`.
+    /// Policies without write accounting skip re-running path rules here.
+    fn check_write_after_mutation(
+        &self,
+        path: &str,
+        offset: u64,
+        len: u64,
+        current_size: u64,
+    ) -> io::Result<()> {
+        if !self.needs_write_accounting() {
+            return Ok(());
+        }
+        self.check_write(path, offset, len, current_size)
+    }
     fn bytes_changed(&self, _path: &str, _added: u64, _removed: u64) {}
     fn file_created(&self, _path: &str) {}
     fn file_removed(&self, _path: &str) {}
@@ -865,6 +892,61 @@ impl Drop for CowReservation<'_> {
     }
 }
 
+/// In-memory mirror of `deleted = 1` rows, indexed both by full mount path
+/// (O(1) lookup) and by parent folder (O(children) directory listings).
+#[derive(Default)]
+struct TombstoneIndex {
+    paths: HashSet<String>,
+    by_parent: HashMap<String, HashSet<String>>,
+}
+
+impl TombstoneIndex {
+    fn from_paths(paths: HashSet<String>) -> Self {
+        let mut by_parent: HashMap<String, HashSet<String>> = HashMap::new();
+        for full in &paths {
+            by_parent
+                .entry(tombstone_parent(full).to_string())
+                .or_default()
+                .insert(tombstone_name(full).to_string());
+        }
+        Self { paths, by_parent }
+    }
+
+    fn contains(&self, norm_path: &str) -> bool {
+        self.paths.contains(norm_path)
+    }
+
+    fn insert(&mut self, norm_path: String) {
+        if self.paths.insert(norm_path.clone()) {
+            let parent = tombstone_parent(&norm_path).to_string();
+            let name = tombstone_name(&norm_path).to_string();
+            self.by_parent.entry(parent).or_default().insert(name);
+        }
+    }
+
+    fn remove(&mut self, norm_path: &str) {
+        if self.paths.remove(norm_path) {
+            let parent = tombstone_parent(norm_path);
+            let name = tombstone_name(norm_path);
+            if let Some(children) = self.by_parent.get_mut(parent) {
+                children.remove(name);
+                if children.is_empty() {
+                    self.by_parent.remove(parent);
+                }
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.paths.clear();
+        self.by_parent.clear();
+    }
+
+    fn children_in(&self, folder: &str) -> Option<&HashSet<String>> {
+        self.by_parent.get(folder)
+    }
+}
+
 /// Union of a read-only base with a writable overlay folder + deletion DB.
 pub struct WriteOverlay {
     policy: Option<Arc<dyn OverlayPolicy>>,
@@ -903,11 +985,20 @@ pub struct WriteOverlay {
     /// The database inode stays registered as open while the mount lives
     /// (R10-C). After `db`: dropped once the connection is closed.
     _db_registration: Option<ratarmount_core::db_inodes::DbInodeRegistration>,
-    /// Mount paths with `deleted = 1` (for example `/dir/file`).
+    /// Mount paths with `deleted = 1` (for example `/dir/file`), indexed by
+    /// parent folder for O(1) lookup and O(dir tombstones) listing.
     ///
-    /// `is_deleted` checks this set. The `files` table remains the durable
+    /// `is_deleted` checks this index. The `files` table remains the durable
     /// copy; every insert or clear of a tombstone updates both.
-    tombstones: Mutex<HashSet<String>>,
+    tombstones: RwLock<TombstoneIndex>,
+    /// In-memory mirror of `overlay_metadata` (exclusive DB ownership allows
+    /// zero-SQLite lookups/listings; every mutator updates both DB and cache).
+    /// Lock order: `pending_rows` -> `db` -> `tombstones` / `overlay_metadata` / `xattrs_cache`.
+    overlay_metadata: RwLock<HashMap<String, OverlayMetadata>>,
+    /// In-memory mirror of `xattrs` rows (`path -> (name -> Option<value>)`).
+    /// Includes the `"" -> None` reset sentinel when present. Updated alongside
+    /// every mutator and queued rename/delete so reads never lock `db`.
+    xattrs_cache: RwLock<XattrCacheMap>,
     /// `files` rows saved after the host change when the transaction still
     /// failed. Replayed at the start of the next `files` write, on drop, and
     /// before a commit plan is built. Live, interval, and on-exit commits
@@ -1102,11 +1193,23 @@ impl WriteOverlay {
     /// ownership and the write-open pin until their normal release path.
     #[cfg(unix)]
     pub fn write_at(&self, file: &File, path: &str, offset: u64, buf: &[u8]) -> io::Result<usize> {
-        let _gate = self
-            .policy
-            .as_ref()
-            .map(|_| self.commit_gate.read().expect("overlay commit gate"));
-        let _policy = self.policy_lock();
+        use std::os::unix::fs::FileExt;
+        if let Some(policy) = &self.policy {
+            if !policy.needs_write_accounting() {
+                if is_overlay_internal_path(path) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "overlay internal path",
+                    ));
+                }
+                let _gate = self.commit_gate.read().expect("overlay commit gate");
+                self.check_mutation(OverlayMutation::Write, &[path])?;
+                return file.write_at(buf, offset);
+            }
+            let _gate = self.commit_gate.read().expect("overlay commit gate");
+            let _policy = self.policy_lock();
+            return self.write_at_inner(file, path, offset, buf);
+        }
         self.write_at_inner(file, path, offset, buf)
     }
 
@@ -1126,6 +1229,7 @@ impl WriteOverlay {
             ));
         }
         self.check_mutation(OverlayMutation::Write, &[path])?;
+        let norm = normpath_cow(path);
         let before = if let Some(policy) = &self.policy {
             use std::os::fd::AsRawFd;
             let meta = file.metadata()?;
@@ -1143,8 +1247,8 @@ impl WriteOverlay {
             } else {
                 offset
             };
-            policy.check_write(
-                &normpath(path),
+            policy.check_write_after_mutation(
+                &norm,
                 effective_offset,
                 buf.len() as u64,
                 meta.len(),
@@ -1163,9 +1267,9 @@ impl WriteOverlay {
                     .saturating_sub(before.len())
             };
             if before.nlink() == 0 {
-                self.account_orphan(&before, path, added, 0);
+                self.account_orphan(&before, &norm, added, 0);
             } else if added != 0 {
-                policy.bytes_changed(&normpath(path), added, 0);
+                policy.bytes_changed(&norm, added, 0);
             }
         }
         Ok(written)
@@ -1219,10 +1323,15 @@ impl WriteOverlay {
             ));
         }
         self.check_mutation(OverlayMutation::Truncate, &[path])?;
+        let norm = normpath_cow(path);
         let before = if let Some(policy) = &self.policy {
-            let meta = file.metadata()?;
-            policy.check_write(&normpath(path), size, 0, meta.len())?;
-            Some(meta)
+            if policy.needs_write_accounting() {
+                let meta = file.metadata()?;
+                policy.check_write_after_mutation(&norm, size, 0, meta.len())?;
+                Some(meta)
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -1234,7 +1343,7 @@ impl WriteOverlay {
                 if before.nlink() == 0 {
                     self.account_orphan(
                         &before,
-                        path,
+                        &norm,
                         size.saturating_sub(before.len()),
                         before.len().saturating_sub(size),
                     );
@@ -1242,7 +1351,7 @@ impl WriteOverlay {
                 }
             }
             policy.bytes_changed(
-                &normpath(path),
+                &norm,
                 size.saturating_sub(before.len()),
                 before.len().saturating_sub(size),
             );
@@ -1436,14 +1545,22 @@ impl WriteOverlay {
                 }
             }
         }
-        let opened = (|| -> Result<HashSet<String>> {
+        type LoadedState = (
+            HashSet<String>,
+            HashMap<String, OverlayMetadata>,
+            HashMap<String, BTreeMap<String, Option<Vec<u8>>>>,
+        );
+        let opened = (|| -> Result<LoadedState> {
             #[cfg(test)]
             if let Some(hook) = FAIL_SCHEMA_STEP.with(|seam| seam.borrow_mut().take()) {
                 hook();
                 return Err(OverlayError::Msg("test: schema step failed".into()));
             }
-            conn.execute_batch("PRAGMA LOCKING_MODE = EXCLUSIVE;")?;
-            let transaction = conn.transaction()?;
+            conn.execute_batch(
+                "PRAGMA LOCKING_MODE = EXCLUSIVE; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16000;",
+            )?;
+            let transaction =
+                conn.transaction_with_behavior(rusqlite::TransactionBehavior::Exclusive)?;
             transaction.execute_batch(SCHEMA)?;
             if crate::OverlayMeta::from_connection(&transaction)?
                 .as_ref()
@@ -1475,12 +1592,16 @@ impl WriteOverlay {
                 exclude_plan.as_ref(),
                 identity,
             )?;
+            #[cfg(test)]
+            CACHE_LOAD_COUNT.with(|c| c.set(c.get() + 1));
             let tombstones = tombstone_set_from_conn(&transaction)?;
+            let overlay_metadata = overlay_metadata_from_conn(&transaction)?;
+            let xattrs_cache = xattrs_cache_from_conn(&transaction)?;
             transaction.commit()?;
-            Ok(tombstones)
+            Ok((tombstones, overlay_metadata, xattrs_cache))
         })();
-        let mut tombstones = match opened {
-            Ok(t) => t,
+        let (mut tombstones, overlay_metadata, xattrs_cache) = match opened {
+            Ok(loaded) => loaded,
             Err(e) => {
                 // A folder that never opened successfully must not stay marked
                 // (it would then be refused as "used").
@@ -1571,7 +1692,9 @@ impl WriteOverlay {
             db: Mutex::new(conn),
             db_id,
             _db_registration: db_registration,
-            tombstones: Mutex::new(tombstones),
+            tombstones: RwLock::new(TombstoneIndex::from_paths(tombstones)),
+            overlay_metadata: RwLock::new(overlay_metadata),
+            xattrs_cache: RwLock::new(xattrs_cache),
             pending_rows: Mutex::new(Vec::new()),
             commit_gate: RwLock::new(()),
             interval_disabled: AtomicBool::new(false),
@@ -1751,7 +1874,7 @@ impl WriteOverlay {
     }
 
     fn realpath(&self, path: &str) -> PathBuf {
-        let path = normpath(path);
+        let path = normpath_cow(path);
         if path == "/" {
             return self.root.clone();
         }
@@ -1768,43 +1891,49 @@ impl WriteOverlay {
     }
 
     fn split(path: &str) -> (String, String) {
-        let path = normpath(path);
+        let path = normpath_cow(path);
         if path == "/" {
             return (String::new(), String::new());
         }
         match path.rsplit_once('/') {
             Some(("", name)) => (String::new(), name.to_string()),
             Some((dir, name)) => (dir.to_string(), name.to_string()),
-            None => (String::new(), path),
+            None => (String::new(), path.into_owned()),
         }
     }
 
-    pub fn is_deleted(&self, path: &str) -> bool {
-        let path = normpath(path);
-        if path == "/" {
+    fn is_deleted_norm(&self, norm_path: &str) -> bool {
+        if norm_path == "/" {
             return false;
         }
         self.tombstones
-            .lock()
+            .read()
             .expect("overlay tombstones")
-            .contains(&path)
+            .contains(norm_path)
     }
 
-    pub fn list_deleted(&self, path: &str) -> Vec<String> {
-        let path = normpath(path);
-        let folder = path.trim_end_matches('/');
-        let folder = if folder.is_empty() || folder == "/" {
+    pub fn is_deleted(&self, path: &str) -> bool {
+        let path = normpath_cow(path);
+        self.is_deleted_norm(&path)
+    }
+
+    fn dir_tombstone_folder(norm_path: &str) -> &str {
+        let folder = norm_path.trim_end_matches('/');
+        if folder.is_empty() || folder == "/" {
             ""
         } else {
             folder
-        };
+        }
+    }
+
+    pub fn list_deleted(&self, path: &str) -> Vec<String> {
+        let path = normpath_cow(path);
+        let folder = Self::dir_tombstone_folder(&path);
         let mut out = Vec::new();
         {
-            let set = self.tombstones.lock().expect("overlay tombstones");
-            for full in set.iter() {
-                if tombstone_parent(full) == folder {
-                    out.push(tombstone_name(full).to_string());
-                }
+            let index = self.tombstones.read().expect("overlay tombstones");
+            if let Some(children) = index.children_in(folder) {
+                out.extend(children.iter().cloned());
             }
         }
         // Hide overlay DB and SQLite sidecars
@@ -1815,50 +1944,153 @@ impl WriteOverlay {
         out
     }
 
+    #[cfg(test)]
     fn tombstone_remember(&self, path: &str) {
         self.tombstones
-            .lock()
+            .write()
             .expect("overlay tombstones")
             .insert(normpath(path));
     }
 
-    fn tombstone_forget(&self, path: &str) {
-        self.tombstones
-            .lock()
-            .expect("overlay tombstones")
-            .remove(&normpath(path));
-    }
-
     fn tombstone_forget_many(&self, paths: &[String]) {
-        let mut set = self.tombstones.lock().expect("overlay tombstones");
+        let mut index = self.tombstones.write().expect("overlay tombstones");
         for path in paths {
-            set.remove(&normpath(path));
+            let norm = normpath_cow(path);
+            index.remove(&norm);
         }
     }
 
     fn tombstone_clear(&self) {
-        self.tombstones.lock().expect("overlay tombstones").clear();
+        self.tombstones.write().expect("overlay tombstones").clear();
+    }
+
+    fn clear_all_caches(&self) {
+        self.tombstone_clear();
+        self.overlay_metadata
+            .write()
+            .expect("overlay metadata cache")
+            .clear();
+        self.xattrs_cache
+            .write()
+            .expect("overlay xattrs cache")
+            .clear();
+    }
+
+    /// Apply one `PendingFilesOp` to the in-memory tombstone, metadata, and
+    /// xattr caches. Caller MUST hold `pending_rows` and `db` so memory and
+    /// SQLite observe the exact same commit order across concurrent threads.
+    fn apply_files_op_to_caches(&self, op: &PendingFilesOp) {
+        match op {
+            PendingFilesOp::Deleted {
+                path,
+                hides_base,
+                reset_xattrs,
+            } => {
+                let norm = normpath_cow(path);
+                {
+                    let mut index = self.tombstones.write().expect("overlay tombstones");
+                    if *hides_base {
+                        index.insert(norm.as_ref().to_owned());
+                    } else {
+                        index.remove(norm.as_ref());
+                    }
+                }
+                self.overlay_metadata
+                    .write()
+                    .expect("overlay metadata cache")
+                    .remove(norm.as_ref());
+                {
+                    let mut xattrs = self.xattrs_cache.write().expect("overlay xattrs cache");
+                    let had_xattrs = xattrs.remove(norm.as_ref()).is_some();
+                    if *reset_xattrs || had_xattrs {
+                        let mut reset = BTreeMap::new();
+                        reset.insert(String::new(), None);
+                        xattrs.insert(norm.into_owned(), reset);
+                    }
+                }
+            }
+            PendingFilesOp::Present { path, .. } => {
+                let norm = normpath_cow(path);
+                self.tombstones
+                    .write()
+                    .expect("overlay tombstones")
+                    .remove(norm.as_ref());
+                self.overlay_metadata
+                    .write()
+                    .expect("overlay metadata cache")
+                    .remove(norm.as_ref());
+            }
+            PendingFilesOp::ClearDeleted { path } => {
+                let norm = normpath_cow(path);
+                self.tombstones
+                    .write()
+                    .expect("overlay tombstones")
+                    .remove(norm.as_ref());
+            }
+            PendingFilesOp::Rename {
+                from,
+                to,
+                hides_from,
+                reset_to_xattrs,
+                xattrs,
+                ..
+            } => {
+                let from = normpath_cow(from);
+                let to = normpath_cow(to);
+                {
+                    let mut index = self.tombstones.write().expect("overlay tombstones");
+                    index.remove(to.as_ref());
+                    if *hides_from {
+                        index.insert(from.as_ref().to_owned());
+                    } else {
+                        index.remove(from.as_ref());
+                    }
+                }
+                {
+                    let mut meta = self
+                        .overlay_metadata
+                        .write()
+                        .expect("overlay metadata cache");
+                    let moved = meta.remove(from.as_ref());
+                    if let Some(attrs) = moved {
+                        meta.insert(to.as_ref().to_owned(), attrs);
+                    } else {
+                        meta.remove(to.as_ref());
+                    }
+                }
+                {
+                    let mut cache = self.xattrs_cache.write().expect("overlay xattrs cache");
+                    cache.remove(from.as_ref());
+                    let to_had_xattrs = cache.remove(to.as_ref()).is_some();
+                    if *reset_to_xattrs || to_had_xattrs || !xattrs.is_empty() {
+                        let mut map = BTreeMap::new();
+                        map.insert(String::new(), None);
+                        for (k, v) in xattrs {
+                            map.insert(k.clone(), Some(v.clone()));
+                        }
+                        cache.insert(to.into_owned(), map);
+                    }
+                }
+            }
+        }
     }
 
     fn mark_deleted(&self, path: &str) -> Result<()> {
-        let hides_base = self.current_base().exists(path);
         let path = normpath(path);
+        let hides_base = self.current_base().exists(&path);
+        let reset_xattrs = hides_base && !self.base_xattrs(&path).is_empty();
         // The host entry is already gone. Queue instead of returning an error
         // when older rows are still unsaved or this write fails. A name the
         // lower view lacks needs no tombstone: with no rows of its own there
         // is nothing to write (#328, see `persist_files_op_unless_redundant`).
         self.persist_files_op_unless_redundant(
             PendingFilesOp::Deleted {
-                path: path.clone(),
+                path,
                 hides_base,
+                reset_xattrs,
             },
             !hides_base,
         )?;
-        if hides_base {
-            self.tombstone_remember(&path);
-        } else {
-            self.tombstone_forget(&path);
-        }
         Ok(())
     }
 
@@ -1870,13 +2102,9 @@ impl WriteOverlay {
         let overlay_only = mode & ratarmount_core::S_IFMT == ratarmount_core::S_IFREG
             && !self.current_base().exists(&path);
         self.persist_files_op_unless_redundant(
-            PendingFilesOp::Present {
-                path: path.clone(),
-                mode,
-            },
+            PendingFilesOp::Present { path, mode },
             overlay_only,
         )?;
-        self.tombstone_forget(&path);
         Ok(())
     }
 
@@ -1955,11 +2183,21 @@ impl WriteOverlay {
             let real = self.realpath(dir);
             self.ensure_under_root(&real)?;
             if mode & 0o700 != 0o700 {
-                self.db.lock().expect("overlay db").execute(
+                let norm = normpath_cow(dir);
+                let db = self.db.lock().expect("overlay db");
+                db.prepare_cached(
                     "INSERT INTO overlay_metadata(path,mode) VALUES (?1,?2)
                      ON CONFLICT(path) DO UPDATE SET mode=COALESCE(overlay_metadata.mode,excluded.mode)",
-                    params![dir, mode],
-                )?;
+                )?
+                .execute(params![norm.as_ref(), mode])?;
+                let mut cache = self
+                    .overlay_metadata
+                    .write()
+                    .expect("overlay metadata cache");
+                let entry = cache.entry(norm.into_owned()).or_default();
+                if entry.mode.is_none() {
+                    entry.mode = Some(mode);
+                }
             }
             set_host_metadata(
                 &real,
@@ -1991,18 +2229,35 @@ impl WriteOverlay {
     ) -> Result<()> {
         let attrs = source_xattrs(base, fi);
         if !attrs.is_empty() {
-            let db = self.db.lock().expect("overlay db");
-            let reset: bool = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM xattrs WHERE path=?1 AND name='')",
-                [normpath(path)],
-                |r| r.get(0),
-            )?;
+            let norm = normpath(path);
+            let reset = self
+                .xattrs_cache
+                .read()
+                .expect("overlay xattrs cache")
+                .get(&norm)
+                .is_some_and(|rows| rows.contains_key(""));
             if !reset {
-                for (name, value) in attrs {
-                    db.execute(
+                let db = self.db.lock().expect("overlay db");
+                // Re-check reset sentinel under `db` so a concurrent unlink/rename
+                // cannot race with our snapshot and resurrect inherited xattrs.
+                let still_reset = self
+                    .xattrs_cache
+                    .read()
+                    .expect("overlay xattrs cache")
+                    .get(&norm)
+                    .is_some_and(|rows| rows.contains_key(""));
+                if !still_reset {
+                    let mut stmt = db.prepare_cached(
                         "INSERT OR IGNORE INTO xattrs(path,name,value) VALUES (?1,?2,?3)",
-                        params![normpath(path), name, value],
                     )?;
+                    for (name, value) in &attrs {
+                        stmt.execute(params![&norm, name, value])?;
+                    }
+                    let mut cache = self.xattrs_cache.write().expect("overlay xattrs cache");
+                    let entry = cache.entry(norm).or_default();
+                    for (name, value) in attrs {
+                        entry.entry(name).or_insert(Some(value));
+                    }
                 }
             }
         }
@@ -2025,6 +2280,11 @@ impl WriteOverlay {
         }
         self.check_mutation(OverlayMutation::CopyOnWrite, &[path])?;
         self.ensure_parent(path)?;
+        if self.is_deleted(path) {
+            // Tombstoned base entry is absent from the union view: never copy-up
+            // deleted base bytes (which would leave a host file under deleted=1).
+            return Ok(());
+        }
         let Some(mut fi) = self.current_base().lookup(path, 0) else {
             // New file: just ensure parent
             return Ok(());
@@ -2068,25 +2328,56 @@ impl WriteOverlay {
             )?;
             return Ok(());
         }
-        let mut src = self.current_base().open(&without_overlay_meta(&fi), 0)?;
+        let base = self.current_base();
         let parent = real
             .parent()
             .ok_or_else(|| io::Error::other("copy-on-write target has no parent directory"))?;
         let mut dst = create_cow_staging(parent)?;
-        // This path ignores the truncate hint. `O_TRUNC` and `truncate` copy
-        // the whole member, then the caller shortens the published file.
-        // Expected length is the archive `FileInfo` size, so a real empty
-        // member (size 0) still publishes. Symlinks and directories return
-        // above and never reach this copy.
-        let copied = io::copy(&mut src, &mut dst)?;
-        if copied != fi.size {
-            drop(dst);
-            return Err(cow_length_mismatch(copied, fi.size).into());
+        // Honor `size` (truncate hint) here just like `copy_with_reservation`:
+        // `O_TRUNC` (`size == Some(0)`) copies 0 bytes instead of decompressing
+        // and copying the whole base member only to discard it.
+        let limit = size.unwrap_or(u64::MAX);
+        let expected = fi.size.min(limit);
+        let base_fi = without_overlay_meta(&fi);
+        if expected > 0 {
+            // When not truncating below `fi.size`, require `ext.len == fi.size`
+            // so a growing mutable base file falls back to the streaming read
+            // and triggers `cow_length_mismatch` instead of silent truncation.
+            let copied = if let Some(mut extent) = base.backing_extent(&base_fi).filter(|ext| {
+                if limit < fi.size {
+                    ext.len >= expected
+                } else {
+                    ext.len == fi.size
+                }
+            }) {
+                ratarmount_compress::fastcopy::copy_range(
+                    &mut extent.file,
+                    extent.offset,
+                    dst.as_file_mut(),
+                    0,
+                    expected,
+                )?;
+                expected
+            } else {
+                let mut src = base.open(&base_fi, 0)?.take(limit);
+                copy_buffered_256k(&mut src, dst.as_file_mut())?
+            };
+            if copied != expected {
+                drop(dst);
+                return Err(cow_length_mismatch(copied, expected).into());
+            }
         }
+        if let Some(target_len) = size {
+            if target_len > expected {
+                dst.as_file().set_len(target_len)?;
+            }
+        }
+        let sync_cow = !self.relaxed.load(Ordering::Acquire);
         publish_cow_staging(
             dst,
             &real,
             Some(&metadata_from_info(&fi)),
+            sync_cow,
             take_cow_before_persist(self),
             |_| Ok(()),
         )?;
@@ -2109,6 +2400,9 @@ impl WriteOverlay {
             }
             self.check_mutation(OverlayMutation::CopyOnWrite, &[&path])?;
             self.ensure_parent(&path)?;
+            if self.is_deleted_norm(&path) {
+                return Ok(());
+            }
             let Some(mut fi) = base.lookup(&path, 0) else {
                 return Ok(());
             };
@@ -2138,7 +2432,7 @@ impl WriteOverlay {
             }
             self.check_mutation(OverlayMutation::Write, &[&path])?;
             let bytes = truncate.unwrap_or(fi.size);
-            policy.check_write(&path, 0, bytes, 0)?;
+            policy.check_write_after_mutation(&path, 0, bytes, 0)?;
             policy.bytes_changed(&path, bytes, 0);
             (
                 fi,
@@ -2159,7 +2453,8 @@ impl WriteOverlay {
         // Compare bytes read, not the length after `set_len`.
         let limit = truncate.unwrap_or(u64::MAX);
         let expected = fi.size.min(limit);
-        let mut src = if limit == 0 {
+        let base_fi = without_overlay_meta(&fi);
+        let fast_extent = if limit == 0 {
             None
         } else {
             #[cfg(test)]
@@ -2169,7 +2464,22 @@ impl WriteOverlay {
                     hook();
                 }
             }
-            Some(base.open(&without_overlay_meta(&fi), 0)?.take(limit))
+            if expected > 0 && expected <= reservation.bytes {
+                base.backing_extent(&base_fi).filter(|ext| {
+                    if limit < fi.size {
+                        ext.len >= expected
+                    } else {
+                        ext.len == fi.size
+                    }
+                })
+            } else {
+                None
+            }
+        };
+        let mut src = if limit == 0 || fast_extent.is_some() {
+            None
+        } else {
+            Some(base.open(&base_fi, 0)?.take(limit))
         };
         let parent = real
             .parent()
@@ -2177,8 +2487,17 @@ impl WriteOverlay {
         let mut dst = create_cow_staging(parent)?;
         let copied: io::Result<()> = (|| {
             let mut offset = 0u64;
-            if let Some(src) = &mut src {
-                let mut buf = [0u8; 64 * 1024];
+            if let Some(mut extent) = fast_extent {
+                ratarmount_compress::fastcopy::copy_range(
+                    &mut extent.file,
+                    extent.offset,
+                    dst.as_file_mut(),
+                    0,
+                    expected,
+                )?;
+                offset = expected;
+            } else if let Some(src) = &mut src {
+                let mut buf = vec![0u8; 256 * 1024];
                 loop {
                     let n = match src.read(&mut buf) {
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -2212,6 +2531,7 @@ impl WriteOverlay {
         copied.map_err(OverlayError::Io)?;
         let actual = dst.as_file().metadata()?.len();
         let attrs = metadata_from_info(&fi);
+        let sync_cow = !self.relaxed.load(Ordering::Acquire);
         // Fd metadata and the file fsync do not publish the final name and do
         // not change quota counters. They use the open staging descriptor, so
         // a concurrent path rename cannot retarget them, and they stay outside
@@ -2222,7 +2542,9 @@ impl WriteOverlay {
         #[cfg(unix)]
         {
             set_host_metadata_file(dst.as_file(), &attrs)?;
-            dst.as_file().sync_all()?;
+            if sync_cow {
+                dst.as_file().sync_all()?;
+            }
         }
         let _policy = self.policy_lock();
         self.ensure_under_root(&real)?;
@@ -2237,6 +2559,7 @@ impl WriteOverlay {
             None,
             #[cfg(not(unix))]
             Some(&attrs),
+            sync_cow,
             before_persist,
             |_| {
                 // Settle to the published length. A short read never reaches here.
@@ -2303,7 +2626,11 @@ impl WriteOverlay {
 
     /// Snapshot live deletions without opening the exclusively locked overlay DB.
     pub fn load_tombstone_paths(&self) -> HashSet<String> {
-        self.tombstones.lock().expect("overlay tombstones").clone()
+        self.tombstones
+            .read()
+            .expect("overlay tombstones")
+            .paths
+            .clone()
     }
 
     /// `symlink_metadata` size/mtime on an overlay host path — never [`FileInfo`].
@@ -2378,7 +2705,11 @@ impl WriteOverlay {
         }
         let _gate = self.commit_gate.read().expect("overlay commit gate");
         let _policy = self.policy_lock();
-        let fd = self.create_file_inner(path, mode)?;
+        #[cfg(unix)]
+        let open_flags = libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW;
+        #[cfg(not(unix))]
+        let open_flags = 0;
+        let fd = self.create_file_inner(path, open_flags, mode)?;
         self.register_write_fd(fd, path);
         Ok(fd)
     }
@@ -2434,7 +2765,11 @@ impl WriteOverlay {
         #[cfg(not(unix))]
         let _ = fd;
         #[cfg(unix)]
-        if self.policy.is_some() {
+        if self
+            .policy
+            .as_ref()
+            .is_some_and(|p| p.needs_write_accounting())
+        {
             let mut st = unsafe { std::mem::zeroed::<libc::stat>() };
             if unsafe { libc::fstat(fd, &mut st) } == 0 {
                 self.policy_fds
@@ -2456,17 +2791,23 @@ impl WriteOverlay {
 
     /// Drop the write-open pin without closing `fd` (caller already closed it).
     pub fn release_write_fd(&self, fd: i32) {
-        let _policy = self.policy_lock();
+        let needs_accounting = self
+            .policy
+            .as_ref()
+            .is_some_and(|p| p.needs_write_accounting());
+        let _policy = needs_accounting.then(|| self.policy_lock()).flatten();
         #[cfg(unix)]
-        if let Some(policy) = &self.policy {
-            let mut state = self
-                .policy_fds
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if let Some(key) = state.fds.remove(&fd) {
-                if !state.fds.values().any(|k| *k == key) {
-                    if let Some((path, bytes)) = state.growth.remove(&key) {
-                        policy.bytes_changed(&path, 0, bytes);
+        if needs_accounting {
+            if let Some(policy) = &self.policy {
+                let mut state = self
+                    .policy_fds
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Some(key) = state.fds.remove(&fd) {
+                    if !state.fds.values().any(|k| *k == key) {
+                        if let Some((path, bytes)) = state.growth.remove(&key) {
+                            policy.bytes_changed(&path, 0, bytes);
+                        }
                     }
                 }
             }
@@ -2541,7 +2882,7 @@ impl WriteOverlay {
         }
     }
 
-    fn create_file_inner(&self, path: &str, mode: u32) -> Result<i32> {
+    fn create_file_inner(&self, path: &str, open_flags: i32, mode: u32) -> Result<i32> {
         if is_overlay_internal_path(path) {
             return Err(internal_name_refused(path));
         }
@@ -2549,7 +2890,7 @@ impl WriteOverlay {
         self.check_mutation(OverlayMutation::Create, &[path])?;
         #[cfg(not(unix))]
         {
-            let _ = (self, path, mode);
+            let _ = (self, path, open_flags, mode);
             return Err(overlay_fd_unsupported());
         }
         #[cfg(unix)]
@@ -2566,12 +2907,14 @@ impl WriteOverlay {
                 fs::create_dir_all(parent)?;
             }
             if let Some(policy) = &self.policy {
-                policy.check_write(
-                    &normpath(path),
-                    0,
-                    0,
-                    self.policy_file_size(path).unwrap_or(0),
-                )?;
+                if policy.needs_write_accounting() {
+                    policy.check_write_after_mutation(
+                        &normpath_cow(path),
+                        0,
+                        0,
+                        self.policy_file_size(path).unwrap_or(0),
+                    )?;
+                }
             }
             let _account = self.account_path(path);
             // Admitted before `O_TRUNC` and the chmod (R10-C): never a
@@ -2580,11 +2923,7 @@ impl WriteOverlay {
                 clippy::disallowed_methods,
                 reason = r###"internal-read:v1 {"id":"IR-E0013-M01","item":"<ratarmount_compositing::write_overlay::WriteOverlay>::create_file_inner","disposition":"output-owner","category":"overlay-content","reason":"Open the new overlay payload through admitted acquisition before truncation and permission application.","creation":{"policy":"create-or-truncate","basis":"The admitted O_CREAT/O_TRUNC open uses caller mode masked to 07777, then sets the requested permission bits on the acquired descriptor."}}"###
             )]
-            let f = open_admitted_file(
-                &real,
-                libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW,
-                mode & 0o7777,
-            )?;
+            let f = open_admitted_file(&real, open_flags | libc::O_NOFOLLOW, mode & 0o7777)?;
             {
                 use std::os::unix::fs::PermissionsExt;
                 f.set_permissions(fs::Permissions::from_mode(mode & 0o7777))?;
@@ -2606,6 +2945,35 @@ impl WriteOverlay {
         self.open_overlay_fd_with_mode(path, flags, 0o644)
     }
 
+    /// Skip `ClearDeleted` when no rows are pending and `norm_path` is not tombstoned.
+    /// Holds `pending_rows` across check and persist so concurrent mutations cannot
+    /// interleave between the live check and the SQLite/cache update.
+    fn clear_deleted_if_needed(&self, norm_path: &str) -> Result<()> {
+        let mut queued = self.pending_rows.lock().expect("overlay pending rows");
+        if queued.is_empty() && !self.is_deleted_norm(norm_path) {
+            return Ok(());
+        }
+        if !queued.is_empty() {
+            drop(queued);
+            if let Err(e) = self.replay_pending_rows() {
+                log::warn!(
+                    "overlay could not replay earlier files rows: {e}; queueing the next update behind them"
+                );
+            }
+            queued = self.pending_rows.lock().expect("overlay pending rows");
+            if queued.is_empty() && !self.is_deleted_norm(norm_path) {
+                return Ok(());
+            }
+        }
+        self.persist_files_op_with_queue(
+            queued,
+            PendingFilesOp::ClearDeleted {
+                path: norm_path.to_owned(),
+            },
+            false,
+        )
+    }
+
     /// `mode` has already been masked by the client's umask.
     pub fn open_overlay_fd_with_mode(&self, path: &str, flags: i32, mode: u32) -> Result<i32> {
         if is_overlay_internal_path(path) {
@@ -2619,71 +2987,104 @@ impl WriteOverlay {
         #[cfg(unix)]
         {
             let _gate = self.commit_gate.read().expect("overlay commit gate");
-            let _policy = self.policy_lock();
-            if flags & (libc::O_WRONLY | libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC) != 0 {
-                self.refuse_control_path(path)?;
-                self.check_mutation(OverlayMutation::OpenWrite, &[path])?;
-            }
-            drop(_policy);
-            if flags & (libc::O_CREAT | libc::O_EXCL) == (libc::O_CREAT | libc::O_EXCL)
-                && self.lookup(path, 0).is_some()
-            {
-                return Err(io::Error::from_raw_os_error(libc::EEXIST).into());
-            }
-            let truncate = (flags & libc::O_TRUNC != 0 && flags & libc::O_EXCL == 0).then_some(0);
-            self.ensure_modifiable_inner(path, truncate)?;
-            let _policy = self.policy_lock();
-            let real = self.realpath(path);
-            self.ensure_under_root(&real)?;
-            // If still missing and write flags, create empty. `create_file_inner`
-            // returns an owned raw fd (`into_raw_fd`); discarding it leaked one
-            // descriptor per call. Interval persist wipes the overlay host file,
-            // so the next FUSE/NFS/9P/SMB/SFTP rewrite hits this every time.
-            let mut flags = flags;
-            if fs::symlink_metadata(&real).is_err()
-                && (flags & (libc::O_WRONLY | libc::O_RDWR | libc::O_CREAT)) != 0
-            {
-                let leftover = self.create_file_inner(path, mode)?;
-                flags &= !(libc::O_CREAT | libc::O_EXCL);
-                // This temporary descriptor has never been registered.
-                unsafe {
-                    libc::close(leftover);
-                }
-            }
-            if fs::symlink_metadata(&real).is_err() {
+            let want_write = (flags & (libc::O_WRONLY | libc::O_RDWR | libc::O_CREAT)) != 0;
+            let is_trunc = (flags & libc::O_TRUNC) != 0;
+            let read_only = !want_write && !is_trunc;
+
+            let norm = normpath_cow(path);
+            let real = self.realpath(&norm);
+
+            if read_only && self.is_deleted_norm(&norm) {
                 return Err(OverlayError::Io(io::Error::new(
                     io::ErrorKind::NotFound,
-                    format!("no overlay file at {}", real.display()),
+                    format!("overlay path is deleted: {norm}"),
                 )));
             }
-            // Never follow host symlinks out of the overlay folder.
-            let flags = flags | libc::O_NOFOLLOW;
-            if flags & libc::O_TRUNC != 0 {
-                if let Some(policy) = &self.policy {
-                    self.check_mutation(OverlayMutation::Truncate, &[path])?;
-                    policy.check_write(
-                        &normpath(path),
-                        0,
-                        0,
-                        self.policy_file_size(path).unwrap_or(0),
-                    )?;
+
+            let mut created_fd: Option<i32> = None;
+            let mut verified_regular = false;
+            let _policy_guard = if read_only
+                && fs::symlink_metadata(&real).is_ok_and(|m| m.file_type().is_file())
+            {
+                // Existing live overlay regular file opened O_RDONLY: skip policy lock,
+                // write-policy checks, CoW, and ClearDeleted. `symlink_metadata` already
+                // confirmed `real` is a regular file (not a symlink), so a single
+                // canonicalize check verifies root containment before `O_NOFOLLOW` open.
+                let canon = fs::canonicalize(&real)?;
+                if !path_is_under(&self.root, &canon) {
+                    return Err(OverlayError::Io(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "overlay path escapes overlay root: {} not under {}",
+                            canon.display(),
+                            self.root.display()
+                        ),
+                    )));
                 }
-            }
-            // Keep O_TRUNC on open: Linux permits it with O_RDONLY, and open
-            // must perform permission and O_EXCL checks before changing data.
-            // The admitted open applies it only to an inode that is not an
-            // open overlay database (R10-C): another name of one is refused
-            // without closing a descriptor of it.
-            let fd = {
+                verified_regular = true;
+                None
+            } else {
+                if want_write || is_trunc {
+                    let _policy = self.policy_lock();
+                    self.refuse_control_path(&norm)?;
+                    self.check_mutation(OverlayMutation::OpenWrite, &[&norm])?;
+                }
+                if flags & (libc::O_CREAT | libc::O_EXCL) == (libc::O_CREAT | libc::O_EXCL)
+                    && self.lookup(&norm, 0).is_some()
+                {
+                    return Err(io::Error::from_raw_os_error(libc::EEXIST).into());
+                }
+                let truncate = (is_trunc && flags & libc::O_EXCL == 0).then_some(0);
+                self.ensure_modifiable_inner(&norm, truncate)?;
+                let policy_guard = self.policy_lock();
+                self.ensure_under_root(&real)?;
+                if fs::symlink_metadata(&real).is_err() && want_write {
+                    // Reuse the descriptor returned by `create_file_inner` instead of
+                    // closing and immediately reopening it.
+                    let create_flags = (flags & !libc::O_EXCL) | libc::O_CREAT | libc::O_NOFOLLOW;
+                    created_fd = Some(self.create_file_inner(&norm, create_flags, mode)?);
+                }
+                policy_guard
+            };
+
+            let fd = if let Some(fd) = created_fd {
+                fd
+            } else {
+                if !verified_regular && fs::symlink_metadata(&real).is_err() {
+                    return Err(OverlayError::Io(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("no overlay file at {}", real.display()),
+                    )));
+                }
+                // Never follow host symlinks out of the overlay folder.
+                let open_flags = flags | libc::O_NOFOLLOW;
+                if is_trunc {
+                    if let Some(policy) = &self.policy {
+                        self.check_mutation(OverlayMutation::Truncate, &[&norm])?;
+                        if policy.needs_write_accounting() {
+                            policy.check_write_after_mutation(
+                                &norm,
+                                0,
+                                0,
+                                self.policy_file_size(&norm).unwrap_or(0),
+                            )?;
+                        }
+                    }
+                }
+                // Keep O_TRUNC on open: Linux permits it with O_RDONLY, and open
+                // must perform permission and O_EXCL checks before changing data.
+                // The admitted open applies it only to an inode that is not an
+                // open overlay database (R10-C): another name of one is refused
+                // without closing a descriptor of it.
                 use std::os::unix::io::IntoRawFd;
-                let _account = self.account_path(path);
+                let _account = (!read_only).then(|| self.account_path(&norm)).flatten();
                 {
                     #[expect(
                         clippy::disallowed_methods,
                         reason = r###"internal-read:v1 {"id":"IR-B0167-M01","item":"<ratarmount_compositing::write_overlay::WriteOverlay>::open_overlay_fd_with_mode","disposition":"residual","reason":"overlay payload descriptor (admitted open or borrowed raw descriptor); reverse-order payload ownership needs the excluded coordinator (db_inodes.rs:33)","family":"payload-admitted-readers","issue":"#196","category":"payload-admitted-readers","creation":{"policy":"none","basis":"Existing input, admitted descriptor, or descriptor handoff; this baseline site creates no pathname."}}"###
                     )]
                     let __inventory_value_0 =
-                        ratarmount_core::db_inodes::open_admitted(&real, flags, mode & 0o7777);
+                        ratarmount_core::db_inodes::open_admitted(&real, open_flags, mode & 0o7777);
                     #[expect(
                         clippy::disallowed_methods,
                         reason = r###"internal-read:v1 {"id":"IR-B0168-M01","item":"<ratarmount_compositing::write_overlay::WriteOverlay>::open_overlay_fd_with_mode","disposition":"residual","reason":"overlay payload descriptor (admitted open or borrowed raw descriptor); reverse-order payload ownership needs the excluded coordinator (db_inodes.rs:33)","family":"payload-admitted-readers","issue":"#196","category":"payload-admitted-readers","creation":{"policy":"none","basis":"Existing input, admitted descriptor, or descriptor handoff; this baseline site creates no pathname."}}"###
@@ -2692,27 +3093,32 @@ impl WriteOverlay {
                     __inventory_value_1
                 }
             };
-            // Double-check the opened path still resolves under the overlay root.
-            if let Ok(canon) = fs::canonicalize(&real) {
-                if !path_is_under(&self.root, &canon) {
-                    let _ = unsafe { libc::close(fd) };
-                    return Err(OverlayError::Io(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "overlay open resolved outside overlay root",
-                    )));
+            // Double-check the opened path still resolves under the overlay root
+            // (already canonicalized immediately before `O_NOFOLLOW` open on the
+            // read-only fast path).
+            if !verified_regular {
+                if let Ok(canon) = fs::canonicalize(&real) {
+                    if !path_is_under(&self.root, &canon) {
+                        let _ = unsafe { libc::close(fd) };
+                        return Err(OverlayError::Io(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "overlay open resolved outside overlay root",
+                        )));
+                    }
                 }
             }
             if (flags & (libc::O_WRONLY | libc::O_RDWR)) != 0 {
-                self.register_write_fd(fd, path);
+                self.register_write_fd(fd, &norm);
             } else {
                 self.track_overlay_fd(fd);
             }
+            drop(_policy_guard);
             // Same queue as unlink and rename: a direct UPDATE while older
             // rows are unsaved would be undone when those rows replay.
-            self.persist_files_op(PendingFilesOp::ClearDeleted {
-                path: normpath(path),
-            })?;
-            self.tombstone_forget(path);
+            // Skip entirely on read-only opens or when already live with no pending ops.
+            if !read_only && created_fd.is_none() {
+                self.clear_deleted_if_needed(&norm)?;
+            }
             Ok(fd)
         }
     }
@@ -2860,12 +3266,7 @@ impl WriteOverlay {
                 )));
             }
         }
-        let has_children = match self.list(path) {
-            Some(ListResult::Infos(m)) => !m.is_empty(),
-            Some(ListResult::Names(n)) => !n.is_empty(),
-            None => false,
-        };
-        if has_children {
+        if self.has_any_child(path) {
             return Err(OverlayError::Io(io::Error::new(
                 io::ErrorKind::DirectoryNotEmpty,
                 format!("rmdir: directory not empty: {path}"),
@@ -2876,6 +3277,38 @@ impl WriteOverlay {
         }
         self.mark_deleted(path)?;
         Ok(())
+    }
+
+    /// Cheap non-emptiness check for `rmdir`: avoids materializing a full `FileInfo` map.
+    fn has_any_child(&self, path: &str) -> bool {
+        let path = normpath_cow(path);
+        let folder = Self::dir_tombstone_folder(&path);
+        let real = self.realpath(&path);
+        if let Ok(rd) = fs::read_dir(&real) {
+            let tombstones = self.tombstones.read().expect("overlay tombstones");
+            let deleted = tombstones.children_in(folder);
+            for ent in rd.flatten() {
+                let name = ent.file_name();
+                let name = name.to_string_lossy();
+                if !is_overlay_internal_name(&name)
+                    && !deleted.is_some_and(|d| d.contains(name.as_ref()))
+                {
+                    return true;
+                }
+            }
+        }
+        if let Some(base_dents) = self.current_base().list_dirents(&path) {
+            let tombstones = self.tombstones.read().expect("overlay tombstones");
+            let deleted = tombstones.children_in(folder);
+            for d in base_dents {
+                if !is_overlay_internal_name(&d.name)
+                    && !deleted.is_some_and(|del| del.contains(&d.name))
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub fn truncate(&self, path: &str, size: u64) -> Result<()> {
@@ -2942,7 +3375,14 @@ impl WriteOverlay {
             fs::create_dir_all(parent)?;
         }
         if let Some(policy) = &self.policy {
-            policy.check_write(&normpath(path), 0, target.len() as u64, 0)?;
+            if policy.needs_write_accounting() {
+                policy.check_write_after_mutation(
+                    &normpath_cow(path),
+                    0,
+                    target.len() as u64,
+                    0,
+                )?;
+            }
         }
         let _account = self.account_path(path);
         overlay_symlink(Path::new(target), &real)?;
@@ -3012,7 +3452,7 @@ impl WriteOverlay {
         let from_is_dir = from_real_meta
             .as_ref()
             .map(|m| m.file_type().is_dir())
-            .unwrap_or_else(|_| self.current_base().is_dir(&from));
+            .unwrap_or_else(|_| !self.is_deleted_norm(&from) && self.current_base().is_dir(&from));
         if from_is_dir {
             return Err(OverlayError::Io(io::Error::new(
                 io::ErrorKind::IsADirectory,
@@ -3063,11 +3503,11 @@ impl WriteOverlay {
             fs::rename(&from_real, &to_real)?;
         }
         let hides_from = self.current_base().exists(&from);
+        let reset_to_xattrs = !self.base_xattrs(&to).is_empty();
         // Host rename already happened. `persist_files_op` queues on failure
         // and returns success so the client sees the completed rename.
         drop(_policy);
-        self.commit_rename_rows(&from, &to, &to_real, hides_from, xattrs)?;
-        self.apply_rename_tombstone_memory(&from, &to, hides_from);
+        self.commit_rename_rows(&from, &to, &to_real, hides_from, reset_to_xattrs, xattrs)?;
         Ok(parked)
     }
 
@@ -3112,6 +3552,7 @@ impl WriteOverlay {
         to: &str,
         to_real: &Path,
         hides_from: bool,
+        reset_to_xattrs: bool,
         xattrs: BTreeMap<String, Vec<u8>>,
     ) -> Result<()> {
         let mode = match fs::symlink_metadata(to_real) {
@@ -3129,6 +3570,7 @@ impl WriteOverlay {
             to: to.to_string(),
             mode,
             hides_from,
+            reset_to_xattrs,
             xattrs,
         })
     }
@@ -3173,6 +3615,19 @@ impl WriteOverlay {
                 "overlay could not replay earlier files rows: {e}; queueing the next update behind them"
             );
         }
+        let queued = self.pending_rows.lock().expect("overlay pending rows");
+        self.persist_files_op_with_queue(queued, op, overlay_only)
+    }
+
+    /// Persist `op` while holding `pending_rows`, updating in-memory caches
+    /// under `pending_rows -> db -> caches` so SQLite and memory observe the
+    /// exact same commit order across concurrent threads.
+    fn persist_files_op_with_queue(
+        &self,
+        mut queued: std::sync::MutexGuard<'_, Vec<PendingFilesOp>>,
+        op: PendingFilesOp,
+        overlay_only: bool,
+    ) -> Result<()> {
         let attempts = if op.is_rename() {
             RENAME_TX_ATTEMPTS
         } else {
@@ -3180,10 +3635,14 @@ impl WriteOverlay {
         };
         let mut pending_op = Some(op);
         let mut last_err = None;
-        let mut queued = self.pending_rows.lock().expect("overlay pending rows");
         if overlay_only && queued.is_empty() {
-            match self.files_op_is_redundant(pending_op.as_ref().expect("files op")) {
-                Ok(true) => return Ok(()),
+            let db = self.db.lock().expect("overlay db");
+            let op_ref = pending_op.as_ref().expect("files op");
+            match files_op_is_redundant_conn(&db, op_ref) {
+                Ok(true) => {
+                    self.apply_files_op_to_caches(op_ref);
+                    return Ok(());
+                }
                 Ok(false) => {}
                 Err(e) => log::warn!(
                     "overlay could not check existing rows ({e}); writing the files update"
@@ -3198,6 +3657,10 @@ impl WriteOverlay {
                      writing it now would let a later replay undo it",
                     queued.len()
                 );
+                {
+                    let _db = self.db.lock().expect("overlay db");
+                    self.apply_files_op_to_caches(&op);
+                }
                 queued.push(op);
                 return Ok(());
             }
@@ -3225,7 +3688,7 @@ impl WriteOverlay {
                 #[cfg(test)]
                 before_tx: &self.rename_before_tx_hook,
             };
-            match write_files_op_direct(&ctx, op_ref) {
+            match write_files_op_direct(&ctx, op_ref, || self.apply_files_op_to_caches(op_ref)) {
                 Ok(()) => return Ok(()),
                 Err(e) => {
                     log::warn!(
@@ -3244,37 +3707,12 @@ impl WriteOverlay {
             "overlay {op} failed ({why}); queued it behind {} unsaved files update(s)",
             queued.len()
         );
+        {
+            let _db = self.db.lock().expect("overlay db");
+            self.apply_files_op_to_caches(&op);
+        }
         queued.push(op);
         Ok(())
-    }
-
-    /// True when `op` is a `Present` or `Deleted` for a path without rows
-    /// (see [`Self::persist_files_op_unless_redundant`]). Caller holds
-    /// `pending_rows`; this takes `db` (documented lock order).
-    fn files_op_is_redundant(&self, op: &PendingFilesOp) -> Result<bool> {
-        let (path, xattrs_sql) = match op {
-            PendingFilesOp::Present { path, .. } => (path, "0"),
-            PendingFilesOp::Deleted {
-                path,
-                hides_base: false,
-            } => (
-                path,
-                "EXISTS(SELECT 1 FROM xattrs WHERE path=?3 AND name<>'')",
-            ),
-            _ => return Ok(false),
-        };
-        let (folder, name) = Self::split(path);
-        let db = self.db.lock().expect("overlay db");
-        let any: bool = db.query_row(
-            &format!(
-                r#"SELECT EXISTS(SELECT 1 FROM "files" WHERE path=?1 AND name=?2)
-                   OR EXISTS(SELECT 1 FROM overlay_metadata WHERE path=?3)
-                   OR {xattrs_sql}"#
-            ),
-            params![folder, name, path],
-            |r| r.get(0),
-        )?;
-        Ok(!any)
     }
 
     /// Write queued rows, retrying a few times. Empty queue is success.
@@ -3337,6 +3775,7 @@ impl WriteOverlay {
             poison,
             #[cfg(test)]
             Some(&self.rename_tx_fail_remaining),
+            || {},
         ) {
             restore_pending_front(&mut queued, batch);
             return Err(e);
@@ -3379,7 +3818,9 @@ impl WriteOverlay {
                         hide.remove(from);
                     }
                 }
-                PendingFilesOp::Deleted { path, hides_base } => {
+                PendingFilesOp::Deleted {
+                    path, hides_base, ..
+                } => {
                     if *hides_base {
                         hide.insert(path.clone());
                     } else {
@@ -3478,17 +3919,6 @@ impl WriteOverlay {
         collect_overlay_commit_plan_from_conn(&self.root, Some(&db), idle_cutoff, busy_inodes)
     }
 
-    /// `to` leaves the tombstone set; `from` enters it only when the base has `from`.
-    fn apply_rename_tombstone_memory(&self, from: &str, to: &str, hides_from: bool) {
-        let mut set = self.tombstones.lock().expect("overlay tombstones");
-        set.remove(&normpath(to));
-        if hides_from {
-            set.insert(normpath(from));
-        } else {
-            set.remove(&normpath(from));
-        }
-    }
-
     #[cfg(test)]
     fn set_rename_before_tx_hook(&self, hook: Option<RenameBeforeTxHook>) {
         *self
@@ -3548,11 +3978,8 @@ impl WriteOverlay {
         let (folder, name) = Self::split(path);
         let db = lock_mutex(&self.db, poison, "overlay db");
         let flag = db
-            .query_row(
-                r#"SELECT deleted FROM "files" WHERE path = ?1 AND name = ?2"#,
-                params![folder, name],
-                |row| row.get(0),
-            )
+            .prepare_cached(r#"SELECT deleted FROM "files" WHERE path = ?1 AND name = ?2"#)?
+            .query_row(params![folder, name], |row| row.get(0))
             .optional()?;
         Ok(flag)
     }
@@ -3652,6 +4079,11 @@ impl WriteOverlay {
             return Ok(());
         }
         let db = self.db.lock().unwrap_or_else(PoisonError::into_inner);
+        // Flush unsynced CoW payloads and overlay directory entries before
+        // clearing the `relaxed_durability` marker under FULL so a power loss
+        // right after clean unmount cannot leave zero-length CoW payloads with
+        // no dirty marker.
+        sync_overlay_root_for_durability(&self.root)?;
         db.execute_batch("PRAGMA synchronous = FULL;")?;
         crate::relaxed_durability::clear_marker(&db)?;
         self.relaxed.store(false, Ordering::SeqCst);
@@ -3674,6 +4106,20 @@ impl WriteOverlay {
     pub fn synchronous_level_for_test(&self) -> Result<i64> {
         let db = self.db.lock().expect("overlay db");
         crate::relaxed_durability::synchronous_level(&db)
+    }
+
+    /// Toggle `PRAGMA synchronous = OFF/FULL` during an offline patch import
+    /// guarded by `import_in_progress`. The caller MUST commit `import_in_progress`
+    /// under `FULL` before passing `true`, and MUST pass `false` before clearing
+    /// `import_in_progress` so the clearing transaction fsyncs every earlier write.
+    pub fn set_synchronous_off_for_import(&self, off: bool) -> Result<()> {
+        let db = self.db.lock().expect("overlay db");
+        if off {
+            db.execute_batch("PRAGMA synchronous = OFF;")?;
+        } else {
+            db.execute_batch("PRAGMA synchronous = FULL;")?;
+        }
+        Ok(())
     }
 
     /// Record one overlay-level `meta` key (for example `readonly_rules`).
@@ -3699,7 +4145,8 @@ impl WriteOverlay {
         if let Some(ready) = std::env::var_os("RATARMOUNT_TEST_JOURNAL_HOLD") {
             let db = self.db.lock().expect("overlay db");
             db.execute_batch(
-                "BEGIN IMMEDIATE; \
+                "PRAGMA cache_size = -2000; \
+                 BEGIN IMMEDIATE; \
                  INSERT OR REPLACE INTO meta(key, value) VALUES('test_scratch', hex(randomblob(6000000)));",
             )
             .expect("hold transaction");
@@ -3780,33 +4227,50 @@ impl WriteOverlay {
         if fs::symlink_metadata(&real).is_ok() {
             set_host_metadata(&real, attrs)?;
         }
-        let db = self.db.lock().expect("overlay db");
-        let tx = db.unchecked_transaction()?;
-        tx.execute(
-            "INSERT INTO overlay_metadata(path,mode,atime,mtime) VALUES (?1,?2,?3,?4)
-             ON CONFLICT(path) DO UPDATE SET mode=COALESCE(excluded.mode,mode),
-             atime=COALESCE(excluded.atime,atime), mtime=COALESCE(excluded.mtime,mtime)",
-            params![
+        {
+            let db = self.db.lock().expect("overlay db");
+            let tx = db.unchecked_transaction()?;
+            tx.prepare_cached(
+                "INSERT INTO overlay_metadata(path,mode,atime,mtime) VALUES (?1,?2,?3,?4)
+                 ON CONFLICT(path) DO UPDATE SET mode=COALESCE(excluded.mode,mode),
+                 atime=COALESCE(excluded.atime,atime), mtime=COALESCE(excluded.mtime,mtime)",
+            )?
+            .execute(params![
                 path,
                 attrs.mode.map(|m| m & 0o7777),
                 attrs.atime,
                 attrs.mtime
-            ],
-        )?;
-        let (folder, name) = Self::split(&path);
-        tx.execute(
-            "INSERT INTO files(path,name,mode,mtime,uid,gid,deleted) VALUES (?1,?2,?3,?4,?5,?6,0)
-             ON CONFLICT(path,name) DO UPDATE SET mode=excluded.mode,mtime=excluded.mtime",
-            params![
+            ])?;
+            let (folder, name) = Self::split(&path);
+            tx.prepare_cached(
+                "INSERT INTO files(path,name,mode,mtime,uid,gid,deleted) VALUES (?1,?2,?3,?4,?5,?6,0)
+                 ON CONFLICT(path,name) DO UPDATE SET mode=excluded.mode,mtime=excluded.mtime",
+            )?
+            .execute(params![
                 folder,
                 name,
                 (fi.mode & !0o7777) | attrs.mode.unwrap_or(fi.mode) & 0o7777,
                 attrs.mtime.unwrap_or(fi.mtime),
                 fi.uid,
                 fi.gid
-            ],
-        )?;
-        tx.commit()?;
+            ])?;
+            tx.commit()?;
+            let mut cache = self
+                .overlay_metadata
+                .write()
+                .expect("overlay metadata cache");
+            let entry = cache.entry(path).or_default();
+            if let Some(mode) = attrs.mode {
+                entry.mode = Some(mode & 0o7777);
+            }
+            if let Some(atime) = attrs.atime {
+                entry.atime = Some(atime);
+            }
+            if let Some(mtime) = attrs.mtime {
+                entry.mtime = Some(mtime);
+            }
+        }
+        drop(pending);
         Ok(())
     }
 
@@ -3839,24 +4303,12 @@ impl WriteOverlay {
     }
 
     fn metadata_for_path(&self, path: &str) -> Option<OverlayMetadata> {
-        self.db
-            .lock()
-            .expect("overlay db")
-            .query_row(
-                "SELECT mode,atime,mtime FROM overlay_metadata WHERE path=?1",
-                [normpath(path)],
-                |r| {
-                    Ok(OverlayMetadata {
-                        mode: r.get(0)?,
-                        atime: r.get(1)?,
-                        mtime: r.get(2)?,
-                        ..Default::default()
-                    })
-                },
-            )
-            .optional()
-            .ok()
-            .flatten()
+        let path = normpath_cow(path);
+        self.overlay_metadata
+            .read()
+            .expect("overlay metadata cache")
+            .get(path.as_ref())
+            .cloned()
     }
 
     fn apply_metadata(&self, path: &str, fi: &mut FileInfo) {
@@ -3914,49 +4366,66 @@ impl WriteOverlay {
             .ok_or_else(|| io::Error::from_raw_os_error(libc::ENOENT))?;
         self.replay_pending_or_refuse_commit()?;
         let mut attrs = self.base_xattrs(&path);
-        let mut db = self.db.lock().expect("overlay db");
-        merge_xattr_rows(&db, &path, &mut attrs)?;
-        let exists = attrs.contains_key(name);
-        if flags == 1 && exists {
-            return Err(io::Error::from_raw_os_error(libc::EEXIST).into());
+        let pending = self.pending_rows.lock().expect("overlay pending rows");
+        if !pending.is_empty() {
+            return Err(
+                io::Error::new(io::ErrorKind::WouldBlock, "overlay name updates pending").into(),
+            );
         }
-        if flags == 2 && !exists {
-            return Err(io::Error::from_raw_os_error(missing_xattr_errno()).into());
-        }
-        attrs.remove(name);
-        let total = attrs.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>()
-            + value.map_or(0, |v| name.len() + v.len());
-        let stored: usize = db.query_row(
-            "SELECT COALESCE(SUM(length(CAST(name AS BLOB)) + COALESCE(length(value),0)),0) FROM xattrs WHERE path=?1 AND name<>?2",
-            params![path, name], |r| r.get(0))?;
-        let stored_names: HashSet<String> = db
-            .prepare("SELECT name FROM xattrs WHERE path=?1")?
-            .query_map([&path], |r| r.get(0))?
-            .collect::<std::result::Result<_, _>>()?;
-        let inherited = attrs
-            .iter()
-            .filter(|(key, _)| !stored_names.contains(*key))
-            .map(|(key, data)| key.len() + data.len())
-            .sum::<usize>();
-        if total > 256 * 1024
-            || stored + inherited + name.len() + value.map_or(0, <[u8]>::len) > 256 * 1024
         {
-            return Err(io::Error::from_raw_os_error(libc::E2BIG).into());
+            let mut db = self.db.lock().expect("overlay db");
+            merge_xattr_rows(&db, &path, &mut attrs)?;
+            let exists = attrs.contains_key(name);
+            if flags == 1 && exists {
+                return Err(io::Error::from_raw_os_error(libc::EEXIST).into());
+            }
+            if flags == 2 && !exists {
+                return Err(io::Error::from_raw_os_error(missing_xattr_errno()).into());
+            }
+            attrs.remove(name);
+            let total = attrs.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>()
+                + value.map_or(0, |v| name.len() + v.len());
+            let stored: usize = db
+                .prepare_cached(
+                    "SELECT COALESCE(SUM(length(CAST(name AS BLOB)) + COALESCE(length(value),0)),0) FROM xattrs WHERE path=?1 AND name<>?2",
+                )?
+                .query_row(params![path, name], |r| r.get(0))?;
+            let stored_names: HashSet<String> = db
+                .prepare_cached("SELECT name FROM xattrs WHERE path=?1")?
+                .query_map([&path], |r| r.get(0))?
+                .collect::<std::result::Result<_, _>>()?;
+            let inherited = attrs
+                .iter()
+                .filter(|(key, _)| !stored_names.contains(*key))
+                .map(|(key, data)| key.len() + data.len())
+                .sum::<usize>();
+            if total > 256 * 1024
+                || stored + inherited + name.len() + value.map_or(0, <[u8]>::len) > 256 * 1024
+            {
+                return Err(io::Error::from_raw_os_error(libc::E2BIG).into());
+            }
+            let tx = db.transaction()?;
+            // Keep index-only inherited metadata (notably user.hash.*) when the
+            // replacement header is built from a fresh TAR scan during commit.
+            {
+                let mut ignore_stmt = tx.prepare_cached(
+                    "INSERT OR IGNORE INTO xattrs(path,name,value) VALUES (?1,?2,?3)",
+                )?;
+                for (key, data) in &attrs {
+                    ignore_stmt.execute(params![path, key, data])?;
+                }
+            }
+            tx.prepare_cached("INSERT OR REPLACE INTO xattrs(path,name,value) VALUES (?1,?2,?3)")?
+                .execute(params![path, name, value])?;
+            tx.commit()?;
+            let mut cache = self.xattrs_cache.write().expect("overlay xattrs cache");
+            let entry = cache.entry(path).or_default();
+            for (key, data) in attrs {
+                entry.entry(key).or_insert(Some(data));
+            }
+            entry.insert(name.to_string(), value.map(<[u8]>::to_vec));
         }
-        let tx = db.transaction()?;
-        // Keep index-only inherited metadata (notably user.hash.*) when the
-        // replacement header is built from a fresh TAR scan during commit.
-        for (key, data) in &attrs {
-            tx.execute(
-                "INSERT OR IGNORE INTO xattrs(path,name,value) VALUES (?1,?2,?3)",
-                params![path, key, data],
-            )?;
-        }
-        tx.execute(
-            "INSERT OR REPLACE INTO xattrs(path,name,value) VALUES (?1,?2,?3)",
-            params![path, name, value],
-        )?;
-        tx.commit()?;
+        drop(pending);
         Ok(())
     }
 
@@ -3968,20 +4437,43 @@ impl WriteOverlay {
     }
 
     pub fn xattrs_for_path(&self, path: &str) -> Result<BTreeMap<String, Vec<u8>>> {
-        let path = normpath(path);
+        let path = normpath_cow(path);
         self.lookup(&path, 0)
             .ok_or_else(|| io::Error::from_raw_os_error(libc::ENOENT))?;
+        let base_needed = {
+            let cache = self.xattrs_cache.read().expect("overlay xattrs cache");
+            match cache.get(path.as_ref()) {
+                Some(rows) if rows.contains_key("") => {
+                    // Reset sentinel `""` clears inherited base xattrs: build the
+                    // output directly without cloning `rows` or querying base.
+                    let mut attrs = BTreeMap::new();
+                    for (name, value) in rows {
+                        if !name.is_empty() {
+                            if let Some(value) = value {
+                                attrs.insert(name.clone(), value.clone());
+                            }
+                        }
+                    }
+                    return Ok(attrs);
+                }
+                Some(_) => true,
+                None => false,
+            }
+        };
+        if !base_needed {
+            return Ok(self.base_xattrs(&path));
+        }
         let mut attrs = self.base_xattrs(&path);
-        // Rename SQL can be queued after the host rename. Observe its metadata
-        // snapshot too, in the same queue-before-database order used by replay.
-        let pending = self.pending_rows.lock().expect("overlay pending rows");
-        merge_xattr_rows(&self.db.lock().expect("overlay db"), &path, &mut attrs)?;
-        for op in pending.iter() {
-            match op {
-                PendingFilesOp::Rename { to, xattrs, .. } if to == &path => attrs = xattrs.clone(),
-                PendingFilesOp::Rename { from, .. } if from == &path => attrs.clear(),
-                PendingFilesOp::Deleted { path: deleted, .. } if deleted == &path => attrs.clear(),
-                _ => {}
+        let cache = self.xattrs_cache.read().expect("overlay xattrs cache");
+        if let Some(rows) = cache.get(path.as_ref()) {
+            for (name, value) in rows {
+                if name.is_empty() {
+                    attrs.clear();
+                } else if let Some(value) = value {
+                    attrs.insert(name.clone(), value.clone());
+                } else {
+                    attrs.remove(name);
+                }
             }
         }
         Ok(attrs)
@@ -4798,17 +5290,13 @@ impl WriteOverlay {
                     (|| {
                         let _policy = self.policy_lock();
                         let _account = self.account_reset()?;
-                        let wiped = reset_overlay_dir(&self.root).and_then(|_| {
-                            self.db
-                                .lock()
-                                .expect("overlay db")
-                                .execute_batch("DELETE FROM files; DELETE FROM xattrs; DELETE FROM overlay_metadata;")?;
-                            Ok(())
-                        });
-                        if wiped.is_ok() {
-                            self.tombstone_clear();
-                        }
-                        wiped
+                        reset_overlay_dir(&self.root)?;
+                        let db = self.db.lock().expect("overlay db");
+                        db.execute_batch(
+                            "DELETE FROM files; DELETE FROM xattrs; DELETE FROM overlay_metadata;",
+                        )?;
+                        self.clear_all_caches();
+                        Ok(())
                     })()
                 };
                 if let Err(e) = cleanup {
@@ -4839,12 +5327,37 @@ impl WriteOverlay {
         let _policy = self.policy_lock();
         let mut dropped_rows = Vec::new();
         // Rows already deleted are forgotten even when a later remove or prune
-        // returns. The db lock ends with `cleaned`.
-        let cleaned = {
-            let db = self.db.lock().expect("overlay db");
-            self.forget_committed_overlay_rows(&db, plan, &mut dropped_rows)
-        };
+        // returns. Keep `db` locked across the cache updates so concurrent
+        // threads cannot observe SQLite and memory diverging.
+        let db = self.db.lock().expect("overlay db");
+        let cleaned = self.forget_committed_overlay_rows(&db, plan, &mut dropped_rows);
         self.tombstone_forget_many(&dropped_rows);
+        {
+            let mut meta = self
+                .overlay_metadata
+                .write()
+                .expect("overlay metadata cache");
+            for path in dropped_rows
+                .iter()
+                .chain(plan.xattrs.keys())
+                .chain(plan.metadata.keys())
+            {
+                let norm = normpath_cow(path);
+                meta.remove(norm.as_ref());
+            }
+        }
+        {
+            let mut xattrs = self.xattrs_cache.write().expect("overlay xattrs cache");
+            for path in dropped_rows
+                .iter()
+                .chain(plan.xattrs.keys())
+                .chain(plan.metadata.keys())
+            {
+                let norm = normpath_cow(path);
+                xattrs.remove(norm.as_ref());
+            }
+        }
+        drop(db);
         cleaned
     }
 
@@ -4859,12 +5372,14 @@ impl WriteOverlay {
         plan: &OverlayCommitPlan,
         dropped_rows: &mut Vec<String>,
     ) -> Result<()> {
-        for path in plan.xattrs.keys().chain(plan.metadata.keys()) {
-            db.execute("DELETE FROM xattrs WHERE path=?1", [normpath(path)])?;
-            db.execute(
-                "DELETE FROM overlay_metadata WHERE path=?1",
-                [normpath(path)],
-            )?;
+        {
+            let mut del_xattrs = db.prepare_cached("DELETE FROM xattrs WHERE path=?1")?;
+            let mut del_meta = db.prepare_cached("DELETE FROM overlay_metadata WHERE path=?1")?;
+            for path in plan.xattrs.keys().chain(plan.metadata.keys()) {
+                let norm = normpath_cow(path);
+                del_xattrs.execute([norm.as_ref()])?;
+                del_meta.execute([norm.as_ref()])?;
+            }
         }
         let mut dirs: Vec<&str> = Vec::new();
         for (rel, is_dir) in &plan.append_entries {
@@ -5555,16 +6070,17 @@ impl WriteOverlay {
         }
         reset_overlay_dir(&self.root)?;
         {
-            // Queue then database. A later replay must not resurrect rows
-            // this reset just deleted.
+            // Queue then database, then caches. A later replay must not
+            // resurrect rows this reset just deleted, and caches must clear
+            // before dropping `db`/`pending`.
             let mut pending = self.pending_rows.lock().expect("overlay pending rows");
             pending.clear();
             let db = self.db.lock().expect("overlay db");
             db.execute_batch(
                 "DELETE FROM files; DELETE FROM xattrs; DELETE FROM overlay_metadata;",
             )?;
+            self.clear_all_caches();
         }
-        self.tombstone_clear();
         Ok(())
     }
 
@@ -6066,31 +6582,39 @@ impl MountSource for WriteOverlay {
         if is_overlay_internal_path(path) {
             return None;
         }
-        let path = normpath(path);
-        if self.is_deleted(&path) && path != "/" {
+        let path = normpath_cow(path);
+        if path != "/" && self.is_deleted_norm(&path) {
             return None;
         }
-        let deleted: std::collections::HashSet<String> =
-            self.list_deleted(&path).into_iter().collect();
+        let folder = Self::dir_tombstone_folder(&path);
 
         let mut map = std::collections::BTreeMap::new();
+        let base = self.current_base();
 
-        if let Some(base_list) = self.current_base().list(&path) {
+        if let Some(base_list) = base.list(&path) {
+            let tombstones = self.tombstones.read().expect("overlay tombstones");
+            let deleted = tombstones.children_in(folder);
             match base_list {
                 ListResult::Infos(m) => {
                     for (k, v) in m {
-                        if !deleted.contains(&k) && !is_overlay_internal_name(&k) {
+                        if !deleted.is_some_and(|d| d.contains(&k)) && !is_overlay_internal_name(&k)
+                        {
                             map.insert(k, v);
                         }
                     }
                 }
                 ListResult::Names(names) => {
-                    for name in names {
-                        if deleted.contains(&name) || is_overlay_internal_name(&name) {
-                            continue;
-                        }
+                    let visible: Vec<String> = names
+                        .into_iter()
+                        .filter(|name| {
+                            !deleted.is_some_and(|d| d.contains(name))
+                                && !is_overlay_internal_name(name)
+                        })
+                        .collect();
+                    drop(tombstones);
+                    for name in visible {
                         let full = join(&path, &name);
-                        if let Some(fi) = self.current_base().lookup(&full, 0) {
+                        if let Some(fi) = base.lookup(&full, 0) {
                             map.insert(name, fi);
                         }
                     }
@@ -6101,9 +6625,11 @@ impl MountSource for WriteOverlay {
         // Overlay folder entries
         let real = self.realpath(&path);
         if let Ok(rd) = fs::read_dir(&real) {
+            let tombstones = self.tombstones.read().expect("overlay tombstones");
+            let deleted = tombstones.children_in(folder);
             for ent in rd.flatten() {
                 let name = ent.file_name().to_string_lossy().into_owned();
-                if is_overlay_internal_name(&name) || deleted.contains(&name) {
+                if is_overlay_internal_name(&name) || deleted.is_some_and(|d| d.contains(&name)) {
                     continue;
                 }
                 let full = join(&path, &name);
@@ -6113,14 +6639,22 @@ impl MountSource for WriteOverlay {
             }
         }
 
-        if path == "/" || !map.is_empty() || self.current_base().is_dir(&path) {
+        if path == "/" || !map.is_empty() || base.is_dir(&path) {
+            let meta_cache = self
+                .overlay_metadata
+                .read()
+                .expect("overlay metadata cache");
+            let has_meta = !meta_cache.is_empty();
             for (name, fi) in &mut map {
                 if overlay_info_path(fi).is_none() {
-                    self.apply_metadata(&join(&path, name), fi);
-                    fi.userdata.push(UserData::Other(format!(
-                        "overlay-meta:{}",
-                        join(&path, name)
-                    )));
+                    let full = join(&path, name);
+                    if has_meta {
+                        if let Some(attrs) = meta_cache.get(&full) {
+                            apply_overlay_metadata(attrs, fi);
+                        }
+                    }
+                    fi.userdata
+                        .push(UserData::Other(format!("overlay-meta:{full}")));
                 }
             }
             Some(ListResult::Infos(map))
@@ -6133,18 +6667,30 @@ impl MountSource for WriteOverlay {
         if is_overlay_internal_path(path) {
             return None;
         }
-        let path = normpath(path);
-        if self.is_deleted(&path) && path != "/" {
+        let path = normpath_cow(path);
+        if path != "/" && self.is_deleted_norm(&path) {
             return None;
         }
-        let deleted: HashSet<String> = self.list_deleted(&path).into_iter().collect();
+        let folder = Self::dir_tombstone_folder(&path);
         let mut by_name: BTreeMap<String, CheapDirent> = BTreeMap::new();
+        let base = self.current_base();
 
-        if let Some(base_dents) = self.current_base().list_dirents(&path) {
+        if let Some(base_dents) = base.list_dirents(&path) {
+            let tombstones = self.tombstones.read().expect("overlay tombstones");
+            let deleted = tombstones.children_in(folder);
+            let meta_cache = self
+                .overlay_metadata
+                .read()
+                .expect("overlay metadata cache");
+            let has_meta = !meta_cache.is_empty();
             for mut d in base_dents {
-                if !deleted.contains(&d.name) && !is_overlay_internal_name(&d.name) {
-                    if let Some(attrs) = self.metadata_for_path(&join(&path, &d.name)) {
-                        if let Some(mode) = attrs.mode {
+                if !deleted.is_some_and(|del| del.contains(&d.name))
+                    && !is_overlay_internal_name(&d.name)
+                {
+                    if has_meta {
+                        if let Some(mode) =
+                            meta_cache.get(&join(&path, &d.name)).and_then(|a| a.mode)
+                        {
                             d.mode = (d.mode & !0o7777) | (mode & 0o7777);
                         }
                     }
@@ -6155,9 +6701,11 @@ impl MountSource for WriteOverlay {
 
         let real = self.realpath(&path);
         if let Ok(rd) = fs::read_dir(&real) {
+            let tombstones = self.tombstones.read().expect("overlay tombstones");
+            let deleted = tombstones.children_in(folder);
             for ent in rd.flatten() {
                 let name = ent.file_name().to_string_lossy().into_owned();
-                if is_overlay_internal_name(&name) || deleted.contains(&name) {
+                if is_overlay_internal_name(&name) || deleted.is_some_and(|d| d.contains(&name)) {
                     continue;
                 }
                 let full = join(&path, &name);
@@ -6174,7 +6722,7 @@ impl MountSource for WriteOverlay {
             }
         }
 
-        if path == "/" || !by_name.is_empty() || self.current_base().is_dir(&path) {
+        if path == "/" || !by_name.is_empty() || base.is_dir(&path) {
             Some(by_name.into_values().collect())
         } else {
             None
@@ -6203,14 +6751,14 @@ impl MountSource for WriteOverlay {
         if is_overlay_internal_path(path) {
             return None;
         }
-        let path = normpath(path);
+        let path = normpath_cow(path);
         if path == "/" {
             let mut fi = create_root_file_info();
             fi.userdata.push(UserData::Other("overlay-meta:/".into()));
             self.apply_metadata(&path, &mut fi);
             return Some(fi);
         }
-        if self.is_deleted(&path) {
+        if self.is_deleted_norm(&path) {
             return None;
         }
         if let Some(fi) = self.overlay_file_info(&path) {
@@ -6282,6 +6830,20 @@ impl MountSource for WriteOverlay {
             .saturating_add(self.base.content_generation())
     }
 
+    fn supports_backing_extents(&self) -> bool {
+        self.current_base().supports_backing_extents()
+    }
+
+    fn backing_extent(&self, file_info: &FileInfo) -> Option<BackingExtent> {
+        if let Some(UserData::Other(s)) = file_info.userdata.last() {
+            if s.starts_with("overlay:") {
+                return None;
+            }
+        }
+        self.current_base()
+            .backing_extent(&without_overlay_meta(file_info))
+    }
+
     fn member_seek_is_cheap(&self, file_info: &FileInfo) -> bool {
         if let Some(UserData::Other(s)) = file_info.userdata.last() {
             if s.starts_with("overlay:") {
@@ -6304,6 +6866,56 @@ impl MountSource for WriteOverlay {
     }
 
     fn get_xattr(&self, file_info: &FileInfo, key: &str) -> Option<Vec<u8>> {
+        if let Some(UserData::Other(tag)) = file_info.userdata.last() {
+            if let Some(path) = tag.strip_prefix("overlay-meta:") {
+                let norm = normpath_cow(path);
+                if self.is_deleted_norm(&norm) {
+                    return None;
+                }
+                {
+                    let cache = self.xattrs_cache.read().expect("overlay xattrs cache");
+                    if let Some(rows) = cache.get(norm.as_ref()) {
+                        if let Some(val) = rows.get(key) {
+                            return val.clone();
+                        }
+                        if rows.contains_key("") {
+                            return None;
+                        }
+                    }
+                }
+                return self
+                    .current_base()
+                    .get_xattr(&without_overlay_meta(file_info), key);
+            }
+            if let Some(path) = tag.strip_prefix("overlay:") {
+                let norm = normpath_cow(path);
+                if self.is_deleted_norm(&norm) {
+                    return None;
+                }
+                {
+                    let cache = self.xattrs_cache.read().expect("overlay xattrs cache");
+                    if let Some(rows) = cache.get(norm.as_ref()) {
+                        if let Some(val) = rows.get(key) {
+                            return val.clone();
+                        }
+                        if rows.contains_key("") {
+                            return None;
+                        }
+                    }
+                }
+                // Overlays only store `user.*` xattrs, and CoW copies any base
+                // xattrs into `xattrs_cache` via `remember_base_xattrs`, so
+                // non-`user.*` lookups (e.g. `security.capability` on every write)
+                // fast-return `None` without touching base or SQLite.
+                if !key.starts_with("user.") {
+                    return None;
+                }
+                let base = self.current_base();
+                return base
+                    .lookup(&norm, 0)
+                    .and_then(|bfi| base.get_xattr(&bfi, key));
+            }
+        }
         if let Some(path) = overlay_info_path(file_info) {
             return self.xattrs_for_path(path).ok()?.remove(key);
         }
@@ -6314,6 +6926,8 @@ impl MountSource for WriteOverlay {
 #[cfg(test)]
 thread_local! {
     static FAIL_MANIFEST_PUBLISH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static CACHE_LOAD_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FAIL_RELAXED_SYNCFS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(all(test, not(windows)))]
@@ -6535,12 +7149,25 @@ fn source_xattrs(source: &dyn MountSource, fi: &FileInfo) -> BTreeMap<String, Ve
         .collect()
 }
 
+fn apply_overlay_metadata(attrs: &OverlayMetadata, fi: &mut FileInfo) {
+    if let Some(mode) = attrs.mode {
+        fi.mode = (fi.mode & !0o7777) | (mode & 0o7777);
+    }
+    if let Some(mtime) = attrs.mtime {
+        fi.mtime = mtime;
+    }
+    if let Some(atime) = attrs.atime {
+        set_info_atime(fi, atime);
+    }
+}
+
 fn merge_xattr_rows(
     db: &Connection,
     path: &str,
     attrs: &mut BTreeMap<String, Vec<u8>>,
 ) -> Result<()> {
-    let mut stmt = db.prepare("SELECT name,value FROM xattrs WHERE path=?1 ORDER BY name")?;
+    let mut stmt =
+        db.prepare_cached("SELECT name,value FROM xattrs WHERE path=?1 ORDER BY name")?;
     for row in stmt.query_map([path], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, Option<Vec<u8>>>(1)?))
     })? {
@@ -7292,16 +7919,36 @@ __inventory_value_1
 /// leaves `real` untouched and does not call `after_publish`. Any other
 /// persist error is returned the same way, so `Drop` refunds the reservation.
 /// Any error before the rename drops the temp.
+fn copy_buffered_256k<R: Read, W: Write>(reader: &mut R, writer: &mut W) -> io::Result<u64> {
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut copied = 0u64;
+    loop {
+        let n = match reader.read(&mut buf) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            other => other?,
+        };
+        if n == 0 {
+            break;
+        }
+        writer.write_all(&buf[..n])?;
+        copied += n as u64;
+    }
+    Ok(copied)
+}
+
 fn publish_cow_staging(
     dst: tempfile::NamedTempFile,
     real: &Path,
     attrs: Option<&OverlayMetadata>,
+    sync_durability: bool,
     before_persist: impl FnOnce(),
     after_publish: impl FnOnce(&File) -> Result<()>,
 ) -> Result<()> {
     if let Some(attrs) = attrs {
         set_host_metadata(dst.path(), attrs)?;
-        dst.as_file().sync_all()?;
+        if sync_durability {
+            dst.as_file().sync_all()?;
+        }
     }
     before_persist();
     match dst.persist_noclobber(real) {
@@ -7309,26 +7956,28 @@ fn publish_cow_staging(
             after_publish(&published)?;
             // Windows cannot open a directory as a File to fsync it.
             #[cfg(not(windows))]
-            if let Some(parent) = real.parent() {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = r###"internal-read:v1 {"id":"IR-B0188-M01","item":"ratarmount_compositing::write_overlay::publish_cow_staging","disposition":"out-of-family","category":"directory-handle-or-durability","reason":"parent directory handle for the post-rename fsync; reads no file content","creation":{"policy":"none","basis":"Existing input, admitted descriptor, or descriptor handoff; this baseline site creates no pathname."}}"###
-                )]
-                let r = {
-                    #[cfg(test)]
-                    {
-                        if FAIL_COW_DIR_FSYNC.replace(false) {
-                            Err(io::Error::other("injected directory fsync failure"))
-                        } else {
+            if sync_durability {
+                if let Some(parent) = real.parent() {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = r###"internal-read:v1 {"id":"IR-B0188-M01","item":"ratarmount_compositing::write_overlay::publish_cow_staging","disposition":"out-of-family","category":"directory-handle-or-durability","reason":"parent directory handle for the post-rename fsync; reads no file content","creation":{"policy":"none","basis":"Existing input, admitted descriptor, or descriptor handoff; this baseline site creates no pathname."}}"###
+                    )]
+                    let r = {
+                        #[cfg(test)]
+                        {
+                            if FAIL_COW_DIR_FSYNC.replace(false) {
+                                Err(io::Error::other("injected directory fsync failure"))
+                            } else {
+                                File::open(parent).and_then(|d| d.sync_all())
+                            }
+                        }
+                        #[cfg(not(test))]
+                        {
                             File::open(parent).and_then(|d| d.sync_all())
                         }
-                    }
-                    #[cfg(not(test))]
-                    {
-                        File::open(parent).and_then(|d| d.sync_all())
-                    }
-                };
-                r?;
+                    };
+                    r?;
+                }
             }
             Ok(())
         }
@@ -8527,11 +9176,67 @@ fn consume_rename_tx_failure_flag(flag: &AtomicU64) -> Option<OverlayError> {
     }
 }
 
+/// Flush the filesystem containing `root` (or `root` itself off Linux) before
+/// clearing the `relaxed_durability` marker under `PRAGMA synchronous = FULL`.
+fn sync_overlay_root_for_durability(root: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if FAIL_RELAXED_SYNCFS.replace(false) {
+        return Err(io::Error::other("injected relaxed syncfs failure"));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let root_fd = crate::overlay_seal::root(root)?;
+        if unsafe { libc::syncfs(root_fd.as_raw_fd()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let root_fd = crate::overlay_seal::root(root)?;
+        File::from(root_fd).sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = root;
+    }
+    Ok(())
+}
+
+/// True when `op` is a `Present` or `Deleted` for a path without rows
+/// (see [`WriteOverlay::persist_files_op_unless_redundant`]). Caller holds
+/// `pending_rows` and `db`.
+fn files_op_is_redundant_conn(db: &Connection, op: &PendingFilesOp) -> Result<bool> {
+    const PRESENT_SQL: &str = r#"SELECT EXISTS(SELECT 1 FROM "files" WHERE path=?1 AND name=?2)
+        OR EXISTS(SELECT 1 FROM overlay_metadata WHERE path=?3)"#;
+    const DELETED_SQL: &str = r#"SELECT EXISTS(SELECT 1 FROM "files" WHERE path=?1 AND name=?2)
+        OR EXISTS(SELECT 1 FROM overlay_metadata WHERE path=?3)
+        OR EXISTS(SELECT 1 FROM xattrs WHERE path=?3 AND name<>'')"#;
+    let (path, sql) = match op {
+        PendingFilesOp::Present { path, .. } => (path, PRESENT_SQL),
+        PendingFilesOp::Deleted {
+            path,
+            hides_base: false,
+            ..
+        } => (path, DELETED_SQL),
+        _ => return Ok(false),
+    };
+    let (folder, name) = WriteOverlay::split(path);
+    let any: bool = db
+        .prepare_cached(sql)?
+        .query_row(params![folder, name, path], |r| r.get(0))?;
+    Ok(!any)
+}
+
 /// Direct `files` write. Rename attempts run the one-shot before-tx hook
 /// before SQL. The injected failure counter lives in [`apply_pending_ops_sql`]
 /// so a failed replay restores through that function's error. The caller
-/// holds `pending_rows`.
-fn write_files_op_direct(ctx: &FilesWriteCtx<'_>, op: &PendingFilesOp) -> Result<()> {
+/// holds `pending_rows`. `on_commit` runs while `db` is still locked.
+fn write_files_op_direct(
+    ctx: &FilesWriteCtx<'_>,
+    op: &PendingFilesOp,
+    on_commit: impl FnOnce(),
+) -> Result<()> {
     // Drop the hook mutex before calling it. The hook may lock `db`.
     // It must not lock `pending_rows`: the caller already holds that queue.
     #[cfg(test)]
@@ -8547,6 +9252,7 @@ fn write_files_op_direct(ctx: &FilesWriteCtx<'_>, op: &PendingFilesOp) -> Result
         LockPoison::Strict,
         #[cfg(test)]
         Some(ctx.fail),
+        on_commit,
     )
 }
 
@@ -8555,6 +9261,7 @@ fn apply_pending_ops_sql(
     ops: &[PendingFilesOp],
     poison: LockPoison,
     #[cfg(test)] fail: Option<&AtomicU64>,
+    on_commit: impl FnOnce(),
 ) -> Result<()> {
     let db = lock_mutex(db, poison, "overlay db");
     let tx = db.unchecked_transaction()?;
@@ -8576,6 +9283,7 @@ fn apply_pending_ops_sql(
         }
     }
     tx.commit()?;
+    on_commit();
     Ok(())
 }
 
@@ -8587,85 +9295,87 @@ fn apply_files_op_sql(conn: &Connection, op: &PendingFilesOp) -> Result<()> {
             to,
             mode,
             hides_from,
+            reset_to_xattrs,
             xattrs,
         } => {
-            conn.execute("DELETE FROM overlay_metadata WHERE path=?1", [to])?;
-            conn.execute(
-                "UPDATE overlay_metadata SET path=?1 WHERE path=?2",
-                params![to, from],
-            )?;
-            conn.execute("DELETE FROM xattrs WHERE path=?1", [to])?;
-            conn.execute("DELETE FROM xattrs WHERE path=?1", [from])?;
-            conn.execute(
-                "INSERT INTO xattrs(path,name,value) VALUES (?1,'',NULL)",
-                [to],
-            )?;
-            for (name, value) in xattrs {
-                conn.execute(
-                    "INSERT INTO xattrs(path,name,value) VALUES (?1,?2,?3)",
-                    params![to, name, value],
-                )?;
+            conn.prepare_cached("DELETE FROM overlay_metadata WHERE path=?1")?
+                .execute([to])?;
+            conn.prepare_cached("UPDATE overlay_metadata SET path=?1 WHERE path=?2")?
+                .execute(params![to, from])?;
+            let deleted_to_xattrs = conn
+                .prepare_cached("DELETE FROM xattrs WHERE path=?1")?
+                .execute([to])?;
+            conn.prepare_cached("DELETE FROM xattrs WHERE path=?1")?
+                .execute([from])?;
+            if *reset_to_xattrs || deleted_to_xattrs > 0 || !xattrs.is_empty() {
+                conn.prepare_cached("INSERT INTO xattrs(path,name,value) VALUES (?1,'',NULL)")?
+                    .execute([to])?;
+            }
+            if !xattrs.is_empty() {
+                let mut stmt =
+                    conn.prepare_cached("INSERT INTO xattrs(path,name,value) VALUES (?1,?2,?3)")?;
+                for (name, value) in xattrs {
+                    stmt.execute(params![to, name, value])?;
+                }
             }
             let (to_folder, to_name) = WriteOverlay::split(to);
             let (from_folder, from_name) = WriteOverlay::split(from);
-            conn.execute(
-                r#"INSERT OR IGNORE INTO "files" (path,name,mode,deleted) VALUES (?1,?2,?3,0)"#,
-                params![to_folder, to_name, *mode as i64],
-            )?;
-            conn.execute(
-                r#"UPDATE "files" SET deleted = 0, mode = ?3 WHERE path = ?1 AND name = ?2"#,
-                params![to_folder, to_name, *mode as i64],
-            )?;
+            conn.prepare_cached(
+                r#"INSERT INTO "files" (path,name,mode,deleted) VALUES (?1,?2,?3,0)
+                   ON CONFLICT(path,name) DO UPDATE SET deleted = 0, mode = excluded.mode"#,
+            )?
+            .execute(params![to_folder, to_name, *mode as i64])?;
             if *hides_from {
-                conn.execute(
+                conn.prepare_cached(
                     r#"INSERT OR REPLACE INTO "files" (path,name,deleted) VALUES (?1,?2,1)"#,
-                    params![from_folder, from_name],
-                )?;
+                )?
+                .execute(params![from_folder, from_name])?;
             } else {
-                conn.execute(
-                    r#"DELETE FROM "files" WHERE path = ?1 AND name = ?2"#,
-                    params![from_folder, from_name],
-                )?;
+                conn.prepare_cached(r#"DELETE FROM "files" WHERE path = ?1 AND name = ?2"#)?
+                    .execute(params![from_folder, from_name])?;
             }
         }
-        PendingFilesOp::Deleted { path, hides_base } => {
-            conn.execute("DELETE FROM overlay_metadata WHERE path=?1", [path])?;
-            conn.execute("DELETE FROM xattrs WHERE path=?1", [path])?;
-            conn.execute(
-                "INSERT INTO xattrs(path,name,value) VALUES (?1,'',NULL)",
-                [path],
-            )?;
+        PendingFilesOp::Deleted {
+            path,
+            hides_base,
+            reset_xattrs,
+        } => {
+            conn.prepare_cached("DELETE FROM overlay_metadata WHERE path=?1")?
+                .execute([path])?;
+            let deleted_xattrs = conn
+                .prepare_cached("DELETE FROM xattrs WHERE path=?1")?
+                .execute([path])?;
+            if *reset_xattrs || deleted_xattrs > 0 {
+                conn.prepare_cached("INSERT INTO xattrs(path,name,value) VALUES (?1,'',NULL)")?
+                    .execute([path])?;
+            }
             let (folder, name) = WriteOverlay::split(path);
             if *hides_base {
-                conn.execute(
+                conn.prepare_cached(
                     r#"INSERT OR REPLACE INTO "files" (path,name,deleted) VALUES (?1,?2,1)"#,
-                    params![folder, name],
-                )?;
+                )?
+                .execute(params![folder, name])?;
             } else {
-                conn.execute(
-                    r#"DELETE FROM "files" WHERE path = ?1 AND name = ?2"#,
-                    params![folder, name],
-                )?;
+                conn.prepare_cached(r#"DELETE FROM "files" WHERE path = ?1 AND name = ?2"#)?
+                    .execute(params![folder, name])?;
             }
         }
         PendingFilesOp::Present { path, mode } => {
-            conn.execute("DELETE FROM overlay_metadata WHERE path=?1", [path])?;
+            conn.prepare_cached("DELETE FROM overlay_metadata WHERE path=?1")?
+                .execute([path])?;
             let (folder, name) = WriteOverlay::split(path);
-            conn.execute(
-                r#"INSERT OR IGNORE INTO "files" (path,name,mode,deleted) VALUES (?1,?2,?3,0)"#,
-                params![folder, name, *mode as i64],
-            )?;
-            conn.execute(
-                r#"UPDATE "files" SET deleted = 0, mode = ?3 WHERE path = ?1 AND name = ?2"#,
-                params![folder, name, *mode as i64],
-            )?;
+            conn.prepare_cached(
+                r#"INSERT INTO "files" (path,name,mode,deleted) VALUES (?1,?2,?3,0)
+                   ON CONFLICT(path,name) DO UPDATE SET deleted = 0, mode = excluded.mode"#,
+            )?
+            .execute(params![folder, name, *mode as i64])?;
         }
         PendingFilesOp::ClearDeleted { path } => {
             let (folder, name) = WriteOverlay::split(path);
-            conn.execute(
-                r#"UPDATE "files" SET deleted = 0 WHERE path = ?1 AND name = ?2"#,
-                params![folder, name],
-            )?;
+            conn.prepare_cached(
+                r#"UPDATE "files" SET deleted = 0 WHERE path = ?1 AND name = ?2 AND deleted != 0"#,
+            )?
+            .execute(params![folder, name])?;
         }
     }
     Ok(())
@@ -8691,12 +9401,14 @@ fn clear_tombstones_with_host_files(
         return Ok(());
     }
     let tx = conn.transaction()?;
-    for path in &shadowed {
-        let (folder, name) = WriteOverlay::split(path);
-        tx.execute(
-            r#"UPDATE "files" SET deleted = 0 WHERE path = ?1 AND name = ?2"#,
-            params![folder, name],
+    {
+        let mut stmt = tx.prepare_cached(
+            r#"UPDATE "files" SET deleted = 0 WHERE path = ?1 AND name = ?2 AND deleted != 0"#,
         )?;
+        for path in &shadowed {
+            let (folder, name) = WriteOverlay::split(path);
+            stmt.execute(params![folder, name])?;
+        }
     }
     tx.commit()?;
     for path in &shadowed {
@@ -8747,17 +9459,57 @@ fn tombstone_set_from_conn(conn: &Connection) -> rusqlite::Result<HashSet<String
     Ok(out)
 }
 
+fn overlay_metadata_from_conn(
+    conn: &Connection,
+) -> rusqlite::Result<HashMap<String, OverlayMetadata>> {
+    let mut stmt = conn.prepare("SELECT path,mode,atime,mtime FROM overlay_metadata")?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            OverlayMetadata {
+                mode: r.get(1)?,
+                atime: r.get(2)?,
+                mtime: r.get(3)?,
+                ..Default::default()
+            },
+        ))
+    })?;
+    let mut out = HashMap::new();
+    for row in rows {
+        let (path, attrs) = row?;
+        out.insert(normpath(&path), attrs);
+    }
+    Ok(out)
+}
+
+type XattrCacheMap = HashMap<String, BTreeMap<String, Option<Vec<u8>>>>;
+
+fn xattrs_cache_from_conn(conn: &Connection) -> rusqlite::Result<XattrCacheMap> {
+    let mut stmt = conn.prepare("SELECT path,name,value FROM xattrs")?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<Vec<u8>>>(2)?,
+        ))
+    })?;
+    let mut out: XattrCacheMap = HashMap::new();
+    for row in rows {
+        let (path, name, value) = row?;
+        out.entry(normpath(&path)).or_default().insert(name, value);
+    }
+    Ok(out)
+}
+
 fn delete_overlay_files_row(db: &Connection, rel: &str) -> Result<()> {
-    db.execute(
-        "DELETE FROM overlay_metadata WHERE path=?1",
-        [normpath(rel)],
-    )?;
-    db.execute("DELETE FROM xattrs WHERE path=?1", [normpath(rel)])?;
-    let (folder, name) = WriteOverlay::split(rel);
-    db.execute(
-        r#"DELETE FROM "files" WHERE path = ?1 AND name = ?2"#,
-        params![folder, name],
-    )?;
+    let norm = normpath_cow(rel);
+    db.prepare_cached("DELETE FROM overlay_metadata WHERE path=?1")?
+        .execute([norm.as_ref()])?;
+    db.prepare_cached("DELETE FROM xattrs WHERE path=?1")?
+        .execute([norm.as_ref()])?;
+    let (folder, name) = WriteOverlay::split(&norm);
+    db.prepare_cached(r#"DELETE FROM "files" WHERE path = ?1 AND name = ?2"#)?
+        .execute(params![folder, name])?;
     Ok(())
 }
 
