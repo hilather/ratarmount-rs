@@ -1387,7 +1387,10 @@ impl SqliteIndex {
         conn.execute_batch(CREATE_TABLES_SQL)?;
         // Python creates compression side tables lazily; we ensure them on build so
         // writers can store seek indexes without a separate ensure step.
-        conn.execute_batch(CREATE_COMPRESSION_TABLES_SQL)?;
+        Self::with_savepoint(&conn, "ratarmount_open_comp", |conn| {
+            conn.execute_batch(CREATE_COMPRESSION_TABLES_SQL)?;
+            Ok(())
+        })?;
         Ok(Self {
             path: path_buf,
             conn: BudgetConnection::new(conn)?,
@@ -1594,11 +1597,25 @@ impl SqliteIndex {
             }
             drop(rows);
             drop(stmt);
-            // Release SQLite's read-only page cache now that MemIndex holds the
-            // hot working set, avoiding duplicate private RAM across sandboxes.
-            let _ = conn.execute_batch("PRAGMA shrink_memory;");
+            Self::release_readonly_cache_after_mem_index(conn);
             Ok(builder.finish())
         })
+    }
+
+    fn release_readonly_cache_after_mem_index(conn: &Connection) {
+        // Do NOT run `PRAGMA shrink_memory;` here: bundled SQLite compiles with
+        // `SQLITE_ENABLE_MEMORY_MANAGEMENT` (`pcache1.separateCache = 0`), so
+        // `sqlite3_db_release_memory()` temporarily zeroes the process-wide
+        // `PGroup::nMaxPage` and evicts clean pages from every other connection
+        // in the process (thrashing concurrent readers and causing concurrent
+        // WAL writers to reload page 1 and bump `dbFileVers` nondeterministically).
+        // Lowering this connection's `cache_size` from the 64 MiB load budget to
+        // 256 KiB trims idle read-only cache without zeroing sibling connections'
+        // budgets. When a global MemoryBudget is active, `BudgetConnection`
+        // already enforces the tighter per-connection cap.
+        if !ratarmount_core::budget::MemoryBudget::global().enabled() {
+            let _ = conn.execute_batch("PRAGMA cache_size = -256;");
+        }
     }
 
     /// Finalize MemIndex from the insert-time builder, or load from SQLite.
@@ -1618,7 +1635,7 @@ impl SqliteIndex {
                 self.mem = Some(b.finish());
                 if self.read_only && !self.compact_only {
                     let _ = self.with_conn(|conn| {
-                        let _ = conn.execute_batch("PRAGMA shrink_memory;");
+                        Self::release_readonly_cache_after_mem_index(conn);
                         Ok(())
                     });
                 }
@@ -3101,7 +3118,10 @@ impl SqliteIndex {
             PRAGMA locking_mode = NORMAL;
             "#,
         )?;
-        conn.execute_batch(CREATE_COMPRESSION_TABLES_SQL)?;
+        Self::with_savepoint(&conn, "ratarmount_open_comp", |conn| {
+            conn.execute_batch(CREATE_COMPRESSION_TABLES_SQL)?;
+            Ok(())
+        })?;
         let idx = Self {
             path: Some(path.to_path_buf()),
             conn: BudgetConnection::new(conn)?,
@@ -3122,6 +3142,26 @@ impl SqliteIndex {
         Ok(idx)
     }
 
+    fn with_savepoint<T>(
+        conn: &Connection,
+        name: &str,
+        f: impl FnOnce(&Connection) -> Result<T>,
+    ) -> Result<T> {
+        conn.execute_batch(&format!("SAVEPOINT \"{name}\""))?;
+        match f(conn) {
+            Ok(value) => {
+                conn.execute_batch(&format!("RELEASE SAVEPOINT \"{name}\""))?;
+                Ok(value)
+            }
+            Err(err) => {
+                let _ = conn.execute_batch(&format!(
+                    "ROLLBACK TO SAVEPOINT \"{name}\"; RELEASE SAVEPOINT \"{name}\""
+                ));
+                Err(err)
+            }
+        }
+    }
+
     /// Ensure Python compression side tables exist (`CREATE IF NOT EXISTS`).
     ///
     /// Safe to call multiple times. No-op on read-only indexes (returns error).
@@ -3130,8 +3170,10 @@ impl SqliteIndex {
             return Err(IndexError::Invalid("index is read-only".into()));
         }
         self.with_conn(|conn| {
-            conn.execute_batch(CREATE_COMPRESSION_TABLES_SQL)?;
-            Ok(())
+            Self::with_savepoint(conn, "ratarmount_ensure_comp", |conn| {
+                conn.execute_batch(CREATE_COMPRESSION_TABLES_SQL)?;
+                Ok(())
+            })
         })
     }
 
@@ -3157,10 +3199,12 @@ impl SqliteIndex {
             return Err(IndexError::Invalid("index is read-only".into()));
         }
         self.with_conn(|conn| {
-            for table in COMPRESSION_TABLE_NAMES {
-                conn.execute(&format!("DROP TABLE IF EXISTS \"{table}\""), [])?;
-            }
-            Ok(())
+            Self::with_savepoint(conn, "ratarmount_clear_comp", |conn| {
+                for table in COMPRESSION_TABLE_NAMES {
+                    conn.execute(&format!("DROP TABLE IF EXISTS \"{table}\""), [])?;
+                }
+                Ok(())
+            })
         })
     }
 
@@ -3189,23 +3233,25 @@ impl SqliteIndex {
             return Err(IndexError::Invalid("index is read-only".into()));
         }
         self.with_conn(|conn| {
-            conn.execute(
-                &format!("DROP TABLE IF EXISTS \"{COMPRESSION_TABLE_GZIPINDEXES}\""),
-                [],
-            )?;
-            conn.execute(
-                &format!("DROP TABLE IF EXISTS \"{COMPRESSION_TABLE_GZIPINDEX}\""),
-                [],
-            )?;
-            conn.execute(
-                &format!("CREATE TABLE \"{COMPRESSION_TABLE_GZIPINDEX}\" ( \"data\" BLOB )"),
-                [],
-            )?;
-            conn.execute(
-                &format!("INSERT INTO \"{COMPRESSION_TABLE_GZIPINDEX}\" (data) VALUES (?1)"),
-                params![blob],
-            )?;
-            Ok(())
+            Self::with_savepoint(conn, "ratarmount_set_gzip_blob", |conn| {
+                conn.execute(
+                    &format!("DROP TABLE IF EXISTS \"{COMPRESSION_TABLE_GZIPINDEXES}\""),
+                    [],
+                )?;
+                conn.execute(
+                    &format!("DROP TABLE IF EXISTS \"{COMPRESSION_TABLE_GZIPINDEX}\""),
+                    [],
+                )?;
+                conn.execute(
+                    &format!("CREATE TABLE \"{COMPRESSION_TABLE_GZIPINDEX}\" ( \"data\" BLOB )"),
+                    [],
+                )?;
+                conn.execute(
+                    &format!("INSERT INTO \"{COMPRESSION_TABLE_GZIPINDEX}\" (data) VALUES (?1)"),
+                    params![blob],
+                )?;
+                Ok(())
+            })
         })
     }
 
@@ -3218,33 +3264,37 @@ impl SqliteIndex {
             return Err(IndexError::Invalid("index is read-only".into()));
         }
         self.with_conn(|conn| {
-            let has_indexes = table_exists(conn, COMPRESSION_TABLE_GZIPINDEXES)?;
-            let has_index = table_exists(conn, COMPRESSION_TABLE_GZIPINDEX)?;
-            if !has_indexes {
-                conn.execute(
-                    &format!("CREATE TABLE \"{COMPRESSION_TABLE_GZIPINDEXES}\" ( \"data\" BLOB )"),
-                    [],
-                )?;
-                if has_index {
-                    // Migrate legacy single-blob rows, then drop singular table.
+            Self::with_savepoint(conn, "ratarmount_append_gzip_blob", |conn| {
+                let has_indexes = table_exists(conn, COMPRESSION_TABLE_GZIPINDEXES)?;
+                let has_index = table_exists(conn, COMPRESSION_TABLE_GZIPINDEX)?;
+                if !has_indexes {
                     conn.execute(
                         &format!(
-                            "INSERT INTO \"{COMPRESSION_TABLE_GZIPINDEXES}\" (data)
-                             SELECT data FROM \"{COMPRESSION_TABLE_GZIPINDEX}\""
+                            "CREATE TABLE \"{COMPRESSION_TABLE_GZIPINDEXES}\" ( \"data\" BLOB )"
                         ),
                         [],
                     )?;
-                    conn.execute(
-                        &format!("DROP TABLE IF EXISTS \"{COMPRESSION_TABLE_GZIPINDEX}\""),
-                        [],
-                    )?;
+                    if has_index {
+                        // Migrate legacy single-blob rows, then drop singular table.
+                        conn.execute(
+                            &format!(
+                                "INSERT INTO \"{COMPRESSION_TABLE_GZIPINDEXES}\" (data)
+                                 SELECT data FROM \"{COMPRESSION_TABLE_GZIPINDEX}\""
+                            ),
+                            [],
+                        )?;
+                        conn.execute(
+                            &format!("DROP TABLE IF EXISTS \"{COMPRESSION_TABLE_GZIPINDEX}\""),
+                            [],
+                        )?;
+                    }
                 }
-            }
-            conn.execute(
-                &format!("INSERT INTO \"{COMPRESSION_TABLE_GZIPINDEXES}\" (data) VALUES (?1)"),
-                params![blob],
-            )?;
-            Ok(())
+                conn.execute(
+                    &format!("INSERT INTO \"{COMPRESSION_TABLE_GZIPINDEXES}\" (data) VALUES (?1)"),
+                    params![blob],
+                )?;
+                Ok(())
+            })
         })
     }
 
@@ -3262,19 +3312,21 @@ impl SqliteIndex {
             return Err(IndexError::Invalid("index is read-only".into()));
         }
         self.with_conn(|conn| {
-            conn.execute(
-                &format!("DROP TABLE IF EXISTS \"{COMPRESSION_TABLE_GZTOOLINDEX}\""),
-                [],
-            )?;
-            conn.execute(
-                &format!("CREATE TABLE \"{COMPRESSION_TABLE_GZTOOLINDEX}\" ( \"data\" BLOB )"),
-                [],
-            )?;
-            conn.execute(
-                &format!("INSERT INTO \"{COMPRESSION_TABLE_GZTOOLINDEX}\" (data) VALUES (?1)"),
-                params![blob],
-            )?;
-            Ok(())
+            Self::with_savepoint(conn, "ratarmount_set_gztool_blob", |conn| {
+                conn.execute(
+                    &format!("DROP TABLE IF EXISTS \"{COMPRESSION_TABLE_GZTOOLINDEX}\""),
+                    [],
+                )?;
+                conn.execute(
+                    &format!("CREATE TABLE \"{COMPRESSION_TABLE_GZTOOLINDEX}\" ( \"data\" BLOB )"),
+                    [],
+                )?;
+                conn.execute(
+                    &format!("INSERT INTO \"{COMPRESSION_TABLE_GZTOOLINDEX}\" (data) VALUES (?1)"),
+                    params![blob],
+                )?;
+                Ok(())
+            })
         })
     }
 
@@ -3284,17 +3336,19 @@ impl SqliteIndex {
             return Err(IndexError::Invalid("index is read-only".into()));
         }
         self.with_conn(|conn| {
-            conn.execute(
-                &format!(
-                    "CREATE TABLE IF NOT EXISTS \"{COMPRESSION_TABLE_GZTOOLINDEX}\" ( \"data\" BLOB )"
-                ),
-                [],
-            )?;
-            conn.execute(
-                &format!("INSERT INTO \"{COMPRESSION_TABLE_GZTOOLINDEX}\" (data) VALUES (?1)"),
-                params![blob],
-            )?;
-            Ok(())
+            Self::with_savepoint(conn, "ratarmount_append_gztool_blob", |conn| {
+                conn.execute(
+                    &format!(
+                        "CREATE TABLE IF NOT EXISTS \"{COMPRESSION_TABLE_GZTOOLINDEX}\" ( \"data\" BLOB )"
+                    ),
+                    [],
+                )?;
+                conn.execute(
+                    &format!("INSERT INTO \"{COMPRESSION_TABLE_GZTOOLINDEX}\" (data) VALUES (?1)"),
+                    params![blob],
+                )?;
+                Ok(())
+            })
         })
     }
 
@@ -3353,22 +3407,28 @@ impl SqliteIndex {
         if self.read_only {
             return Err(IndexError::Invalid("index is read-only".into()));
         }
+        // Single atomic transaction (SAVEPOINT nests cleanly if caller already
+        // called begin_write()): keeps page 1 dirty/pinned across DROP+CREATE+INSERT
+        // so WAL header change-counter increments once deterministically regardless
+        // of concurrent page-cache pressure.
         self.with_conn(|conn| {
-            conn.execute(&format!("DROP TABLE IF EXISTS \"{table}\""), [])?;
-            conn.execute(
-                &format!(
-                    "CREATE TABLE \"{table}\" (
-                        \"blockoffset\" INTEGER PRIMARY KEY,
-                        \"dataoffset\" INTEGER
-                    )"
-                ),
-                [],
-            )?;
-            let mut stmt = conn.prepare(&format!("INSERT INTO \"{table}\" VALUES (?1, ?2)"))?;
-            for &(blockoffset, dataoffset) in blocks {
-                stmt.execute(params![blockoffset, dataoffset])?;
-            }
-            Ok(())
+            Self::with_savepoint(conn, "ratarmount_write_blocks", |conn| {
+                conn.execute(&format!("DROP TABLE IF EXISTS \"{table}\""), [])?;
+                conn.execute(
+                    &format!(
+                        "CREATE TABLE \"{table}\" (
+                            \"blockoffset\" INTEGER PRIMARY KEY,
+                            \"dataoffset\" INTEGER
+                        )"
+                    ),
+                    [],
+                )?;
+                let mut stmt = conn.prepare(&format!("INSERT INTO \"{table}\" VALUES (?1, ?2)"))?;
+                for &(blockoffset, dataoffset) in blocks {
+                    stmt.execute(params![blockoffset, dataoffset])?;
+                }
+                Ok(())
+            })
         })
     }
 
@@ -5896,6 +5956,243 @@ mod tests {
             mem.lookup("/dir/nulloh", 0).unwrap(),
             sql.lookup("/dir/nulloh", 0).unwrap(),
         );
+    }
+
+    fn read_sqlite_header_counters(path: &Path) -> (u32, u32) {
+        let bytes = std::fs::read(path).unwrap();
+        assert!(bytes.len() >= 100, "sqlite file too small: {}", bytes.len());
+        let cc = u32::from_be_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
+        let vvf = u32::from_be_bytes([bytes[92], bytes[93], bytes[94], bytes[95]]);
+        (cc, vvf)
+    }
+
+    fn build_published_wal_fixture(path: &Path) {
+        let mut idx = SqliteIndex::create_writable(Some(path)).unwrap();
+        idx.begin_write().unwrap();
+        for i in 0..8 {
+            let name = format!("f{i}.txt");
+            idx.insert_file(
+                "",
+                &name,
+                i * 1024,
+                i * 1024 + 512,
+                16,
+                1.0,
+                0o100644,
+                0,
+                "",
+                0,
+                0,
+                true,
+                false,
+                false,
+                0,
+            )
+            .unwrap();
+        }
+        idx.store_versions("0.3.0").unwrap();
+        idx.store_metadata_key_value("backendName", "SQLiteIndexedTar")
+            .unwrap();
+        idx.commit_write().unwrap();
+        idx.publish_tmp().unwrap();
+        drop(idx);
+    }
+
+    /// Regression: `load_mem_index` and `seal_mem_index` must not call
+    /// `PRAGMA shrink_memory;`, which in bundled SQLite (`SQLITE_ENABLE_MEMORY_MANAGEMENT`
+    /// -> shared global `pcache1.grp`) zeroes `pGroup->nMaxPage` and evicts clean
+    /// page 1 from unrelated WAL connections, causing subsequent WAL commits on
+    /// those connections to reload `dbFileVers` and bump the header change counter.
+    #[test]
+    fn regression_load_and_seal_mem_index_do_not_evict_sibling_wal_page_one() {
+        // Run in an isolated process so sibling unit tests that explicitly
+        // exercise global `PRAGMA shrink_memory;` cannot perturb SQLite's
+        // process-wide `pcache1.grp` while we check `load_mem_index` / `seal_mem_index`.
+        const CHILD_ENV: &str = "RATARMOUNT_NO_SHRINK_EVICT_TEST";
+        let name = std::thread::current().name().unwrap().to_string();
+        if std::env::var(CHILD_ENV).ok().as_deref() != Some(&name) {
+            assert!(std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--nocapture"])
+                .env(CHILD_ENV, &name)
+                .status()
+                .unwrap()
+                .success());
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let target_path = dir.path().join("target.index.sqlite");
+        let sibling_path = dir.path().join("sibling.index.sqlite");
+        let sealed_path = dir.path().join("sealed.index.sqlite");
+        build_published_wal_fixture(&target_path);
+        build_published_wal_fixture(&sibling_path);
+
+        let (cc0, vvf0) = read_sqlite_header_counters(&target_path);
+        assert_eq!(cc0, vvf0);
+
+        // Open a WAL writer on target_path and run Tx 1 modifying page 1.
+        let target_conn = Connection::open(&target_path).unwrap();
+        target_conn
+            .execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")
+            .unwrap();
+        target_conn
+            .execute(r#"DROP TABLE IF EXISTS "zstdblocks""#, [])
+            .unwrap();
+
+        // Deterministically force the exact interleaving on the same thread:
+        // open a sibling index (load_mem_index) and seal a newly built index
+        // (seal_mem_index) between Tx 1 and Tx 2 of target_conn.
+        let sibling_ro = SqliteIndex::open_read_only(&sibling_path).unwrap();
+        assert!(sibling_ro.has_mem_index());
+        let sibling_cache: i64 = sibling_ro
+            .with_conn(|c| Ok(c.query_row("PRAGMA cache_size", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(
+            sibling_cache, -256,
+            "load_mem_index should trim this connection's cache_size without global shrink_memory"
+        );
+
+        let sealed_ro = {
+            let idx = SqliteIndex::create_writable(Some(&sealed_path)).unwrap();
+            idx.begin_write().unwrap();
+            idx.insert_file(
+                "", "x.txt", 0, 512, 4, 1.0, 0o100644, 0, "", 0, 0, true, false, false, 0,
+            )
+            .unwrap();
+            idx.commit_write().unwrap();
+            idx.into_read_only().unwrap()
+        };
+        assert!(sealed_ro.has_mem_index());
+        let sealed_cache: i64 = sealed_ro
+            .with_conn(|c| Ok(c.query_row("PRAGMA cache_size", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(
+            sealed_cache, -256,
+            "seal_mem_index should trim this connection's cache_size without global shrink_memory"
+        );
+
+        // Run Tx 2 modifying page 1 on target_conn, then checkpoint. Because
+        // target_conn's page 1 stayed cached, dbFileVers was NOT reloaded from WAL
+        // and the header change counter advances by +1 (not +2).
+        target_conn
+            .execute(
+                r#"CREATE TABLE "zstdblocks" ("blockoffset" INTEGER PRIMARY KEY, "dataoffset" INTEGER)"#,
+                [],
+            )
+            .unwrap();
+        let busy: i64 = target_conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(busy, 0);
+        drop(target_conn);
+
+        let (cc_after, vvf_after) = read_sqlite_header_counters(&target_path);
+        assert_eq!(
+            (cc_after, vvf_after),
+            (cc0 + 1, cc0 + 1),
+            "sibling load_mem_index/seal_mem_index must not evict target WAL page 1"
+        );
+    }
+
+    /// Regression: compression side-table writers execute in a single atomic
+    /// transaction so WAL header change-counter increments once deterministically
+    /// even under concurrent global `PRAGMA shrink_memory;` pressure.
+    #[test]
+    fn regression_compression_side_table_writes_atomic_under_shrink_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let clean_path = dir.path().join("clean.index.sqlite");
+        let raced_path = dir.path().join("raced.index.sqlite");
+        let shrink_db_path = dir.path().join("shrink.sqlite");
+        build_published_wal_fixture(&clean_path);
+        build_published_wal_fixture(&raced_path);
+        let (cc0, _) = read_sqlite_header_counters(&clean_path);
+
+        let blocks: Vec<(i64, i64)> = (0..32).map(|i| (i * 512, i * 1024)).collect();
+
+        // Baseline without interference.
+        {
+            let w = SqliteIndex::open_writable(&clean_path).unwrap();
+            w.set_zstd_blocks(&blocks).unwrap();
+            w.wal_checkpoint_truncate().unwrap();
+        }
+        let clean_bytes = std::fs::read(&clean_path).unwrap();
+        let (clean_cc, clean_vvf) = read_sqlite_header_counters(&clean_path);
+        assert_eq!(
+            (clean_cc, clean_vvf),
+            (cc0 + 1, cc0 + 1),
+            "set_zstd_blocks must commit in a single WAL transaction"
+        );
+
+        // Concurrent thread hammering PRAGMA shrink_memory on an unrelated connection.
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = std::sync::Arc::clone(&stop);
+        let bg = std::thread::spawn(move || {
+            let conn = Connection::open(&shrink_db_path).unwrap();
+            conn.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (1);")
+                .unwrap();
+            while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = conn.execute_batch("PRAGMA shrink_memory;");
+            }
+        });
+
+        for _ in 0..8 {
+            let w = SqliteIndex::open_writable(&raced_path).unwrap();
+            w.set_zstd_blocks(&blocks).unwrap();
+            w.wal_checkpoint_truncate().unwrap();
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        bg.join().unwrap();
+
+        // Re-run once from a fresh published fixture under the same shrink storm
+        // and verify byte-for-byte identity with clean_bytes.
+        let raced_exact = dir.path().join("raced-exact.index.sqlite");
+        build_published_wal_fixture(&raced_exact);
+        let stop2 = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop2_bg = std::sync::Arc::clone(&stop2);
+        let shrink_db_path2 = dir.path().join("shrink2.sqlite");
+        let bg2 = std::thread::spawn(move || {
+            let conn = Connection::open(&shrink_db_path2).unwrap();
+            conn.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (1);")
+                .unwrap();
+            while !stop2_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = conn.execute_batch("PRAGMA shrink_memory;");
+            }
+        });
+        {
+            let w = SqliteIndex::open_writable(&raced_exact).unwrap();
+            w.set_zstd_blocks(&blocks).unwrap();
+            w.wal_checkpoint_truncate().unwrap();
+        }
+        stop2.store(true, std::sync::atomic::Ordering::Relaxed);
+        bg2.join().unwrap();
+
+        assert_eq!(
+            std::fs::read(&raced_exact).unwrap(),
+            clean_bytes,
+            "set_zstd_blocks sidecar bytes must be identical even under global shrink_memory"
+        );
+
+        // Verify bzip2, gzip, and gztool side-table writers also commit in one tx (+1 cc).
+        for (name, action) in [("bzip2", 0u8), ("gzip", 1u8), ("gztool", 2u8)] {
+            let p = dir.path().join(format!("{name}.index.sqlite"));
+            build_published_wal_fixture(&p);
+            let (before_cc, _) = read_sqlite_header_counters(&p);
+            {
+                let w = SqliteIndex::open_writable(&p).unwrap();
+                match action {
+                    0 => w.set_bzip2_blocks(&blocks).unwrap(),
+                    1 => w.set_gzip_index_blob(b"dummy-rgzi-blob").unwrap(),
+                    _ => w.set_gztool_index_blob(b"dummy-gztool-blob").unwrap(),
+                }
+                w.wal_checkpoint_truncate().unwrap();
+            }
+            let (after_cc, after_vvf) = read_sqlite_header_counters(&p);
+            assert_eq!(
+                (after_cc, after_vvf),
+                (before_cc + 1, before_cc + 1),
+                "{name} side-table write must advance WAL header change counter by exactly 1"
+            );
+        }
     }
 
     /// Extract-all keyset skips dumpdir/generated; newest-wins `fullpath > ?`.

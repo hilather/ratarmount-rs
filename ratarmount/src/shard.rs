@@ -832,6 +832,55 @@ pub(super) mod tests {
         }
     }
 
+    /// Regression: concurrent global SQLite `PRAGMA shrink_memory;` pressure
+    /// during parallel sharding must not perturb the sidecar header change
+    /// counter (`index_sha256`) or bytes across worker counts.
+    #[test]
+    fn regression_shards_sidecar_deterministic_under_cache_shrink_pressure() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("input");
+        fs::create_dir(&input).unwrap();
+        dataset(&input);
+
+        let one = temp.path().join("one");
+        let a = run(&args(&input, &one, &["--frame-size", "1K"])).unwrap();
+
+        let shrink_db = temp.path().join("shrink.sqlite");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let bg = std::thread::spawn(move || {
+            let conn = rusqlite::Connection::open(&shrink_db).unwrap();
+            conn.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (1);")
+                .unwrap();
+            while !stop_bg.load(Ordering::Relaxed) {
+                let _ = conn.execute_batch("PRAGMA shrink_memory;");
+            }
+        });
+
+        let four = temp.path().join("four");
+        let b = run(&args(&input, &four, &["--frame-size", "1K", "-j", "4"])).unwrap();
+
+        stop.store(true, Ordering::Relaxed);
+        bg.join().unwrap();
+
+        assert_eq!(a.shards.len(), b.shards.len());
+        for shard in &a.shards {
+            let idx_name = shard.index.as_ref().unwrap();
+            assert_eq!(
+                fs::read(one.join(idx_name)).unwrap(),
+                fs::read(four.join(idx_name)).unwrap(),
+                "sidecar {idx_name} bytes must stay identical under global cache shrink pressure"
+            );
+        }
+        assert_eq!(
+            fs::read(one.join("shards.json")).unwrap(),
+            fs::read(four.join("shards.json")).unwrap()
+        );
+    }
+
     /// Regression: uncompressed TAR data extents must be block-aligned even with PAX long names.
     #[test]
     fn regression_shards_align_member_data_extents() {

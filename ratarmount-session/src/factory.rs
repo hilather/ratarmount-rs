@@ -2982,6 +2982,10 @@ fn persist_gzip_index_blob(
     let blob = gzip.export_seek_index_blob();
     match open_or_create_writable_index(ip) {
         Ok(mut idx) => {
+            if let Err(e) = idx.begin_write() {
+                eprintln!("info: could not begin transaction for gzip blob: {e}");
+                return;
+            }
             if let Err(e) = idx.ensure_compression_tables() {
                 eprintln!("info: could not ensure compression tables for gzip blob: {e}");
                 return;
@@ -2996,6 +3000,10 @@ fn persist_gzip_index_blob(
             }
             if let Err(e) = idx.store_tarstats_for_path(gzip.path()) {
                 eprintln!("info: could not store tarstats for gzip index: {e}");
+            }
+            if let Err(e) = idx.commit_write() {
+                eprintln!("info: could not commit gzip seek index transaction: {e}");
+                return;
             }
             if let Err(e) = idx.publish_tmp() {
                 eprintln!("info: could not publish gzip index {}: {e}", ip.display());
@@ -3213,6 +3221,10 @@ fn persist_rapidgzip_index_blob(
     };
     match open_or_create_writable_index(ip) {
         Ok(mut idx) => {
+            if let Err(e) = idx.begin_write() {
+                eprintln!("info: could not begin transaction for rapidgzip blob: {e}");
+                return;
+            }
             if let Err(e) = idx.ensure_compression_tables() {
                 eprintln!("info: could not ensure compression tables for gzip blob: {e}");
                 return;
@@ -3227,6 +3239,10 @@ fn persist_rapidgzip_index_blob(
             }
             if let Err(e) = idx.store_tarstats_for_path(shared.path()) {
                 eprintln!("info: could not store tarstats for rapidgzip index: {e}");
+            }
+            if let Err(e) = idx.commit_write() {
+                eprintln!("info: could not commit rapidgzip GZIDX transaction: {e}");
+                return;
             }
             if let Err(e) = idx.publish_tmp() {
                 eprintln!(
@@ -3558,6 +3574,10 @@ fn store_zstd_blocks_in_index(
     };
     match open_or_create_writable_index(ip) {
         Ok(mut idx) => {
+            if let Err(e) = idx.begin_write() {
+                eprintln!("info: could not begin transaction for zstdblocks: {e}");
+                return;
+            }
             if let Err(e) = idx.ensure_compression_tables() {
                 eprintln!("info: could not ensure compression tables for zstdblocks: {e}");
                 return;
@@ -3574,6 +3594,10 @@ fn store_zstd_blocks_in_index(
                 if let Err(e) = idx.store_tarstats_for_path(ap) {
                     eprintln!("info: could not store tarstats for zstdblocks index: {e}");
                 }
+            }
+            if let Err(e) = idx.commit_write() {
+                eprintln!("info: could not commit zstdblocks transaction: {e}");
+                return;
             }
             if let Err(e) = idx.publish_tmp() {
                 eprintln!(
@@ -3767,6 +3791,10 @@ fn store_bzip2_blocks_in_index(
     };
     match open_or_create_writable_index(ip) {
         Ok(mut idx) => {
+            if let Err(e) = idx.begin_write() {
+                eprintln!("info: could not begin transaction for bzip2blocks: {e}");
+                return;
+            }
             if let Err(e) = idx.ensure_compression_tables() {
                 eprintln!("info: could not ensure compression tables for bzip2blocks: {e}");
                 return;
@@ -3783,6 +3811,10 @@ fn store_bzip2_blocks_in_index(
                 if let Err(e) = idx.store_tarstats_for_path(ap) {
                     eprintln!("info: could not store tarstats for bzip2blocks index: {e}");
                 }
+            }
+            if let Err(e) = idx.commit_write() {
+                eprintln!("info: could not commit bzip2blocks transaction: {e}");
+                return;
             }
             if let Err(e) = idx.publish_tmp() {
                 eprintln!(
