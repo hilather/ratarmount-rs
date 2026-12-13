@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Benchmark: shared RO ratarmount + per-task kernel overlayfs + PEP 552 unchecked-hash .pyc.
+"""Benchmark: shared RO ratarmount + per-task kernel overlayfs + PEP 552 .pyc precompilation.
 
 Compares N isolated Python import + read/write tasks across:
   1. plain-extracted              - direct extracted directory + per-task scratch
   2. per-task-ratarmount-w        - one `ratarmount -w` FUSE daemon per task
   3. shared-ro-kernel-overlay     - ONE shared RO `ratarmount` + `ratarmount overlay-run` (tmpfs, userxattr,volatile)
-  4. shared-ro-kernel-overlay-pyc - same shared RO + kernel overlay over a `--precompile-python=unchecked-hash` shard
+  4. shared-ro-kernel-overlay-pyc - same shared RO + kernel overlay over a `--precompile-python` shard
+                                    (defaults to safe `checked-hash`; pass `--pyc-mode unchecked-hash` for immutable RO trees)
 """
 from __future__ import annotations
 
@@ -140,11 +141,11 @@ def probe_kernel_overlay(ratarmount_bin: str, probe_dir: Path) -> None:
         raise Skip(f"unprivileged kernel overlayfs unavailable: {res.stderr.strip()}")
 
 
-def pack_shard(ratarmount_bin: str, src: Path, out_dir: Path, precompile_pyc: bool) -> Path:
+def pack_shard(ratarmount_bin: str, src: Path, out_dir: Path, pyc_mode: str | None) -> Path:
     argv = [ratarmount_bin, "shard", str(src), "-o", str(out_dir), "--size", "1G"]
     env = None
-    if precompile_pyc:
-        argv.append("--precompile-python=unchecked-hash")
+    if pyc_mode is not None:
+        argv.append(f"--precompile-python={pyc_mode}")
         # Ensure compiled .pyc bytecode tags match the exact Python interpreter running the benchmark.
         env = os.environ.copy()
         env["RATARMOUNT_PYTHON"] = sys.executable
@@ -160,8 +161,8 @@ def run_benchmark(r, work: Path) -> None:
     src_tree = work / "python-src"
     generate_python_tree(src_tree, args.modules)
 
-    plain_archive = pack_shard(ratarmount_bin, src_tree, work / "shards-plain", precompile_pyc=False)
-    pyc_archive = pack_shard(ratarmount_bin, src_tree, work / "shards-pyc", precompile_pyc=True)
+    plain_archive = pack_shard(ratarmount_bin, src_tree, work / "shards-plain", pyc_mode=None)
+    pyc_archive = pack_shard(ratarmount_bin, src_tree, work / "shards-pyc", pyc_mode=args.pyc_mode)
 
     summary = []
 
@@ -302,7 +303,7 @@ def run_benchmark(r, work: Path) -> None:
 
     r.case("shared-ro-kernel-overlay", case_shared_ro_overlay)
 
-    # Case 4: Shared RO `ratarmount` FUSE mount + per-task `ratarmount overlay-run` + PEP 552 unchecked-hash .pyc.
+    # Case 4: Shared RO `ratarmount` FUSE mount + per-task `ratarmount overlay-run` + PEP 552 .pyc.
     def case_shared_ro_overlay_pyc():
         fuse_available()
         probe_kernel_overlay(ratarmount_bin, src_tree)
@@ -335,7 +336,7 @@ def run_benchmark(r, work: Path) -> None:
             measure(
                 "shared-ro-kernel-overlay-pyc",
                 one,
-                "single shared RO FUSE mount + overlay-run + --precompile-python=unchecked-hash",
+                f"single shared RO FUSE mount + overlay-run + --precompile-python={args.pyc_mode}",
             )
 
     r.case("shared-ro-kernel-overlay-pyc", case_shared_ro_overlay_pyc)
@@ -351,5 +352,11 @@ if __name__ == "__main__":
     p.add_argument("--tasks", type=positive, default=16, help="total isolated tasks to run")
     p.add_argument("--workers", type=positive, default=8, help="concurrent task workers")
     p.add_argument("--modules", type=positive, default=150, help="number of Python modules to import per task")
+    p.add_argument(
+        "--pyc-mode",
+        choices=["checked-hash", "unchecked-hash"],
+        default="checked-hash",
+        help="PEP 552 mode for --precompile-python (default: checked-hash; use unchecked-hash only for immutable RO trees)",
+    )
     p.add_argument("--skip-per-task-fuse", action="store_true", help="skip the slower per-task ratarmount -w case")
     sys.exit(main("shared-overlay", p.parse_args(), run_benchmark))

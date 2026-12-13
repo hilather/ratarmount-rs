@@ -1,7 +1,16 @@
 //! Integration tests for `ratarmount overlay-run` and `ratarmount shard --precompile-python`.
+//!
+//! Set `RATARMOUNT_REQUIRE_KERNEL_OVERLAY_TESTS=1` in CI or dedicated Linux lanes to turn any
+//! missing prerequisite (unprivileged userns/overlayfs, `/dev/fuse`, `fusermount3`, `python3`)
+//! into a hard test failure instead of a skip.
+//!
+//! Note for Ubuntu 24.04+ runners: AppArmor restricts unprivileged user namespaces by default;
+//! enable them with `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` (or an
+//! AppArmor profile permitting `userns`) to execute these real-kernel tests.
 
 #![cfg(target_os = "linux")]
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::fs::PermissionsExt;
@@ -16,10 +25,22 @@ fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_ratarmount")
 }
 
+fn require_kernel_overlay_tests() -> bool {
+    std::env::var_os("RATARMOUNT_REQUIRE_KERNEL_OVERLAY_TESTS").as_deref() == Some(OsStr::new("1"))
+}
+
+fn skip_or_fail(reason: &str) -> bool {
+    if require_kernel_overlay_tests() {
+        panic!("RATARMOUNT_REQUIRE_KERNEL_OVERLAY_TESTS=1: {reason}");
+    }
+    eprintln!("skip: {reason}");
+    false
+}
+
 fn overlay_run_available() -> bool {
     let probe_dir = match tempfile::tempdir() {
         Ok(d) => d,
-        Err(_) => return false,
+        Err(e) => return skip_or_fail(&format!("failed creating probe tempdir: {e}")),
     };
     let out = Command::new(bin())
         .args(["overlay-run", "--lower"])
@@ -28,24 +49,17 @@ fn overlay_run_available() -> bool {
         .output();
     match out {
         Ok(o) if o.status.success() => true,
-        Ok(o) => {
-            eprintln!(
-                "skip: unprivileged kernel overlayfs unavailable: {}",
-                String::from_utf8_lossy(&o.stderr).trim()
-            );
-            false
-        }
-        Err(e) => {
-            eprintln!("skip: failed probing overlay-run: {e}");
-            false
-        }
+        Ok(o) => skip_or_fail(&format!(
+            "unprivileged kernel overlayfs unavailable: {}",
+            String::from_utf8_lossy(&o.stderr).trim()
+        )),
+        Err(e) => skip_or_fail(&format!("failed probing overlay-run: {e}")),
     }
 }
 
 fn fuse_available() -> bool {
     if !Path::new("/dev/fuse").exists() {
-        eprintln!("skip: /dev/fuse unavailable");
-        return false;
+        return skip_or_fail("/dev/fuse unavailable");
     }
     let ok = Command::new("fusermount3")
         .arg("--version")
@@ -54,8 +68,20 @@ fn fuse_available() -> bool {
         .status()
         .is_ok();
     if !ok {
-        eprintln!("skip: fusermount3 unavailable");
-        return false;
+        return skip_or_fail("fusermount3 unavailable");
+    }
+    true
+}
+
+fn python3_available() -> bool {
+    let ok = Command::new("python3")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok();
+    if !ok {
+        return skip_or_fail("python3 unavailable");
     }
     true
 }
@@ -129,6 +155,7 @@ fn regression_kernel_overlay_isolates_writes_and_preserves_uid() {
     if !overlay_run_available() {
         return;
     }
+    eprintln!("kernel_overlay: executed real-kernel test regression_kernel_overlay_isolates_writes_and_preserves_uid");
 
     let tmp = tempfile::tempdir().unwrap();
     let lower_top = tmp.path().join("lower_top");
@@ -258,6 +285,7 @@ fn regression_kernel_overlay_over_shared_ro_fuse_mount() {
     if !overlay_run_available() || !fuse_available() {
         return;
     }
+    eprintln!("kernel_overlay: executed real-kernel test regression_kernel_overlay_over_shared_ro_fuse_mount");
 
     let tmp = tempfile::tempdir().unwrap();
     let src = tmp.path().join("src");
@@ -365,19 +393,12 @@ test ! -e removable.txt
     );
 }
 
-/// Regression: `ratarmount shard --precompile-python` must pack PEP 552 `unchecked-hash`
-/// `.pyc` files without mutating the source tree, and Python must import them cleanly
-/// without writing any `.pyc` copy-ups into an overlay upper directory.
+/// Regression: explicit `ratarmount shard --precompile-python=unchecked-hash` must pack
+/// PEP 552 `unchecked-hash` `.pyc` files (bit_field == 1) without mutating the source tree,
+/// and Python must import them cleanly without writing any `.pyc` copy-ups into an overlay upperdir.
 #[test]
 fn regression_shard_precompile_python_unchecked_hash() {
-    if Command::new("python3")
-        .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_err()
-    {
-        eprintln!("skip: python3 unavailable");
+    if !python3_available() {
         return;
     }
 
@@ -401,12 +422,12 @@ fn regression_shard_precompile_python_unchecked_hash() {
         .arg(&src)
         .arg("-o")
         .arg(&shards_dir)
-        .arg("--precompile-python")
+        .arg("--precompile-python=unchecked-hash")
         .output()
         .unwrap();
     assert!(
         shard_out.status.success(),
-        "shard --precompile-python failed: {}",
+        "shard --precompile-python=unchecked-hash failed: {}",
         String::from_utf8_lossy(&shard_out.stderr)
     );
 
@@ -470,6 +491,7 @@ fn regression_shard_precompile_python_unchecked_hash() {
 
     // 3. End-to-end import check over RO FUSE + kernel overlay (or extracted RO tree if FUSE/userns unavailable).
     if fuse_available() && overlay_run_available() {
+        eprintln!("kernel_overlay: executed real-kernel test regression_shard_precompile_python_unchecked_hash");
         let ro_mnt = tmp.path().join("ro-pyc-mnt");
         let _ro_mount = RoFuseMount::start(&archive, &ro_mnt, "demo_pkg/__init__.py");
         let upper = tmp.path().join("pyc-upper");
@@ -552,6 +574,146 @@ print("IMPORT_OK")
     }
 }
 
+/// Regression: bare `ratarmount shard --precompile-python` must default to PEP 552 `checked-hash`
+/// (`bit_field == 3`) so editing a precompiled `.py` file inside a writable `overlay-run` upper
+/// layer causes Python to import the updated code rather than the stale lower `.pyc`.
+#[test]
+fn regression_shard_precompile_python_default_checked_hash_sees_writable_edits() {
+    if !python3_available() {
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("py_src");
+    fs::create_dir_all(src.join("edit_pkg")).unwrap();
+    fs::write(
+        src.join("edit_pkg/__init__.py"),
+        b"from .val import get_value\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("edit_pkg/val.py"),
+        b"def get_value():\n    return 'original'\n",
+    )
+    .unwrap();
+
+    let shards_dir = tmp.path().join("shards");
+    let shard_out = Command::new(bin())
+        .arg("shard")
+        .arg(&src)
+        .arg("-o")
+        .arg(&shards_dir)
+        .arg("--precompile-python")
+        .output()
+        .unwrap();
+    assert!(
+        shard_out.status.success(),
+        "shard --precompile-python failed: {}",
+        String::from_utf8_lossy(&shard_out.stderr)
+    );
+
+    // 1. Source directory must not be mutated.
+    assert!(!src.join("edit_pkg/__pycache__").exists());
+
+    // 2. Verify PEP 552 `checked-hash` bit_field == 3 on all generated .pyc entries.
+    let archive = shards_dir.join("shard-000000.tar.zst");
+    let index = shards_dir.join("shard-000000.tar.zst.index.sqlite");
+    let session = Session::open(OpenRequest {
+        source: SourceSpec::Path(archive.clone()),
+        index: IndexPolicy::Explicit,
+        explicit_index: Some(index.clone()),
+        extra_dirs: Vec::new(),
+        password: None,
+        recursive: false,
+        recursion_depth: None,
+        parallelization: Default::default(),
+        recreate: Recreate::Never,
+    })
+    .unwrap();
+
+    let conn = rusqlite::Connection::open(&index).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT path, name FROM files WHERE name LIKE '%.pyc' ORDER BY path, name")
+        .unwrap();
+    let pyc_paths: Vec<String> = stmt
+        .query_map([], |r| {
+            let p: String = r.get(0)?;
+            let n: String = r.get(1)?;
+            Ok(format!("{}/{}", p.trim_start_matches('/'), n))
+        })
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(
+        pyc_paths.len(),
+        2,
+        "expected 2 .pyc entries, got {pyc_paths:?}"
+    );
+    for pyc in &pyc_paths {
+        let mut bytes = Vec::new();
+        session
+            .read_range(ReadRequest {
+                path: pyc.clone(),
+                offset: 0,
+                max_len: 1024 * 1024,
+            })
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        assert!(bytes.len() >= 16);
+        let bit_field = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        assert_eq!(
+            bit_field, 3,
+            "bare --precompile-python must emit PEP 552 checked-hash bit_field == 3 for {pyc}, got {bit_field}"
+        );
+    }
+
+    // 3. End-to-end writable overlay-run check: edit edit_pkg/val.py in the writable upper layer
+    // and confirm Python imports the UPDATED code rather than stale lower bytecode.
+    if !fuse_available() || !overlay_run_available() {
+        return;
+    }
+    eprintln!("kernel_overlay: executed real-kernel test regression_shard_precompile_python_default_checked_hash_sees_writable_edits");
+
+    let ro_mnt = tmp.path().join("ro-checked-mnt");
+    let _ro_mount = RoFuseMount::start(&archive, &ro_mnt, "edit_pkg/val.py");
+
+    let run_out = Command::new(bin())
+        .args(["overlay-run", "--lower"])
+        .arg(&ro_mnt)
+        .args(["--tmpfs", "64m", "--", "sh", "-eu", "-c"])
+        .arg(
+            r#"
+python3 -I -c '
+import os, sys
+sys.path.insert(0, os.getcwd())
+import edit_pkg
+assert edit_pkg.get_value() == "original", edit_pkg.get_value()
+'
+cat > edit_pkg/val.py <<'EOF'
+def get_value():
+    return 'edited-in-upper'
+EOF
+python3 -I -c '
+import os, sys
+sys.path.insert(0, os.getcwd())
+import edit_pkg
+assert edit_pkg.get_value() == "edited-in-upper", f"stale pyc imported: {edit_pkg.get_value()}"
+print("EDIT_SEEN_OK")
+'
+"#,
+        )
+        .output()
+        .unwrap();
+    assert!(
+        run_out.status.success(),
+        "checked-hash writable edit test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run_out.stdout),
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&run_out.stdout).contains("EDIT_SEEN_OK"));
+}
+
 /// Regression: `overlay-run` must handle special chars (`:`, `,`, spaces) in lower/upper paths,
 /// omit `volatile` by default for persistent `--upper`, forward `SIGTERM` cleanly (exit 143 +
 /// temp dir cleanup), preserve POSIX `127`/`126` exec exit codes, and refuse `--chdir` traversal.
@@ -560,6 +722,7 @@ fn regression_kernel_overlay_special_chars_signals_and_exec_errors() {
     if !overlay_run_available() {
         return;
     }
+    eprintln!("kernel_overlay: executed real-kernel test regression_kernel_overlay_special_chars_signals_and_exec_errors");
 
     let tmp = tempfile::tempdir().unwrap();
     let lower_special = tmp.path().join("dir:with,comma and space");
@@ -690,6 +853,7 @@ fn regression_kernel_overlay_read_only_worker_pool_over_shared_ro_fuse() {
     if !overlay_run_available() || !fuse_available() {
         return;
     }
+    eprintln!("kernel_overlay: executed real-kernel test regression_kernel_overlay_read_only_worker_pool_over_shared_ro_fuse");
 
     let tmp = tempfile::tempdir().unwrap();
     let src = tmp.path().join("src");

@@ -79,13 +79,17 @@ pub(super) struct ShardArgs {
     #[arg(long)]
     no_index: bool,
     /// Precompile `.py` files into PEP 552 `.pyc` entries without mutating the input directory.
-    /// Defaults to `unchecked-hash` when passed without a value (`--precompile-python=MODE` or `--precompile-python MODE`).
+    /// Bare `--precompile-python` defaults to `checked-hash` (validates source hashes so edits to
+    /// `.py` files in writable overlays are always respected). Explicit
+    /// `--precompile-python=unchecked-hash` skips source-hash validation and is ONLY valid for
+    /// immutable read-only trees that are never modified (edits to `.py` files in writable
+    /// overlays will silently be ignored).
     #[arg(
         long,
         value_enum,
         num_args = 0..=1,
         require_equals = true,
-        default_missing_value = "unchecked-hash",
+        default_missing_value = "checked-hash",
         value_name = "MODE"
     )]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -712,8 +716,9 @@ pub(super) fn run(args: &ShardArgs) -> Result<Manifest> {
     if args.precompile_python == Some(PycInvalidationMode::Timestamp) && !args.keep_metadata {
         return Err(
             "--precompile-python=timestamp requires --keep-metadata (otherwise normalized archive \
-             mtimes invalidate every .pyc); use --precompile-python=unchecked-hash (default) or \
-             --precompile-python=checked-hash for deterministic normalized shards"
+             mtimes invalidate every .pyc); use --precompile-python=checked-hash (default) or \
+             --precompile-python=unchecked-hash (for immutable read-only trees only) for \
+             deterministic normalized shards"
                 .into(),
         );
     }
@@ -1358,7 +1363,7 @@ pub(super) mod tests {
         assert_eq!(bare.input_dir, Path::new("input"));
         assert_eq!(
             bare.precompile_python,
-            Some(PycInvalidationMode::UncheckedHash)
+            Some(PycInvalidationMode::CheckedHash)
         );
 
         let spaced = crate::parse_args_from([
@@ -1368,14 +1373,30 @@ pub(super) mod tests {
             "-o",
             "out",
             "--precompile-python",
-            "checked-hash",
+            "unchecked-hash",
         ])
         .unwrap()
         .shard
         .unwrap();
         assert_eq!(
             spaced.precompile_python,
-            Some(PycInvalidationMode::CheckedHash)
+            Some(PycInvalidationMode::UncheckedHash)
+        );
+
+        let equals_unchecked = crate::parse_args_from([
+            "ratarmount",
+            "shard",
+            "input",
+            "-o",
+            "out",
+            "--precompile-python=unchecked-hash",
+        ])
+        .unwrap()
+        .shard
+        .unwrap();
+        assert_eq!(
+            equals_unchecked.precompile_python,
+            Some(PycInvalidationMode::UncheckedHash)
         );
 
         let equals = crate::parse_args_from([
@@ -1413,18 +1434,13 @@ pub(super) mod tests {
 
         let out_a = temp.path().join("out_a");
         let out_b = temp.path().join("out_b");
-        let out_checked = temp.path().join("out_checked");
+        let out_unchecked = temp.path().join("out_unchecked");
         let m_a = run(&args(&input, &out_a, &["--precompile-python"])).unwrap();
-        let m_b = run(&args(
+        let m_b = run(&args(&input, &out_b, &["--precompile-python=checked-hash"])).unwrap();
+        let m_unchecked = run(&args(
             &input,
-            &out_b,
-            &["--precompile-python=unchecked-hash"],
-        ))
-        .unwrap();
-        let m_checked = run(&args(
-            &input,
-            &out_checked,
-            &["--precompile-python", "checked-hash"],
+            &out_unchecked,
+            &["--precompile-python", "unchecked-hash"],
         ))
         .unwrap();
 
@@ -1432,7 +1448,7 @@ pub(super) mod tests {
         assert!(!input.join("pkg/__pycache__").exists());
         assert!(!input.join("__pycache__").exists());
 
-        // Determinism: two runs produce byte-identical shard archives and manifests.
+        // Determinism: bare --precompile-python matches explicit --precompile-python=checked-hash.
         assert_eq!(m_a.shards.len(), 1);
         assert_eq!(
             fs::read(out_a.join(&m_a.shards[0].name)).unwrap(),
@@ -1483,8 +1499,10 @@ pub(super) mod tests {
                 );
             }
         };
-        check_bit_field(&out_a, &m_a.shards[0].name, 1);
-        check_bit_field(&out_checked, &m_checked.shards[0].name, 3);
+        // Bare --precompile-python defaults to safe PEP 552 `checked-hash` (bit_field == 3).
+        check_bit_field(&out_a, &m_a.shards[0].name, 3);
+        // Explicit --precompile-python=unchecked-hash produces bit_field == 1.
+        check_bit_field(&out_unchecked, &m_unchecked.shards[0].name, 1);
 
         // `--precompile-python=timestamp` without `--keep-metadata` must be refused before creating output.
         let out_ts_refused = temp.path().join("out_ts_refused");
@@ -1497,7 +1515,7 @@ pub(super) mod tests {
         assert!(!out_ts_refused.exists());
 
         // `--keep-metadata --precompile-python` must be byte-for-byte reproducible across runs,
-        // even when time advances between invocations (both unchecked-hash and timestamp modes).
+        // even when time advances between invocations (both checked-hash and timestamp modes).
         let out_km1 = temp.path().join("out_km1");
         let out_km2 = temp.path().join("out_km2");
         let m_km1 = run(&args(
@@ -1520,7 +1538,7 @@ pub(super) mod tests {
         check_bit_field(&out_km1, &m_km1.shards[0].name, 0);
 
         // Pre-existing stale __pycache__/*.pyc in input must be replaced cleanly in the shard
-        // (no duplicate TAR entries, bit_field becomes 1) without mutating the source file.
+        // (no duplicate TAR entries, bit_field becomes 3 for default checked-hash) without mutating source.
         let stale_input = temp.path().join("stale_input");
         fs::create_dir_all(stale_input.join("pkg/__pycache__")).unwrap();
         fs::write(stale_input.join("pkg/mod_a.py"), b"A = 7\n").unwrap();
@@ -1545,7 +1563,7 @@ pub(super) mod tests {
         let m_stale = run(&args(&stale_input, &out_stale, &["--precompile-python"])).unwrap();
         // Source stale file on disk must remain untouched.
         assert_eq!(fs::read(&stale_pyc).unwrap(), stale_bytes);
-        // Shard must contain exactly one .pyc entry (no duplicate) with unchecked-hash bit_field == 1.
+        // Shard must contain exactly one .pyc entry (no duplicate) with default checked-hash bit_field == 3.
         let stale_index = out_stale.join(format!("{}.index.sqlite", m_stale.shards[0].name));
         let conn = rusqlite::Connection::open(&stale_index).unwrap();
         let pyc_count: i64 = conn
@@ -1575,7 +1593,7 @@ pub(super) mod tests {
                 fresh_bytes[6],
                 fresh_bytes[7]
             ]),
-            1
+            3
         );
     }
 }

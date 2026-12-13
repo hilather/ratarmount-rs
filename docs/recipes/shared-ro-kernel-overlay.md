@@ -23,40 +23,48 @@ combining:
 2. **Per-task Linux kernel `overlayfs` via `ratarmount overlay-run`** using
    unprivileged user + mount namespaces (`userxattr,volatile`) over a private
    `tmpfs` upper layer.
-3. **PEP 552 `unchecked-hash` `.pyc` bytecode** packed directly into the archive
-   via `ratarmount shard --precompile-python`.
+3. **PEP 552 hash-based `.pyc` bytecode** packed directly into the archive via
+   `ratarmount shard --precompile-python` (safe `checked-hash` by default, or
+   explicit `--precompile-python=unchecked-hash` for immutable read-only trees).
 
 ---
 
-## Step 1: Pack the archive with PEP 552 `unchecked-hash` `.pyc` files
+## Step 1: Pack the archive with PEP 552 hash-based `.pyc` files
 
 `ratarmount shard --precompile-python` compiles `.py` files into a temporary
 staging tree and packs their PEP 3147 `__pycache__/*.pyc` files into the shard
 **without mutating the source directory**:
 
 ```sh
+# Safe default (`checked-hash`): validates source hashes so edits to `.py` files
+# in writable overlays are always respected.
 ratarmount shard ./my-python-env -o ./shards --precompile-python
+
+# Explicit opt-in for strictly immutable read-only environments (`--read-only`):
+ratarmount shard ./my-python-env -o ./shards --precompile-python=unchecked-hash
 ```
 
-The default invalidation mode is `unchecked-hash` (you can also pass
-`--precompile-python=checked-hash` or `--precompile-python=timestamp`).
+The default invalidation mode for bare `--precompile-python` is **`checked-hash`**
+(you can also pass `--precompile-python=unchecked-hash` or
+`--precompile-python=timestamp --keep-metadata`).
 
-### Why `unchecked-hash` matters
+### Choosing between `checked-hash` (default) and `unchecked-hash` (read-only opt-in)
 
 PEP 552 defines three `.pyc` header modes (stored in bytes `4..8`, little-endian
 `bit_field`):
 
 | Mode | `bit_field` | Behavior on `import` |
 | --- | --- | --- |
-| `timestamp` | `0` | Stats `.py`, compares `mtime` and size; fails whenever archive/overlay `mtime` differs (such as deterministic `--mtime 0` shards). |
-| `checked-hash` | `3` | Reads and hashes the `.py` source on every import to validate `.pyc`. |
-| `unchecked-hash` | `1` | Trusts the `.pyc` directly without reading or hashing `.py`, and never triggers `__pycache__` copy-up writes into the overlay upper layer. |
+| `timestamp` | `0` | Stats `.py`, compares `mtime` and size; fails whenever archive/overlay `mtime` differs (such as deterministic `--mtime 0` shards). Requires `--keep-metadata`. |
+| `checked-hash` (default) | `3` | Validates the `.py` source hash on import. Works with normalized `--mtime 0` shards, avoids bytecode recompilation / `__pycache__` copy-up when `.py` is unchanged, AND safely sees edits to `.py` files in writable overlays. |
+| `unchecked-hash` (read-only opt-in) | `1` | Trusts the `.pyc` directly without reading or hashing `.py`, and never triggers `__pycache__` copy-up writes. **Only valid for immutable `--read-only` trees that are never modified** — edits to `.py` files in a writable overlay will silently be ignored! |
 
 Because `ratarmount shard` normalizes archive timestamps (`--mtime 0` by
-default) and read-only archives are immutable, `unchecked-hash` guarantees 100%
-`.pyc` cache hits across tasks, avoids ~1,500 `.py` `stat()` / read / compile
-operations per task on large scientific Python stacks, and produces zero
-`__pycache__` copy-ups.
+default), hash-based `.pyc` files avoid the timestamp invalidation storm across
+tasks. Use the default `checked-hash` whenever tasks might edit `.py` files in a
+writable overlay; opt into `--precompile-python=unchecked-hash` only for
+strictly read-only shared environments (such as a read-only Python venv mounted
+with `ratarmount overlay-run --read-only`).
 
 ---
 
@@ -200,7 +208,8 @@ ratarmount overlay-run \
 
 Run the included benchmark comparing plain extracted directories, per-task
 `ratarmount -w`, shared RO FUSE + `overlay-run`, and shared RO FUSE +
-`overlay-run` + `--precompile-python=unchecked-hash`:
+`overlay-run` + `--precompile-python` (defaults to safe `checked-hash`; pass
+`--pyc-mode unchecked-hash` to benchmark immutable read-only `.pyc` mode):
 
 ```sh
 RATARMOUNT_BIN=./target/release/ratarmount \
@@ -212,6 +221,12 @@ RATARMOUNT_BIN=./target/release/ratarmount \
 - **Linux 5.11+** with unprivileged user namespaces enabled
   (`kernel.unprivileged_userns_clone=1` on kernels with that sysctl, and
   unprivileged userns permitted by AppArmor/seccomp).
+- **Ubuntu 24.04+ AppArmor userns restriction**: Ubuntu 24.04 restricts
+  unprivileged user namespaces by default via AppArmor. Enable them with
+  `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` (or install
+  an AppArmor profile granting `userns` to `ratarmount`). In CI lanes where
+  real-kernel tests must not silently skip, set
+  `RATARMOUNT_REQUIRE_KERNEL_OVERLAY_TESTS=1`.
 - **Non-Linux hosts (macOS/BSD/Windows)**: `ratarmount overlay-run` exits with a
   clear error; use `ratarmount -w` / `--overlay-tmpfs` or `ratarmount sandbox`
   instead.
