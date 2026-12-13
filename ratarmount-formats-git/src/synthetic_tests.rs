@@ -1015,6 +1015,87 @@ fn regression_synthetic_cache_hits_run_concurrently_under_shared_lock() {
     });
 }
 
+/// Regression: threads racing on a cold synthetic cache miss (`lock_shared` ->
+/// unlock -> `lock` upgrade) must all succeed with identical data and publish
+/// exactly one cache entry without leaving staging directories behind.
+#[test]
+fn regression_synthetic_git_concurrent_cache_miss_publishes_once() {
+    use std::sync::{Arc, Barrier};
+
+    const THREADS: usize = 4;
+    let dir = test_dir();
+    let path = dir.path().join("repo");
+    let (_, first, _, _) = fixture(&path);
+    let cache = dir.path().join("cache");
+    // Pre-create private cache root so all threads open the same root inode
+    // and synchronize right inside the shared-lock phase on a cold miss.
+    fs::create_dir(&cache).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let barrier = Arc::new(Barrier::new(THREADS));
+    let results: Vec<(Vec<u8>, Vec<u8>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let barrier = Arc::clone(&barrier);
+                let path = &path;
+                let cache = &cache;
+                scope.spawn(move || {
+                    super::synthetic::AFTER_CACHE_LOCK.with(|hook| {
+                        *hook.borrow_mut() = Some(Box::new(move |_| {
+                            // All threads hold LOCK_SH simultaneously here before
+                            // seeing NotFound and racing through unlock -> LOCK_EX.
+                            barrier.wait();
+                        }));
+                    });
+                    let src = GitMountSource::open(path, Some(&first.to_string()))
+                        .unwrap()
+                        .with_synthetic_head(cache)
+                        .unwrap();
+                    let head_fi = src.lookup("/.git/refs/heads/sandbox", 0).unwrap();
+                    let mut head = Vec::new();
+                    src.open(&head_fi, 0)
+                        .unwrap()
+                        .read_to_end(&mut head)
+                        .unwrap();
+                    let index_fi = src.lookup("/.git/index", 0).unwrap();
+                    let mut index = Vec::new();
+                    src.open(&index_fi, 0)
+                        .unwrap()
+                        .read_to_end(&mut index)
+                        .unwrap();
+                    (head, index)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    for pair in &results[1..] {
+        assert_eq!(
+            pair, &results[0],
+            "all racing threads must observe identical data"
+        );
+    }
+    let entries: Vec<_> = fs::read_dir(&cache).unwrap().map(|e| e.unwrap()).collect();
+    assert_eq!(
+        entries.len(),
+        1,
+        "exactly one cache entry must be published (no leftover staging dirs): {:?}",
+        entries.iter().map(|e| e.file_name()).collect::<Vec<_>>()
+    );
+    assert!(entries[0].file_type().unwrap().is_dir());
+    assert!(
+        !entries[0]
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".building-"),
+        "published entry must not be a staging directory"
+    );
+}
+
 /// Regression: `.git/index` mtime must not be pushed into the future past wall-clock
 /// `now`, so a same-size edit on a fresh commit (`commit_time == now_secs`) is still
 /// detected by Git's racy-git check instead of silently reporting clean.
