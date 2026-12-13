@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -175,10 +175,225 @@ fn write_negative_mtime(output: &mut impl Write, mtime: i64) -> Result<()> {
     Ok(())
 }
 
-fn export_git(args: &GitSnapshotArgs, output: &mut impl Write) -> Result<i32> {
-    use ratarmount_compress::ZstdFrameWriter;
+/// Write-through SHA-256 hasher and byte counter.
+///
+/// Every byte accepted by the underlying writer is hashed and counted in a
+/// single streaming pass. Callers recover the underlying writer, hex digest,
+/// and hashed byte total via [`Self::into_parts`] so they can flush,
+/// `sync_all()`, and verify the persisted on-disk length before publication.
+struct HashingWriter<W> {
+    inner: W,
+    hasher: sha2::Sha256,
+    bytes_written: u64,
+}
+
+impl<W> HashingWriter<W> {
+    fn new(inner: W) -> Self {
+        use sha2::Digest;
+        Self {
+            inner,
+            hasher: sha2::Sha256::new(),
+            bytes_written: 0,
+        }
+    }
+
+    fn into_parts(self) -> (W, String, u64) {
+        use sha2::Digest;
+        (
+            self.inner,
+            format!("{:x}", self.hasher.finalize()),
+            self.bytes_written,
+        )
+    }
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        use sha2::Digest;
+        let n = self.inner.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        self.bytes_written = self
+            .bytes_written
+            .checked_add(n as u64)
+            .ok_or_else(|| io::Error::other("snapshot byte counter overflow"))?;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+struct CountingWriter<W> {
+    inner: W,
+    written: u64,
+}
+
+impl<W: Write> Write for CountingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.written += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+enum FrameState<W: Write> {
+    Idle(W),
+    Active {
+        encoder: zstd::stream::write::Encoder<'static, CountingWriter<W>>,
+        plain: u64,
+    },
+    Poisoned,
+}
+
+/// Streams TAR bytes directly into independent fixed-size seekable zstd frames
+/// with O(1) memory regardless of `frame_size` and no temporary TAR file on disk.
+struct StreamingSeekableZstdWriter<W: Write> {
+    state: FrameState<W>,
+    frame_size: u64,
+    level: i32,
+    entries: Vec<(u32, u32)>,
+}
+
+impl<W: Write> StreamingSeekableZstdWriter<W> {
+    fn new(out: W, frame_size: u64, level: i32) -> Self {
+        Self {
+            state: FrameState::Idle(out),
+            frame_size,
+            level,
+            entries: Vec::new(),
+        }
+    }
+
+    fn finish_active_frame(&mut self) -> io::Result<()> {
+        if let FrameState::Active { encoder, plain } =
+            std::mem::replace(&mut self.state, FrameState::Poisoned)
+        {
+            if self.entries.len() >= u32::MAX as usize {
+                return Err(io::Error::other("too many seekable zstd frames"));
+            }
+            let counted = encoder.finish()?;
+            let (Ok(compressed), Ok(plain)) =
+                (u32::try_from(counted.written), u32::try_from(plain))
+            else {
+                return Err(io::Error::other(
+                    "seekable zstd frame exceeds u32::MAX bytes",
+                ));
+            };
+            self.entries.push((compressed, plain));
+            self.state = FrameState::Idle(counted.inner);
+        } else {
+            return Err(io::Error::other("seekable zstd writer in invalid state"));
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> io::Result<W> {
+        if matches!(self.state, FrameState::Active { .. }) {
+            self.finish_active_frame()?;
+        }
+        let FrameState::Idle(mut out) = self.state else {
+            return Err(io::Error::other("seekable zstd writer poisoned"));
+        };
+        out.write_all(&ratarmount_compress::build_seek_table_skippable(
+            &self.entries,
+        ))?;
+        out.flush()?;
+        Ok(out)
+    }
+}
+
+impl<W: Write> Write for StreamingSeekableZstdWriter<W> {
+    fn write(&mut self, mut data: &[u8]) -> io::Result<usize> {
+        let total = data.len();
+        while !data.is_empty() {
+            if matches!(self.state, FrameState::Idle(_)) {
+                let FrameState::Idle(out) =
+                    std::mem::replace(&mut self.state, FrameState::Poisoned)
+                else {
+                    unreachable!();
+                };
+                let encoder = zstd::stream::write::Encoder::new(
+                    CountingWriter {
+                        inner: out,
+                        written: 0,
+                    },
+                    self.level,
+                )?;
+                self.state = FrameState::Active { encoder, plain: 0 };
+            }
+            let FrameState::Active { encoder, plain } = &mut self.state else {
+                return Err(io::Error::other("seekable zstd writer poisoned"));
+            };
+            let take = (self.frame_size - *plain).min(data.len() as u64) as usize;
+            encoder.write_all(&data[..take])?;
+            *plain += take as u64;
+            data = &data[take..];
+            if *plain == self.frame_size {
+                self.finish_active_frame()?;
+            }
+        }
+        Ok(total)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Streams a Git tree as deterministic ustar + seekable zstd frames through
+/// [`HashingWriter`] into `out`, returning `(out, sha256_hex, hashed_bytes)`.
+fn stream_git_tar_zst<W: Write>(
+    source: &GitMountSource,
+    entries: &BTreeMap<String, FileInfo>,
+    frame_size: u64,
+    out: W,
+) -> Result<(W, String, u64)> {
     use ratarmount_formats_tar::{write_tar_eof, write_ustar_members, UstarMember, UstarPayload};
 
+    let hasher = HashingWriter::new(out);
+    let mut writer = StreamingSeekableZstdWriter::new(hasher, frame_size, 3);
+    if let Some(info) = entries.values().next().filter(|info| info.mtime < 0.0) {
+        write_negative_mtime(&mut writer, info.mtime as i64)?;
+    }
+    let mut bytes = Vec::new();
+    for (path, info) in entries {
+        bytes.clear();
+        let payload = match info.mode & S_IFMT {
+            S_IFDIR => UstarPayload::Directory,
+            S_IFLNK => UstarPayload::Symlink {
+                target: &info.linkname,
+            },
+            S_IFREG => {
+                source.open(info, 0)?.read_to_end(&mut bytes)?;
+                UstarPayload::File { bytes: &bytes }
+            }
+            _ => return Err(format!("unsupported Git tree entry {path}").into()),
+        };
+        write_ustar_members(
+            &mut writer,
+            &[UstarMember {
+                path,
+                payload,
+                mode: info.mode & 0o777,
+                uid: 0,
+                gid: 0,
+                mtime: info.mtime.max(0.0) as u64,
+                xattrs: &[],
+            }],
+        )?;
+    }
+    write_tar_eof(&mut writer)?;
+    let mut hasher = writer.finish()?;
+    hasher.flush()?;
+    Ok(hasher.into_parts())
+}
+
+fn export_git(args: &GitSnapshotArgs, output: &mut impl Write) -> Result<i32> {
     if !args.output.to_string_lossy().ends_with(".tar.zst") {
         return Err("Git snapshot output must end in .tar.zst".into());
     }
@@ -192,62 +407,35 @@ fn export_git(args: &GitSnapshotArgs, output: &mut impl Write) -> Result<i32> {
     collect_git_entries(&source, "", &mut entries)?;
     #[expect(
         clippy::disallowed_methods,
-        reason = r###"internal-read:v1 {"id":"IR-B0098-M01","item":"ratarmount::snapshot::export_git","disposition":"output-owner","mode_policy":"unchanged-from-e6ca64e","category":"output-owner","reason":"Preserve this reviewed output acquisition and its existing permissions.","creation":{"policy":"unchanged-from-e6ca64e","basis":"Retain the individually reviewed baseline creation and permission policy at this site."}}"###
-    )]
-    let mut tar = tempfile::tempfile()?;
-    {
-        let mut writer = BufWriter::new(&mut tar);
-        if let Some(info) = entries.values().next().filter(|info| info.mtime < 0.0) {
-            write_negative_mtime(&mut writer, info.mtime as i64)?;
-        }
-        for (path, info) in entries {
-            let mut bytes = Vec::new();
-            let payload = match info.mode & S_IFMT {
-                S_IFDIR => UstarPayload::Directory,
-                S_IFLNK => UstarPayload::Symlink {
-                    target: &info.linkname,
-                },
-                S_IFREG => {
-                    source.open(&info, 0)?.read_to_end(&mut bytes)?;
-                    UstarPayload::File { bytes: &bytes }
-                }
-                _ => return Err(format!("unsupported Git tree entry {path}").into()),
-            };
-            write_ustar_members(
-                &mut writer,
-                &[UstarMember {
-                    path: &path,
-                    payload,
-                    mode: info.mode & 0o777,
-                    uid: 0,
-                    gid: 0,
-                    mtime: info.mtime.max(0.0) as u64,
-                    xattrs: &[],
-                }],
-            )?;
-        }
-        write_tar_eof(&mut writer)?;
-        writer.flush()?;
-    }
-    let len = tar.metadata()?.len();
-    tar.seek(SeekFrom::Start(0))?;
-    #[expect(
-        clippy::disallowed_methods,
         reason = r###"internal-read:v1 {"id":"IR-B0099-M01","item":"ratarmount::snapshot::export_git","disposition":"output-owner","mode_policy":"unchanged-from-e6ca64e","category":"output-owner","reason":"Preserve this reviewed output acquisition and its existing permissions.","creation":{"policy":"unchanged-from-e6ca64e","basis":"Retain the individually reviewed baseline creation and permission policy at this site."}}"###
     )]
     let mut encoded =
         tempfile::NamedTempFile::new_in(archive.parent().ok_or("missing output parent")?)?;
-    {
-        let mut writer = ZstdFrameWriter::new(BufWriter::new(encoded.as_file_mut()), 3);
-        let mut remaining = len;
-        while remaining > 0 {
-            let size = remaining.min(args.frame_size);
-            writer.write_frame((&mut tar).take(size))?;
-            remaining -= size;
+    // Write-through digest & persistence contract (no full-archive re-read):
+    // 1. Stream TAR -> seekable zstd frames -> HashingWriter -> BufWriter -> NamedTempFile
+    //    so every written byte is hashed and counted in a single pass.
+    // 2. Flush and unwrap BufWriter to surface any buffered write error immediately.
+    // 3. Call File::sync_all() so written bytes are durable before publication.
+    // 4. Verify the on-disk file length equals the exact hashed byte count before
+    //    calling persist_noclobber(), failing closed on any mismatch or I/O error.
+    let archive_sha256 = {
+        let (buf_writer, digest, counted) = stream_git_tar_zst(
+            &source,
+            &entries,
+            args.frame_size,
+            BufWriter::new(encoded.as_file_mut()),
+        )?;
+        let file = buf_writer.into_inner().map_err(|e| e.into_error())?;
+        file.sync_all()?;
+        let on_disk_len = file.metadata()?.len();
+        if on_disk_len != counted {
+            return Err(format!(
+                "snapshot length mismatch before publish: on-disk {on_disk_len} bytes != hashed {counted} bytes"
+            )
+            .into());
         }
-        writer.finish()?;
-    }
-    encoded.flush()?;
+        digest
+    };
     encoded.persist_noclobber(&archive)?;
     if args.with_index {
         ratarmount_session::IndexJob::run(
@@ -258,7 +446,7 @@ fn export_git(args: &GitSnapshotArgs, output: &mut impl Write) -> Result<i32> {
         // may still be in WAL. Hand consumers a completed immutable artifact.
         ratarmount_index::SqliteIndex::finalize_prepared(&index)?;
     }
-    let archive_digest = format!("sha256:{}", crate::shard::sha256(&archive)?);
+    let archive_digest = format!("sha256:{archive_sha256}");
     let base_digest = format!("git-tree:{}", source.tree_id());
     if args.json {
         serde_json::to_writer(
@@ -1033,6 +1221,307 @@ mod tests {
             "long-link".into(),
         ] {
             assert_eq!(source.lookup(&path, 0).unwrap().mtime, -123456789.0);
+        }
+    }
+
+    /// Regression: single-pass streaming export_git must emit exact seekable frames,
+    /// tee'd SHA-256 matching on-disk bytes, and identical archive contents across frame sizes.
+    #[test]
+    fn regression_snapshot_git_streaming_export_exact_digest_and_frames() {
+        let (temp, spec, tree_id) = export_fixture(1_700_000_000);
+        let git = ratarmount_session::factory::open_path(
+            Path::new(&spec),
+            &ratarmount_core::OpenOptions::default(),
+            false,
+        )
+        .unwrap();
+        let mut expected_manifest = BTreeMap::new();
+        walk(git.as_ref(), "", &mut expected_manifest);
+
+        for (label, frame_size, with_index) in [
+            ("unaligned", "777", true),
+            ("block", "512", false),
+            ("large", "1M", false),
+        ] {
+            let archive = temp.path().join(format!("stream-{label}.tar.zst"));
+            let mut argv = vec![
+                spec.as_str(),
+                archive.to_str().unwrap(),
+                "--frame-size",
+                frame_size,
+                "--json",
+            ];
+            if with_index {
+                argv.push("--with-index");
+            }
+            let mut out = Vec::new();
+            assert_eq!(run(&parse(&argv), &mut out).unwrap(), 0);
+            let json: serde_json::Value = serde_json::from_slice(&out).unwrap();
+            assert_eq!(json["base_digest"], format!("git-tree:{tree_id}"));
+            assert_eq!(
+                json["archive_digest"],
+                format!("sha256:{}", crate::shard::sha256(&archive).unwrap()),
+                "tee'd SHA-256 must match on-disk bytes for frame_size={frame_size}"
+            );
+            let map = ratarmount_compress::scan_zstd_frames_path(&archive).unwrap();
+            assert!(map.seek_table.is_some());
+            let limit = parse_frame_size(frame_size).unwrap();
+            assert!(map.frames.iter().all(|f| f.uncompressed_size <= limit));
+            if limit < 32768 {
+                assert!(map.frames.len() > 2);
+                assert!(map
+                    .frames
+                    .iter()
+                    .take(map.frames.len() - 1)
+                    .all(|f| f.uncompressed_size == limit));
+            }
+            let opened = if with_index {
+                let index = PathBuf::from(format!("{}.index.sqlite", archive.display()));
+                let catalog = ratarmount_index::SqliteIndex::open_prepared(&index).unwrap();
+                assert_eq!(
+                    catalog.get_zstd_blocks().unwrap().len(),
+                    map.frames.len() + 1
+                );
+                ratarmount_session::factory::open_path(
+                    &archive,
+                    &ratarmount_core::OpenOptions {
+                        read_only_index: true,
+                        write_index: false,
+                        index_file_path: Some(index),
+                        ..Default::default()
+                    },
+                    false,
+                )
+                .unwrap()
+            } else {
+                ratarmount_session::factory::open_path(
+                    &archive,
+                    &ratarmount_core::OpenOptions {
+                        index_in_memory: true,
+                        ..Default::default()
+                    },
+                    false,
+                )
+                .unwrap()
+            };
+            let mut got_manifest = BTreeMap::new();
+            walk(opened.as_ref(), "", &mut got_manifest);
+            assert_eq!(got_manifest, expected_manifest);
+        }
+    }
+
+    /// Regression: write, flush, or persist I/O failures during `export_git` must
+    /// return an error, never publish a partial archive, and never emit a bogus digest.
+    #[test]
+    fn regression_snapshot_export_git_flush_or_persist_io_error_fails_cleanly() {
+        struct FailAfterBytes {
+            remaining: usize,
+        }
+        impl Write for FailAfterBytes {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if self.remaining == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "simulated write error",
+                    ));
+                }
+                let take = self.remaining.min(buf.len());
+                self.remaining -= take;
+                Ok(take)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct FailOnFlush;
+        impl Write for FailOnFlush {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "simulated flush error",
+                ))
+            }
+        }
+
+        let (temp, spec, _) = export_fixture(1_700_000_000);
+        let source = open_git_base(&spec).unwrap();
+        let mut entries = BTreeMap::new();
+        collect_git_entries(&source, "", &mut entries).unwrap();
+
+        // 1. Mid-stream write failure surfaces an error cleanly.
+        let write_err =
+            stream_git_tar_zst(&source, &entries, 1024, FailAfterBytes { remaining: 64 })
+                .err()
+                .expect("mid-stream write failure must return Err");
+        assert!(
+            write_err.to_string().contains("simulated write error"),
+            "{write_err}"
+        );
+
+        // 2. Flush failure (including through BufWriter) surfaces an error cleanly.
+        let flush_err = stream_git_tar_zst(&source, &entries, 1024, BufWriter::new(FailOnFlush))
+            .err()
+            .expect("flush failure must return Err");
+        assert!(
+            flush_err.to_string().contains("simulated flush error"),
+            "{flush_err}"
+        );
+
+        // 3. Pre-existing target file must not be clobbered and must emit no digest.
+        let existing = temp.path().join("existing.tar.zst");
+        fs::write(&existing, b"do-not-clobber").unwrap();
+        let mut out = Vec::new();
+        assert!(run(
+            &parse(&[&spec, existing.to_str().unwrap(), "--json"]),
+            &mut out
+        )
+        .is_err());
+        assert!(out.is_empty(), "must not emit digest on error");
+        assert_eq!(fs::read(&existing).unwrap(), b"do-not-clobber");
+
+        // 4. Missing output parent directory must fail with no output or partial file.
+        let missing = temp.path().join("no-such-dir/out.tar.zst");
+        let mut out = Vec::new();
+        assert!(run(
+            &parse(&[&spec, missing.to_str().unwrap(), "--json"]),
+            &mut out
+        )
+        .is_err());
+        assert!(out.is_empty(), "must not emit digest on error");
+        assert!(!missing.exists());
+
+        // 5. Read-only output directory must fail without publishing a partial archive
+        //    or emitting a digest (when not running as root).
+        if ratarmount_core::effective_uid() != 0 {
+            let ro_dir = temp.path().join("readonly");
+            fs::create_dir(&ro_dir).unwrap();
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+            let ro_archive = ro_dir.join("out.tar.zst");
+            let mut out = Vec::new();
+            let res = run(
+                &parse(&[&spec, ro_archive.to_str().unwrap(), "--json"]),
+                &mut out,
+            );
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(res.is_err(), "read-only output dir must fail");
+            assert!(out.is_empty(), "must not emit digest on error");
+            assert!(!ro_archive.exists(), "must not publish partial archive");
+            assert_eq!(
+                fs::read_dir(&ro_dir).unwrap().count(),
+                0,
+                "must not leave temp files behind"
+            );
+        }
+    }
+
+    /// Regression: `StreamingSeekableZstdWriter` / `snapshot git` must produce
+    /// byte-identical archives and identical SHA-256 digests to the legacy
+    /// `ZstdFrameWriter` / `encode_zstd_frame_to` path, including negative-mtime
+    /// entries and multi-frame seekable outputs.
+    #[test]
+    fn regression_snapshot_git_streaming_zstd_byte_identical_to_frame_writer() {
+        use ratarmount_compress::ZstdFrameWriter;
+        use ratarmount_formats_tar::{
+            write_tar_eof, write_ustar_members, UstarMember, UstarPayload,
+        };
+        use sha2::{Digest, Sha256};
+
+        for (label, mtime, frame_size_str) in [
+            ("positive-1k", 1_700_000_000i64, "1K"),
+            ("positive-unaligned", 1_700_000_000i64, "777"),
+            ("negative-1k", -123_456_789i64, "1K"),
+            ("negative-unaligned", -123_456_789i64, "777"),
+        ] {
+            let (temp, spec, _) = export_fixture(mtime);
+            let frame_size = parse_frame_size(frame_size_str).unwrap();
+
+            // Reference legacy path: materialize uncompressed TAR bytes, then slice
+            // into `frame_size` chunks through `ZstdFrameWriter` (`encode_zstd_frame_to`).
+            let source = open_git_base(&spec).unwrap();
+            let mut entries = BTreeMap::new();
+            collect_git_entries(&source, "", &mut entries).unwrap();
+            let mut tar_bytes = Vec::new();
+            if let Some(info) = entries.values().next().filter(|info| info.mtime < 0.0) {
+                write_negative_mtime(&mut tar_bytes, info.mtime as i64).unwrap();
+            }
+            for (path, info) in &entries {
+                let mut file_bytes = Vec::new();
+                let payload = match info.mode & S_IFMT {
+                    S_IFDIR => UstarPayload::Directory,
+                    S_IFLNK => UstarPayload::Symlink {
+                        target: &info.linkname,
+                    },
+                    S_IFREG => {
+                        source
+                            .open(info, 0)
+                            .unwrap()
+                            .read_to_end(&mut file_bytes)
+                            .unwrap();
+                        UstarPayload::File { bytes: &file_bytes }
+                    }
+                    _ => panic!("unexpected entry {path}"),
+                };
+                write_ustar_members(
+                    &mut tar_bytes,
+                    &[UstarMember {
+                        path,
+                        payload,
+                        mode: info.mode & 0o777,
+                        uid: 0,
+                        gid: 0,
+                        mtime: info.mtime.max(0.0) as u64,
+                        xattrs: &[],
+                    }],
+                )
+                .unwrap();
+            }
+            write_tar_eof(&mut tar_bytes).unwrap();
+
+            let mut legacy_writer = ZstdFrameWriter::new(Vec::new(), 3);
+            for chunk in tar_bytes.chunks(frame_size as usize) {
+                legacy_writer.write_frame(chunk).unwrap();
+            }
+            let legacy_bytes = legacy_writer.finish().unwrap();
+            let legacy_digest = format!("sha256:{:x}", Sha256::digest(&legacy_bytes));
+
+            // Streaming `export_git` path.
+            let archive = temp.path().join(format!("diff-{label}.tar.zst"));
+            let mut out = Vec::new();
+            assert_eq!(
+                run(
+                    &parse(&[
+                        &spec,
+                        archive.to_str().unwrap(),
+                        "--frame-size",
+                        frame_size_str,
+                        "--json",
+                    ]),
+                    &mut out
+                )
+                .unwrap(),
+                0
+            );
+            let streamed_bytes = fs::read(&archive).unwrap();
+            assert_eq!(
+                streamed_bytes, legacy_bytes,
+                "streamed archive bytes diverged from ZstdFrameWriter for {label}"
+            );
+            let json: serde_json::Value = serde_json::from_slice(&out).unwrap();
+            assert_eq!(
+                json["archive_digest"], legacy_digest,
+                "streamed digest diverged from ZstdFrameWriter for {label}"
+            );
+            let map = ratarmount_compress::scan_zstd_frames_path(&archive).unwrap();
+            assert!(map.seek_table.is_some(), "{label} missing seek table");
+            assert!(
+                map.frames.len() > 2,
+                "{label} expected multi-frame output, got {}",
+                map.frames.len()
+            );
         }
     }
 

@@ -73,9 +73,12 @@ impl Directory {
                 _ => return Err(io::Error::other("invalid synthetic Git cache path")),
             }
         }
-        check_private(&dir.0.metadata()?)?;
-        dir.0
-            .set_permissions(std::fs::Permissions::from_mode(0o700))?;
+        let meta = dir.0.metadata()?;
+        check_private(&meta)?;
+        if meta.mode() & 0o7777 != 0o700 {
+            dir.0
+                .set_permissions(std::fs::Permissions::from_mode(0o700))?;
+        }
         Ok(dir)
     }
 

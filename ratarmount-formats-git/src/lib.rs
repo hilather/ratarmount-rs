@@ -6,15 +6,13 @@
 //! Opens a git repository (worktree with `.git`, or bare) and mounts the tree at
 //! HEAD (or a given ref) as a live filesystem-style MountSource (no SQLite index).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Cursor};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use git2::{ObjectType, Oid, Repository, Tree};
-use ratarmount_core::{
-    create_root_file_info, CheapDirent, FileInfo, ListModeResult, ListResult, MountSource, UserData,
-};
+use ratarmount_core::{CheapDirent, FileInfo, ListModeResult, ListResult, MountSource, UserData};
 use thiserror::Error;
 
 mod synthetic;
@@ -111,11 +109,33 @@ fn git_path_userdata(path: &str) -> UserData {
     UserData::Other(format!("git:{path}"))
 }
 
-fn path_from_userdata(fi: &FileInfo) -> Option<String> {
+fn git_oid_userdata(oid: Oid) -> UserData {
+    UserData::Other(format!("git-oid:{oid}"))
+}
+
+fn oid_from_userdata(fi: &FileInfo) -> Option<Oid> {
     fi.userdata.iter().rev().find_map(|u| match u {
-        UserData::Other(s) if s.starts_with("git:") => Some(s[4..].to_string()),
+        UserData::Other(s) => s
+            .strip_prefix("git-oid:")
+            .and_then(|hex| Oid::from_str(hex).ok()),
         _ => None,
     })
+}
+
+fn path_from_userdata(fi: &FileInfo) -> Option<String> {
+    fi.userdata.iter().rev().find_map(|u| match u {
+        UserData::Other(s) => s.strip_prefix("git:").map(str::to_owned),
+        _ => None,
+    })
+}
+
+fn mode_from_filemode(filemode: i32) -> u32 {
+    // git filemodes: 0o100644, 0o100755, 0o120000 (link), 0o040000 (tree), 0o160000 (submodule)
+    match filemode {
+        0o040000 => ratarmount_core::S_IFDIR | 0o755,
+        0o120000 => ratarmount_core::S_IFLNK | 0o777,
+        _ => ratarmount_core::S_IFREG | if filemode & 0o111 != 0 { 0o755 } else { 0o644 },
+    }
 }
 
 fn normalize_vpath(path: &str) -> String {
@@ -137,6 +157,8 @@ pub struct GitMountSource {
     synthetic: Option<synthetic::SyntheticGit>,
     /// Keep repository open under a mutex (git2 Repository is not Sync).
     repo: Mutex<Repository>,
+    /// Submodule paths that already emitted a skip warning for this mount.
+    warned_submodules: Mutex<HashSet<String>>,
 }
 
 impl GitMountSource {
@@ -163,20 +185,14 @@ impl GitMountSource {
             .unwrap_or_else(|| default_reference(&repo));
 
         let (tree_oid, commit_time, commit_oid) = {
-            let obj = repo
-                .revparse_single(&reference)
-                .map_err(|e| GitError::Msg(format!("cannot resolve git ref {reference:?}: {e}")))?;
-            let commit = obj
-                .peel_to_commit()
-                .map_err(|e| GitError::Msg(format!("ref {reference} is not a commit: {e}")))?;
+            let commit = resolve_commit(&repo, &reference)?;
             let tree = commit.tree()?;
             let commit_time = commit.time().seconds();
             let tree_oid = tree.id();
             let commit_oid = commit.id();
-            // Drop commit/tree/obj before moving repo into Mutex.
+            // Drop commit/tree before moving repo into Mutex.
             drop(tree);
             drop(commit);
-            drop(obj);
             (tree_oid, commit_time, commit_oid)
         };
 
@@ -191,6 +207,7 @@ impl GitMountSource {
             commit_oid,
             synthetic: None,
             repo: Mutex::new(repo),
+            warned_submodules: Mutex::new(HashSet::new()),
         })
     }
 
@@ -202,13 +219,35 @@ impl GitMountSource {
             ));
         }
         let prefix = normalize_vpath(&prefix.into());
+        if prefix.is_empty() {
+            return Ok(self);
+        }
         self.tree_oid = self.with_repo(|repo| {
-            let obj = self
-                .look_up_path(repo, &prefix)?
-                .ok_or_else(|| GitError::Msg(format!("git prefix {prefix:?} does not exist")))?;
-            obj.into_tree()
-                .map(|t| t.id())
-                .map_err(|_| GitError::Msg(format!("git prefix {prefix:?} is not a directory")))
+            let (parent, name) = match prefix.rsplit_once('/') {
+                Some((p, n)) => (p, n),
+                None => ("", prefix.as_str()),
+            };
+            let Some(parent_tree) = self.look_up_tree(repo, parent)? else {
+                return Err(GitError::Msg(format!(
+                    "git prefix {prefix:?} does not exist"
+                )));
+            };
+            let Some(entry) = parent_tree.get_name(name) else {
+                return Err(GitError::Msg(format!(
+                    "git prefix {prefix:?} does not exist"
+                )));
+            };
+            if entry.filemode() == 0o160000 {
+                return Err(GitError::Msg(format!(
+                    "git prefix {prefix:?} does not exist"
+                )));
+            }
+            if entry.filemode() != 0o040000 {
+                return Err(GitError::Msg(format!(
+                    "git prefix {prefix:?} is not a directory"
+                )));
+            }
+            Ok(repo.find_tree(entry.id())?.id())
         })?;
         Ok(self)
     }
@@ -241,81 +280,74 @@ impl GitMountSource {
     }
 
     fn root_tree<'a>(&self, repo: &'a Repository) -> Result<Tree<'a>> {
-        let obj = repo.find_object(self.tree_oid, Some(ObjectType::Tree))?;
-        Ok(obj.peel_to_tree()?)
+        Ok(repo.find_tree(self.tree_oid)?)
     }
 
-    /// Look up a virtual path in the selected tree.
-    fn look_up_path<'a>(
-        &self,
-        repo: &'a Repository,
-        path: &str,
-    ) -> Result<Option<git2::Object<'a>>> {
-        let tree = self.root_tree(repo)?;
-        let mut parts: Vec<&str> = Vec::new();
+    fn warn_submodule_once(&self, parent: &str, name: &str) {
+        let base = normalize_vpath(parent);
+        let key = if base.is_empty() {
+            format!("/{name}")
+        } else {
+            format!("/{base}/{name}")
+        };
+        let first_time = self
+            .warned_submodules
+            .lock()
+            .map(|mut seen| seen.insert(key))
+            .unwrap_or(true);
+        if first_time {
+            ratarmount_core::eprintln!("warning: skipping Git submodule {parent}/{name}");
+        }
+    }
+
+    /// Walk from `root_tree` to the directory tree at `path` using only `find_tree`
+    /// on `0o040000` tree entries (never reading or inflating blob objects).
+    fn look_up_tree<'a>(&self, repo: &'a Repository, path: &str) -> Result<Option<Tree<'a>>> {
+        let mut tree = self.root_tree(repo)?;
         let rel = normalize_vpath(path);
-        if !rel.is_empty() {
-            parts.extend(rel.split('/').filter(|s| !s.is_empty()));
+        if rel.is_empty() {
+            return Ok(Some(tree));
         }
-        if parts.is_empty() {
-            return Ok(Some(tree.into_object()));
-        }
-        let mut current = tree.into_object();
-        for name in parts {
-            let tree = match current.into_tree() {
-                Ok(t) => t,
-                Err(_) => return Ok(None),
+        for name in rel.split('/').filter(|s| !s.is_empty()) {
+            let next_oid = {
+                let Some(entry) = tree.get_name(name) else {
+                    return Ok(None);
+                };
+                if entry.filemode() != 0o040000 {
+                    return Ok(None);
+                }
+                entry.id()
             };
-            let entry = match tree.get_name(name) {
-                Some(e) => e,
-                None => return Ok(None),
-            };
-            if entry.filemode() == 0o160000 {
-                return Ok(None);
-            }
-            current = entry.to_object(repo)?;
+            tree = repo.find_tree(next_oid)?;
         }
-        Ok(Some(current))
+        Ok(Some(tree))
     }
 
-    fn convert_mode(&self, obj: &git2::Object<'_>, filemode: i32) -> u32 {
-        // git filemodes: 0o100644, 0o100755, 0o120000 (link), 0o040000 (tree), 0o160000 (submodule)
-        if filemode == 0o120000 {
-            return ratarmount_core::S_IFLNK | 0o777;
-        }
-        match obj.kind() {
-            Some(ObjectType::Tree) => ratarmount_core::S_IFDIR | 0o755,
-            _ => ratarmount_core::S_IFREG | if filemode & 0o111 != 0 { 0o755 } else { 0o644 },
-        }
-    }
-
-    fn object_to_file_info(
+    fn entry_to_file_info(
         &self,
         repo: &Repository,
-        obj: &git2::Object<'_>,
-        vpath: &str,
+        odb: &git2::Odb<'_>,
+        oid: Oid,
         filemode: i32,
     ) -> Result<FileInfo> {
-        let mode = self.convert_mode(obj, filemode);
-        let (size, linkname) = if mode & ratarmount_core::S_IFMT == ratarmount_core::S_IFLNK {
-            let blob = obj.peel_to_blob()?;
-            let target = String::from_utf8_lossy(blob.content()).into_owned();
-            (
-                if self.synthetic.is_some() {
-                    blob.size() as u64
+        let mode = mode_from_filemode(filemode);
+        let (size, linkname, userdata) = match mode & ratarmount_core::S_IFMT {
+            ratarmount_core::S_IFLNK => {
+                let blob = repo.find_blob(oid)?;
+                let target = String::from_utf8_lossy(blob.content()).into_owned();
+                (blob.size() as u64, target, Vec::new())
+            }
+            ratarmount_core::S_IFDIR => (0, String::new(), Vec::new()),
+            _ => {
+                let (size, kind) = odb.read_header(oid)?;
+                let size = if kind == ObjectType::Blob {
+                    size as u64
                 } else {
                     0
-                },
-                target,
-            )
-        } else if mode & ratarmount_core::S_IFMT == ratarmount_core::S_IFDIR {
-            (0, String::new())
-        } else if let Ok(blob) = obj.peel_to_blob() {
-            (blob.size() as u64, String::new())
-        } else {
-            (0, String::new())
+                };
+                (size, String::new(), vec![git_oid_userdata(oid)])
+            }
         };
-        let _ = repo;
         Ok(FileInfo {
             size,
             mtime: self.commit_time as f64,
@@ -323,8 +355,20 @@ impl GitMountSource {
             linkname,
             uid: ratarmount_core::effective_uid(),
             gid: ratarmount_core::effective_gid(),
-            userdata: vec![git_path_userdata(vpath)],
+            userdata,
         })
+    }
+
+    fn root_file_info(&self) -> FileInfo {
+        FileInfo {
+            size: 0,
+            mtime: self.commit_time as f64,
+            mode: ratarmount_core::S_IFDIR | 0o755,
+            linkname: String::new(),
+            uid: ratarmount_core::effective_uid(),
+            gid: ratarmount_core::effective_gid(),
+            userdata: Vec::new(),
+        }
     }
 
     fn list_dir(&self, path: &str) -> Option<BTreeMap<String, FileInfo>> {
@@ -334,35 +378,21 @@ impl GitMountSource {
             }
         }
         self.with_repo(|repo| {
-            let obj = match self.look_up_path(repo, path)? {
-                Some(o) => o,
-                None => return Ok(None),
+            let Some(tree) = self.look_up_tree(repo, path)? else {
+                return Ok(None);
             };
-            let tree = match obj.into_tree() {
-                Ok(t) => t,
-                Err(_) => return Ok(None),
-            };
+            let odb = repo.odb()?;
             let mut map = BTreeMap::new();
             for entry in tree.iter() {
-                let name = match entry.name() {
-                    Some(n) => n.to_string(),
-                    None => continue,
-                };
-                let child_v = {
-                    let base = normalize_vpath(path);
-                    if base.is_empty() {
-                        format!("/{name}")
-                    } else {
-                        format!("/{base}/{name}")
-                    }
+                let Some(name) = entry.name() else {
+                    continue;
                 };
                 if entry.filemode() == 0o160000 {
-                    ratarmount_core::eprintln!("warning: skipping Git submodule {path}/{name}");
+                    self.warn_submodule_once(path, name);
                     continue;
                 }
-                let child = entry.to_object(repo)?;
-                let fi = self.object_to_file_info(repo, &child, &child_v, entry.filemode())?;
-                map.insert(name, fi);
+                let fi = self.entry_to_file_info(repo, &odb, entry.id(), entry.filemode())?;
+                map.insert(name.to_string(), fi);
             }
             if normalize_vpath(path).is_empty() {
                 if let Some(synthetic) = &self.synthetic {
@@ -375,49 +405,42 @@ impl GitMountSource {
         .flatten()
     }
 
-    /// Cheap readdir: tree entry `filemode` + blob `size()`, no `FileInfo` userdata.
+    /// Cheap readdir: tree entry `filemode` + ODB header size (no blob decompression).
     fn list_dirents_inner(&self, path: &str) -> Option<Vec<CheapDirent>> {
-        if self.synthetic.is_some() && synthetic::is_git_path(path) {
-            return self.list_dir(path).map(|map| {
-                map.into_iter()
-                    .map(|(name, fi)| CheapDirent {
-                        name,
-                        mode: fi.mode,
-                        size: fi.size,
-                    })
-                    .collect()
-            });
+        if let Some(synthetic) = &self.synthetic {
+            if synthetic::is_git_path(path) {
+                return synthetic.list_dirents(path);
+            }
         }
         self.with_repo(|repo| {
-            let obj = match self.look_up_path(repo, path)? {
-                Some(o) => o,
-                None => return Ok(None),
+            let Some(tree) = self.look_up_tree(repo, path)? else {
+                return Ok(None);
             };
-            let tree = match obj.into_tree() {
-                Ok(t) => t,
-                Err(_) => return Ok(None),
-            };
-            let mut dents = Vec::new();
+            let odb = repo.odb()?;
+            let mut dents = Vec::with_capacity(tree.len() + usize::from(self.synthetic.is_some()));
             for entry in tree.iter() {
-                let name = match entry.name() {
-                    Some(n) => n.to_string(),
-                    None => continue,
+                let Some(name) = entry.name() else {
+                    continue;
                 };
                 if entry.filemode() == 0o160000 {
-                    ratarmount_core::eprintln!("warning: skipping Git submodule {path}/{name}");
+                    self.warn_submodule_once(path, name);
                     continue;
                 }
-                let child = entry.to_object(repo)?;
-                let mode = self.convert_mode(&child, entry.filemode());
-                let size = if mode & ratarmount_core::S_IFMT == ratarmount_core::S_IFREG
-                    || (self.synthetic.is_some()
-                        && mode & ratarmount_core::S_IFMT == ratarmount_core::S_IFLNK)
-                {
-                    child.peel_to_blob().map(|b| b.size() as u64).unwrap_or(0)
-                } else {
-                    0
+                let mode = mode_from_filemode(entry.filemode());
+                let size = match mode & ratarmount_core::S_IFMT {
+                    ratarmount_core::S_IFREG | ratarmount_core::S_IFLNK => {
+                        match odb.read_header(entry.id())? {
+                            (size, ObjectType::Blob) => size as u64,
+                            _ => 0,
+                        }
+                    }
+                    _ => 0,
                 };
-                dents.push(CheapDirent { name, mode, size });
+                dents.push(CheapDirent {
+                    name: name.to_string(),
+                    mode,
+                    size,
+                });
             }
             if self.synthetic.is_some() && normalize_vpath(path).is_empty() {
                 dents.push(CheapDirent {
@@ -431,6 +454,22 @@ impl GitMountSource {
         .ok()
         .flatten()
     }
+}
+
+fn resolve_commit<'a>(repo: &'a Repository, reference: &str) -> Result<git2::Commit<'a>> {
+    // Fast-path full 40-hex commit OIDs without walking refs via revparse.
+    if reference.len() == 40 && reference.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if let Ok(oid) = Oid::from_str(reference) {
+            if let Ok(commit) = repo.find_commit(oid) {
+                return Ok(commit);
+            }
+        }
+    }
+    let obj = repo
+        .revparse_single(reference)
+        .map_err(|e| GitError::Msg(format!("cannot resolve git ref {reference:?}: {e}")))?;
+    obj.peel_to_commit()
+        .map_err(|e| GitError::Msg(format!("ref {reference} is not a commit: {e}")))
 }
 
 fn default_reference(repo: &Repository) -> String {
@@ -452,10 +491,33 @@ impl MountSource for GitMountSource {
     }
 
     fn list_mode(&self, path: &str) -> Option<ListModeResult> {
-        let map = self.list_dir(path)?;
-        Some(ListModeResult::Modes(
-            map.into_iter().map(|(k, v)| (k, v.mode)).collect(),
-        ))
+        if let Some(synthetic) = &self.synthetic {
+            if synthetic::is_git_path(path) {
+                return synthetic.list_mode(path).map(ListModeResult::Modes);
+            }
+        }
+        self.with_repo(|repo| {
+            let Some(tree) = self.look_up_tree(repo, path)? else {
+                return Ok(None);
+            };
+            let mut modes = BTreeMap::new();
+            for entry in tree.iter() {
+                let Some(name) = entry.name() else {
+                    continue;
+                };
+                if entry.filemode() == 0o160000 {
+                    self.warn_submodule_once(path, name);
+                    continue;
+                }
+                modes.insert(name.to_string(), mode_from_filemode(entry.filemode()));
+            }
+            if self.synthetic.is_some() && normalize_vpath(path).is_empty() {
+                modes.insert(".git".into(), ratarmount_core::S_IFDIR | 0o755);
+            }
+            Ok(Some(ListModeResult::Modes(modes)))
+        })
+        .ok()
+        .flatten()
     }
 
     fn list_dirents(&self, path: &str) -> Option<Vec<CheapDirent>> {
@@ -468,39 +530,31 @@ impl MountSource for GitMountSource {
                 return synthetic.lookup(path);
             }
         }
-        let path_n = if path == "/" || path.is_empty() {
-            return Some(create_root_file_info());
-        } else {
-            path
+        let rel = normalize_vpath(path);
+        if rel.is_empty() {
+            return Some(self.root_file_info());
+        }
+        let (parent, name) = match rel.rsplit_once('/') {
+            Some((p, n)) => (p, n),
+            None => ("", rel.as_str()),
         };
         self.with_repo(|repo| {
-            let obj = match self.look_up_path(repo, path_n)? {
-                Some(o) => o,
-                None => return Ok(None),
+            let Some(parent_tree) = self.look_up_tree(repo, parent)? else {
+                return Ok(None);
             };
-            // Recover filemode from parent tree when possible.
-            let rel = normalize_vpath(path_n);
-            let filemode = if rel.is_empty() {
-                0o040000
-            } else {
-                let (parent, name) = match rel.rsplit_once('/') {
-                    Some((p, n)) => (p, n),
-                    None => ("", rel.as_str()),
-                };
-                let parent_obj = self.look_up_path(repo, parent)?;
-                parent_obj
-                    .and_then(|o| o.into_tree().ok())
-                    .and_then(|t| t.get_name(name).map(|e| e.filemode()))
-                    .unwrap_or(0o100644)
+            let Some(entry) = parent_tree.get_name(name) else {
+                return Ok(None);
             };
-            let vpath = if path_n.starts_with('/') {
-                path_n.to_string()
-            } else {
-                format!("/{path_n}")
-            };
-            Ok(Some(
-                self.object_to_file_info(repo, &obj, &vpath, filemode)?,
-            ))
+            if entry.filemode() == 0o160000 {
+                return Ok(None);
+            }
+            let odb = repo.odb()?;
+            Ok(Some(self.entry_to_file_info(
+                repo,
+                &odb,
+                entry.id(),
+                entry.filemode(),
+            )?))
         })
         .ok()
         .flatten()
@@ -522,6 +576,19 @@ impl MountSource for GitMountSource {
                 file_info.linkname.as_bytes().to_vec(),
             )));
         }
+        if let Some(oid) = oid_from_userdata(file_info) {
+            let data = self
+                .with_repo(|repo| {
+                    let odb = repo.odb()?;
+                    let obj = odb.read(oid)?;
+                    if obj.kind() != ObjectType::Blob {
+                        return Err(GitError::Msg(format!("not a blob: {oid}")));
+                    }
+                    Ok(obj.data().to_vec())
+                })
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            return Ok(Box::new(Cursor::new(data)));
+        }
         let path = path_from_userdata(file_info).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "missing git path userdata")
         })?;
@@ -530,13 +597,31 @@ impl MountSource for GitMountSource {
                 return synthetic.open(&path);
             }
         }
+        let rel = normalize_vpath(&path);
+        let (parent, name) = match rel.rsplit_once('/') {
+            Some((p, n)) => (p, n),
+            None => ("", rel.as_str()),
+        };
         let data = self
             .with_repo(|repo| {
-                let obj = self
-                    .look_up_path(repo, &path)?
+                let parent_tree = self
+                    .look_up_tree(repo, parent)?
                     .ok_or_else(|| GitError::Msg(format!("not found: {path}")))?;
-                let blob = obj.peel_to_blob()?;
-                Ok(blob.content().to_vec())
+                let entry_oid = {
+                    let entry = parent_tree
+                        .get_name(name)
+                        .ok_or_else(|| GitError::Msg(format!("not found: {path}")))?;
+                    if entry.filemode() == 0o160000 {
+                        return Err(GitError::Msg(format!("not found: {path}")));
+                    }
+                    entry.id()
+                };
+                let odb = repo.odb()?;
+                let obj = odb.read(entry_oid)?;
+                if obj.kind() != ObjectType::Blob {
+                    return Err(GitError::Msg(format!("not a blob: {path}")));
+                }
+                Ok(obj.data().to_vec())
             })
             .map_err(|e| io::Error::other(e.to_string()))?;
         Ok(Box::new(Cursor::new(data)))
@@ -756,7 +841,7 @@ mod tests {
         {
             let link_fi = src.lookup("/link", 0).expect("lookup link");
             let (link_mode, link_size) = by_name.get("link").copied().expect("link dirent");
-            assert_eq!(link_size, 0);
+            assert_eq!(link_size, "hello.txt".len() as u64);
             assert_eq!(link_size, link_fi.size);
             assert_eq!(link_mode, link_fi.mode);
             assert_eq!(
@@ -778,5 +863,163 @@ mod tests {
         assert_eq!(src.lookup("/sub/nested.bin", 0).unwrap().mode, n.mode);
 
         assert!(src.list_dirents("/hello.txt").is_none());
+    }
+
+    /// Regression: list_mode/list_dirents/list/lookup must not inflate regular blobs,
+    /// open must read directly by OID without tree walks, root lookup must carry commit_time
+    /// and 0755, and symlinks must report target byte length in ordinary mode.
+    #[test]
+    fn regression_git_no_blob_inflation_oid_open_root_mtime_and_symlink_size() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = Repository::init_bare(temp.path()).unwrap();
+
+        let real_blob = repo.blob(b"hello direct oid read").unwrap();
+        let link_target = b"sub/nested.txt";
+        let link_blob = repo.blob(link_target).unwrap();
+        // Create valid placeholder blobs first so libgit2's treebuilder accepts them;
+        // we replace/remove their loose object files right after committing.
+        let header_only_oid = repo.blob(b"placeholder-for-header-only").unwrap();
+        let missing_oid = repo.blob(b"placeholder-for-missing").unwrap();
+
+        let mut sub_tb = repo.treebuilder(None).unwrap();
+        sub_tb.insert("nested.txt", real_blob, 0o100644).unwrap();
+        sub_tb
+            .insert("header_only.bin", header_only_oid, 0o100755)
+            .unwrap();
+        let sub_oid = sub_tb.write().unwrap();
+
+        let mut absent_tb = repo.treebuilder(None).unwrap();
+        absent_tb
+            .insert("ghost.bin", missing_oid, 0o100644)
+            .unwrap();
+        absent_tb.insert("exec.sh", missing_oid, 0o100755).unwrap();
+        absent_tb.insert("sym", missing_oid, 0o120000).unwrap();
+        let absent_oid = absent_tb.write().unwrap();
+
+        let mut root_tb = repo.treebuilder(None).unwrap();
+        root_tb.insert("sub", sub_oid, 0o040000).unwrap();
+        root_tb.insert("absent", absent_oid, 0o040000).unwrap();
+        root_tb.insert("link", link_blob, 0o120000).unwrap();
+        root_tb.insert("real.txt", real_blob, 0o100644).unwrap();
+        let root_tree_oid = root_tb.write().unwrap();
+        let root_tree = repo.find_tree(root_tree_oid).unwrap();
+
+        let commit_time = 1_712_345_678i64;
+        let sig =
+            git2::Signature::new("Test", "test@example.com", &git2::Time::new(commit_time, 0))
+                .unwrap();
+        let commit_oid = repo
+            .commit(Some("HEAD"), &sig, &sig, "perf-test", &root_tree, &[])
+            .unwrap();
+        // Annotated tag pointing to the commit to verify 40-hex OID fallback works too.
+        let tag_oid = repo
+            .tag(
+                "v1",
+                &repo.find_object(commit_oid, None).unwrap(),
+                &sig,
+                "release",
+                false,
+            )
+            .unwrap();
+        drop((sub_tb, absent_tb, root_tb, root_tree));
+        drop(repo);
+
+        // Replace `header_only_oid` with a truncated loose object whose zlib header
+        // decodes "blob 1048576\0" as a non-final stored deflate block with no payload
+        // bytes so `odb.read_header` succeeds while full blob inflation (`odb.read` /
+        // `to_object` / `find_blob`) fails.
+        let header_bytes = b"blob 1048576\0";
+        let len = header_bytes.len() as u16;
+        let mut zlib_partial = vec![0x78, 0x01, 0x00]; // zlib header + BFINAL=0, BTYPE=00 (stored)
+        zlib_partial.extend_from_slice(&len.to_le_bytes());
+        zlib_partial.extend_from_slice(&(!len).to_le_bytes());
+        zlib_partial.extend_from_slice(header_bytes);
+        let obj_path = |oid: Oid| {
+            let hex = oid.to_string();
+            temp.path().join("objects").join(&hex[..2]).join(&hex[2..])
+        };
+        let hdr_obj = obj_path(header_only_oid);
+        // Loose objects are created read-only (0o444); remove before rewriting.
+        std::fs::remove_file(&hdr_obj).unwrap();
+        std::fs::write(&hdr_obj, &zlib_partial).unwrap();
+        // Remove `missing_oid` completely so any ODB call during `list_mode` would fail.
+        std::fs::remove_file(obj_path(missing_oid)).unwrap();
+
+        // Open by full 40-hex commit OID (fast path) and by 40-hex annotated tag OID (fallback).
+        let src = GitMountSource::open(temp.path(), Some(&commit_oid.to_string())).unwrap();
+        assert_eq!(src.resolved_commit(), commit_oid);
+        let from_tag = GitMountSource::open(temp.path(), Some(&tag_oid.to_string())).unwrap();
+        assert_eq!(from_tag.resolved_commit(), commit_oid);
+
+        // Root lookup carries commit_time and 0755 (not create_root_file_info's 0.0 / 0777).
+        let root_fi = src.lookup("/", 0).unwrap();
+        assert_eq!(root_fi.mode, ratarmount_core::S_IFDIR | 0o755);
+        assert_eq!(root_fi.mtime, commit_time as f64);
+
+        // Symlink size equals target byte length in ordinary mode across lookup, list, list_dirents.
+        let link_fi = src.lookup("/link", 0).unwrap();
+        assert_eq!(link_fi.mode, ratarmount_core::S_IFLNK | 0o777);
+        assert_eq!(link_fi.size, link_target.len() as u64);
+        assert_eq!(link_fi.linkname, "sub/nested.txt");
+        let ListResult::Infos(root_infos) = src.list("/").unwrap() else {
+            panic!("expected Infos");
+        };
+        assert_eq!(root_infos["link"].size, link_target.len() as u64);
+        let root_dents = src.list_dirents("/").unwrap();
+        assert_eq!(
+            root_dents.iter().find(|d| d.name == "link").unwrap().size,
+            link_target.len() as u64
+        );
+
+        // Header-only blob: list_dirents, list, and lookup all succeed without inflating body.
+        let sub_dents = src.list_dirents("/sub").unwrap();
+        let hdr_dent = sub_dents
+            .iter()
+            .find(|d| d.name == "header_only.bin")
+            .unwrap();
+        assert_eq!(hdr_dent.size, 1_048_576);
+        assert_eq!(hdr_dent.mode, ratarmount_core::S_IFREG | 0o755);
+
+        let ListResult::Infos(sub_infos) = src.list("/sub").unwrap() else {
+            panic!("expected Infos");
+        };
+        assert_eq!(sub_infos["header_only.bin"].size, 1_048_576);
+        assert_eq!(
+            sub_infos["header_only.bin"].mode,
+            ratarmount_core::S_IFREG | 0o755
+        );
+
+        let hdr_fi = src.lookup("/sub/header_only.bin", 0).unwrap();
+        assert_eq!(hdr_fi.size, 1_048_576);
+        assert_eq!(hdr_fi.mode, ratarmount_core::S_IFREG | 0o755);
+
+        // `list_mode` requires zero blob ODB calls: succeeds even when blob objects are absent.
+        let ListModeResult::Modes(absent_modes) = src.list_mode("/absent").unwrap() else {
+            panic!("expected Modes");
+        };
+        assert_eq!(absent_modes["ghost.bin"], ratarmount_core::S_IFREG | 0o644);
+        assert_eq!(absent_modes["exec.sh"], ratarmount_core::S_IFREG | 0o755);
+        assert_eq!(absent_modes["sym"], ratarmount_core::S_IFLNK | 0o777);
+
+        // `open` uses `git-oid:` userdata directly without walking trees:
+        // remove the root tree loose object so any tree traversal would fail.
+        let nested_fi = src.lookup("/sub/nested.txt", 0).unwrap();
+        assert!(nested_fi
+            .userdata
+            .iter()
+            .any(|u| matches!(u, UserData::Other(s) if s == &format!("git-oid:{real_blob}"))));
+        let tree_hex = root_tree_oid.to_string();
+        let tree_obj_path = temp
+            .path()
+            .join("objects")
+            .join(&tree_hex[..2])
+            .join(&tree_hex[2..]);
+        std::fs::remove_file(&tree_obj_path).unwrap();
+        let mut content = Vec::new();
+        src.open(&nested_fi, 0)
+            .unwrap()
+            .read_to_end(&mut content)
+            .unwrap();
+        assert_eq!(content, b"hello direct oid read");
     }
 }

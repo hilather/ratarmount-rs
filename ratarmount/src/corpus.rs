@@ -1,14 +1,14 @@
 //! Read-only, pinned Git corpora with a shared bounded repository cache.
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use ratarmount_compositing::{
     validate_mount_path, PrefixMountSource, UnionMountOptions, UnionMountSource,
 };
 use ratarmount_core::{
-    normpath, ArchiveRead, CheapDirent, FileInfo, ListResult, MountSource, UserData,
+    normpath, ArchiveRead, CheapDirent, FileInfo, ListModeResult, ListResult, MountSource, UserData,
 };
 use ratarmount_formats_git::GitMountSource;
 
@@ -85,9 +85,136 @@ pub(crate) fn parse_list(text: &str, base: &Path) -> Result<Vec<Entry>, String> 
 
 type Opener = dyn Fn(&Entry) -> io::Result<Arc<dyn MountSource>> + Send + Sync;
 
+struct LruNode {
+    key: usize,
+    value: Arc<dyn MountSource>,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// O(1) arena-indexed intrusive doubly-linked-list LRU cache.
+struct LruMap {
+    map: HashMap<usize, usize>,
+    nodes: Vec<Option<LruNode>>,
+    free: Vec<usize>,
+    head: Option<usize>, // LRU (oldest)
+    tail: Option<usize>, // MRU (newest)
+}
+
+impl LruMap {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            nodes: Vec::new(),
+            free: Vec::new(),
+            head: None,
+            tail: None,
+        }
+    }
+
+    fn unlink(&mut self, slot: usize) {
+        let (prev, next) = {
+            let node = self.nodes[slot].as_ref().expect("valid lru slot");
+            (node.prev, node.next)
+        };
+        match prev {
+            Some(p) => self.nodes[p].as_mut().expect("valid prev").next = next,
+            None => self.head = next,
+        }
+        match next {
+            Some(n) => self.nodes[n].as_mut().expect("valid next").prev = prev,
+            None => self.tail = prev,
+        }
+        let node = self.nodes[slot].as_mut().expect("valid lru slot");
+        node.prev = None;
+        node.next = None;
+    }
+
+    fn push_tail(&mut self, slot: usize) {
+        let old_tail = self.tail;
+        {
+            let node = self.nodes[slot].as_mut().expect("valid lru slot");
+            node.prev = old_tail;
+            node.next = None;
+        }
+        match old_tail {
+            Some(t) => self.nodes[t].as_mut().expect("valid tail").next = Some(slot),
+            None => self.head = Some(slot),
+        }
+        self.tail = Some(slot);
+    }
+
+    fn get(&mut self, key: usize) -> Option<Arc<dyn MountSource>> {
+        let &slot = self.map.get(&key)?;
+        if self.tail != Some(slot) {
+            self.unlink(slot);
+            self.push_tail(slot);
+        }
+        Some(Arc::clone(
+            &self.nodes[slot].as_ref().expect("valid lru slot").value,
+        ))
+    }
+
+    fn insert(
+        &mut self,
+        key: usize,
+        value: Arc<dyn MountSource>,
+        capacity: usize,
+    ) -> Option<Arc<dyn MountSource>> {
+        if let Some(&slot) = self.map.get(&key) {
+            let old = std::mem::replace(
+                &mut self.nodes[slot].as_mut().expect("valid lru slot").value,
+                value,
+            );
+            if self.tail != Some(slot) {
+                self.unlink(slot);
+                self.push_tail(slot);
+            }
+            return Some(old);
+        }
+        let mut evicted = None;
+        if self.map.len() >= capacity {
+            if let Some(old_head) = self.head {
+                self.unlink(old_head);
+                let node = self.nodes[old_head].take().expect("valid head");
+                self.map.remove(&node.key);
+                self.free.push(old_head);
+                evicted = Some(node.value);
+            }
+        }
+        let node = LruNode {
+            key,
+            value,
+            prev: None,
+            next: None,
+        };
+        let slot = if let Some(slot) = self.free.pop() {
+            self.nodes[slot] = Some(node);
+            slot
+        } else {
+            let slot = self.nodes.len();
+            self.nodes.push(Some(node));
+            slot
+        };
+        self.map.insert(key, slot);
+        self.push_tail(slot);
+        evicted
+    }
+}
+
+enum InflightState {
+    Loading,
+    Done(Result<Arc<dyn MountSource>, (io::ErrorKind, String)>),
+}
+
+struct Inflight {
+    state: Mutex<InflightState>,
+    ready: Condvar,
+}
+
 struct Cache {
-    sources: HashMap<usize, Arc<dyn MountSource>>,
-    order: VecDeque<usize>,
+    lru: LruMap,
+    inflight: HashMap<usize, Arc<Inflight>>,
 }
 
 struct Pool {
@@ -99,28 +226,126 @@ struct Pool {
 
 impl Pool {
     fn get(&self, index: usize) -> io::Result<Arc<dyn MountSource>> {
-        // Serialize misses as well as eviction, so concurrent requests cannot
-        // open the same repository twice or exceed the idle-source bound.
-        let mut cache = self
-            .cache
-            .lock()
-            .map_err(|_| io::Error::other("corpus cache poisoned"))?;
-        if let Some(source) = cache.sources.get(&index).cloned() {
-            cache.order.retain(|&i| i != index);
-            cache.order.push_back(index);
-            return Ok(source);
+        enum Action {
+            Hit(Arc<dyn MountSource>),
+            Wait(Arc<Inflight>),
+            Load(Arc<Inflight>),
         }
-        if cache.sources.len() == self.capacity {
-            if let Some(old) = cache.order.pop_front() {
-                cache.sources.remove(&old);
+
+        let action = {
+            let mut cache = self
+                .cache
+                .lock()
+                .map_err(|_| io::Error::other("corpus cache poisoned"))?;
+            if let Some(source) = cache.lru.get(index) {
+                Action::Hit(source)
+            } else if let Some(flight) = cache.inflight.get(&index) {
+                Action::Wait(Arc::clone(flight))
+            } else {
+                let flight = Arc::new(Inflight {
+                    state: Mutex::new(InflightState::Loading),
+                    ready: Condvar::new(),
+                });
+                cache.inflight.insert(index, Arc::clone(&flight));
+                Action::Load(flight)
+            }
+        };
+
+        match action {
+            Action::Hit(source) => Ok(source),
+            Action::Wait(flight) => {
+                let mut state = flight
+                    .state
+                    .lock()
+                    .map_err(|_| io::Error::other("corpus inflight poisoned"))?;
+                while matches!(*state, InflightState::Loading) {
+                    state = flight
+                        .ready
+                        .wait(state)
+                        .map_err(|_| io::Error::other("corpus inflight poisoned"))?;
+                }
+                match &*state {
+                    InflightState::Done(Ok(source)) => Ok(Arc::clone(source)),
+                    InflightState::Done(Err((kind, msg))) => {
+                        Err(io::Error::new(*kind, msg.clone()))
+                    }
+                    InflightState::Loading => unreachable!(),
+                }
+            }
+            Action::Load(flight) => {
+                struct InflightGuard<'a> {
+                    pool: &'a Pool,
+                    index: usize,
+                    flight: Arc<Inflight>,
+                    completed: bool,
+                }
+                impl Drop for InflightGuard<'_> {
+                    fn drop(&mut self) {
+                        if !self.completed {
+                            if let Ok(mut cache) = self.pool.cache.lock() {
+                                if cache
+                                    .inflight
+                                    .get(&self.index)
+                                    .is_some_and(|cur| Arc::ptr_eq(cur, &self.flight))
+                                {
+                                    cache.inflight.remove(&self.index);
+                                }
+                            }
+                            if let Ok(mut state) = self.flight.state.lock() {
+                                *state = InflightState::Done(Err((
+                                    io::ErrorKind::Other,
+                                    "corpus opener panicked".into(),
+                                )));
+                            }
+                            self.flight.ready.notify_all();
+                        }
+                    }
+                }
+                let mut guard = InflightGuard {
+                    pool: self,
+                    index,
+                    flight: Arc::clone(&flight),
+                    completed: false,
+                };
+
+                // Run blocking repository open with the cache mutex released so
+                // concurrent hits and openings of other entries never stall.
+                let opened = (self.opener)(&self.entries[index]);
+
+                let evicted = {
+                    let mut cache = self
+                        .cache
+                        .lock()
+                        .map_err(|_| io::Error::other("corpus cache poisoned"))?;
+                    cache.inflight.remove(&index);
+                    if let Ok(ref source) = opened {
+                        cache.lru.insert(index, Arc::clone(source), self.capacity)
+                    } else {
+                        None
+                    }
+                };
+                // Drop any evicted MountSource outside the cache mutex.
+                drop(evicted);
+
+                {
+                    let mut state = flight
+                        .state
+                        .lock()
+                        .map_err(|_| io::Error::other("corpus inflight poisoned"))?;
+                    *state = match &opened {
+                        Ok(source) => InflightState::Done(Ok(Arc::clone(source))),
+                        Err(e) => InflightState::Done(Err((e.kind(), e.to_string()))),
+                    };
+                }
+                guard.completed = true;
+                flight.ready.notify_all();
+                opened
             }
         }
-        let source = (self.opener)(&self.entries[index])?;
-        cache.sources.insert(index, Arc::clone(&source));
-        cache.order.push_back(index);
-        Ok(source)
     }
 }
+
+const CORPUS_COOKIE: &str = "corpus";
 
 struct LazyRepo {
     pool: Arc<Pool>,
@@ -140,30 +365,21 @@ impl LazyRepo {
             .ok()
     }
 
-    fn cookie(&self, path: &str, version: i32, mut fi: FileInfo) -> FileInfo {
-        fi.userdata.push(UserData::Other(format!(
-            "corpus:{version}:{}",
-            normpath(path)
-        )));
+    fn cookie(&self, mut fi: FileInfo) -> FileInfo {
+        fi.userdata.push(UserData::Other(CORPUS_COOKIE.into()));
         fi
     }
 
-    fn resolve(&self, fi: &FileInfo) -> io::Result<(Arc<dyn MountSource>, FileInfo)> {
+    fn unwrap_cookie(&self, fi: &FileInfo) -> io::Result<FileInfo> {
         let Some(UserData::Other(cookie)) = fi.userdata.last() else {
             return Err(io::Error::other("missing corpus cookie"));
         };
-        let (version, path) = cookie
-            .strip_prefix("corpus:")
-            .and_then(|s| s.split_once(':'))
-            .ok_or_else(|| io::Error::other("invalid corpus cookie"))?;
-        let version = version
-            .parse()
-            .map_err(|_| io::Error::other("invalid corpus version"))?;
-        let source = self.pool.get(self.index)?;
-        let info = source
-            .lookup(path, version)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, path))?;
-        Ok((source, info))
+        if cookie != CORPUS_COOKIE {
+            return Err(io::Error::other("invalid corpus cookie"));
+        }
+        let mut inner = fi.clone();
+        inner.userdata.pop();
+        Ok(inner)
     }
 }
 
@@ -172,33 +388,42 @@ impl MountSource for LazyRepo {
         match self.source()?.list(path)? {
             ListResult::Infos(map) => Some(ListResult::Infos(
                 map.into_iter()
-                    .map(|(name, fi)| {
-                        let full = format!("{}/{name}", path.trim_end_matches('/'));
-                        (name, self.cookie(&full, 0, fi))
-                    })
+                    .map(|(name, fi)| (name, self.cookie(fi)))
                     .collect(),
             )),
             names => Some(names),
         }
     }
+    fn list_mode(&self, path: &str) -> Option<ListModeResult> {
+        self.source()?.list_mode(path)
+    }
     fn list_dirents(&self, path: &str) -> Option<Vec<CheapDirent>> {
         self.source()?.list_dirents(path)
     }
     fn lookup(&self, path: &str, version: i32) -> Option<FileInfo> {
-        Some(self.cookie(path, version, self.source()?.lookup(path, version)?))
+        Some(self.cookie(self.source()?.lookup(path, version)?))
     }
     fn open(&self, fi: &FileInfo, buffering: i32) -> io::Result<Box<dyn ArchiveRead>> {
-        let (source, info) = self.resolve(fi)?;
-        source.open(&info, buffering)
+        let inner = self.unwrap_cookie(fi)?;
+        let source = self.pool.get(self.index)?;
+        source.open(&inner, buffering)
     }
     fn list_xattr(&self, fi: &FileInfo) -> Vec<String> {
-        self.resolve(fi)
-            .map(|(source, info)| source.list_xattr(&info))
-            .unwrap_or_default()
+        let Ok(inner) = self.unwrap_cookie(fi) else {
+            return Vec::new();
+        };
+        let Ok(source) = self.pool.get(self.index) else {
+            return Vec::new();
+        };
+        source.list_xattr(&inner)
     }
     fn get_xattr(&self, fi: &FileInfo, key: &str) -> Option<Vec<u8>> {
-        let (source, info) = self.resolve(fi).ok()?;
-        source.get_xattr(&info, key)
+        if key != ratarmount_formats_git::COMMIT_XATTR {
+            return None;
+        }
+        let inner = self.unwrap_cookie(fi).ok()?;
+        let source = self.pool.get(self.index).ok()?;
+        source.get_xattr(&inner, key)
     }
     // Prevent enclosing unions from eagerly walking the repositories to build
     // their directory cache. Each underlying committed tree remains pinned.
@@ -213,8 +438,8 @@ fn build(entries: Vec<Entry>, capacity: usize, opener: Box<Opener>) -> Arc<dyn M
         capacity: capacity.max(1),
         opener,
         cache: Mutex::new(Cache {
-            sources: HashMap::new(),
-            order: VecDeque::new(),
+            lru: LruMap::new(),
+            inflight: HashMap::new(),
         }),
     });
     let sources = pool
@@ -434,5 +659,343 @@ mod tests {
         let fi = source.lookup("/org/a/file", 0).unwrap();
         let _ = source.lookup("/org/b/file", 0).unwrap();
         assert_eq!(source.read(&fi, 100, 0).unwrap(), b"old");
+        assert_eq!(
+            source.get_xattr(&fi, ratarmount_formats_git::COMMIT_XATTR),
+            Some(first.to_string().into_bytes())
+        );
+    }
+
+    /// Regression: slow repository opens must not hold the cache mutex or block
+    /// cache hits on other entries, and concurrent opens for the same entry must singleflight.
+    #[test]
+    fn regression_corpus_open_does_not_block_cache_hits_and_singleflights() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("file"), b"hello").unwrap();
+        let root = dir.path().to_path_buf();
+
+        let entries = (0..2)
+            .map(|i| Entry {
+                repo: root.clone(),
+                sha: format!("{i:040x}"),
+                mount_path: format!("/r{i}"),
+            })
+            .collect();
+
+        let r1_started = Arc::new((Mutex::new(false), Condvar::new()));
+        let r1_release = Arc::new((Mutex::new(false), Condvar::new()));
+        let r1_opens = Arc::new(AtomicUsize::new(0));
+
+        let started = Arc::clone(&r1_started);
+        let release = Arc::clone(&r1_release);
+        let opens = Arc::clone(&r1_opens);
+        let opener_root = root.clone();
+
+        let source = build(
+            entries,
+            4,
+            Box::new(move |entry| {
+                if entry.mount_path == "/r1" {
+                    opens.fetch_add(1, Ordering::SeqCst);
+                    {
+                        let (lock, cvar) = &*started;
+                        *lock.lock().unwrap() = true;
+                        cvar.notify_all();
+                    }
+                    let (lock, cvar) = &*release;
+                    let mut go = lock.lock().unwrap();
+                    while !*go {
+                        go = cvar.wait(go).unwrap();
+                    }
+                }
+                Ok(Arc::new(FolderMountSource::new(&opener_root).unwrap()) as Arc<dyn MountSource>)
+            }),
+        );
+
+        // Warm r0 in cache first.
+        let r0_fi = source.lookup("/r0/file", 0).unwrap();
+        assert_eq!(source.read(&r0_fi, 16, 0).unwrap(), b"hello");
+
+        std::thread::scope(|scope| {
+            let src_a = Arc::clone(&source);
+            let h1 = scope.spawn(move || src_a.lookup("/r1/file", 0).unwrap());
+
+            // Wait until thread 1 is blocked inside opener("/r1").
+            {
+                let (lock, cvar) = &*r1_started;
+                let mut is_started = lock.lock().unwrap();
+                while !*is_started {
+                    is_started = cvar.wait(is_started).unwrap();
+                }
+            }
+
+            // Cache hit on r0 must complete immediately without blocking on r1's opener.
+            assert_eq!(source.read(&r0_fi, 16, 0).unwrap(), b"hello");
+
+            // Second concurrent requester for r1 must singleflight onto the in-flight open.
+            let src_b = Arc::clone(&source);
+            let h2 = scope.spawn(move || src_b.lookup("/r1/file", 0).unwrap());
+
+            // Give h2 a moment to enter Wait state, then release opener("/r1").
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            {
+                let (lock, cvar) = &*r1_release;
+                *lock.lock().unwrap() = true;
+                cvar.notify_all();
+            }
+
+            let fi1 = h1.join().unwrap();
+            let fi2 = h2.join().unwrap();
+            assert_eq!(source.read(&fi1, 16, 0).unwrap(), b"hello");
+            assert_eq!(source.read(&fi2, 16, 0).unwrap(), b"hello");
+        });
+        assert_eq!(r1_opens.load(Ordering::SeqCst), 1);
+    }
+
+    /// Regression: LazyRepo::open, list_xattr, and get_xattr must not trigger
+    /// redundant inner `lookup` calls.
+    #[test]
+    fn regression_corpus_open_and_xattr_skip_redundant_lookup() {
+        struct CountingSource {
+            inner: Arc<dyn MountSource>,
+            lookups: Arc<AtomicUsize>,
+        }
+        impl MountSource for CountingSource {
+            fn list(&self, path: &str) -> Option<ListResult> {
+                self.inner.list(path)
+            }
+            fn list_mode(&self, path: &str) -> Option<ListModeResult> {
+                self.inner.list_mode(path)
+            }
+            fn list_dirents(&self, path: &str) -> Option<Vec<CheapDirent>> {
+                self.inner.list_dirents(path)
+            }
+            fn lookup(&self, path: &str, version: i32) -> Option<FileInfo> {
+                self.lookups.fetch_add(1, Ordering::SeqCst);
+                self.inner.lookup(path, version)
+            }
+            fn open(&self, fi: &FileInfo, buffering: i32) -> io::Result<Box<dyn ArchiveRead>> {
+                self.inner.open(fi, buffering)
+            }
+            fn list_xattr(&self, fi: &FileInfo) -> Vec<String> {
+                self.inner.list_xattr(fi)
+            }
+            fn get_xattr(&self, fi: &FileInfo, key: &str) -> Option<Vec<u8>> {
+                self.inner.get_xattr(fi, key)
+            }
+            fn is_immutable(&self) -> bool {
+                self.inner.is_immutable()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo_path = dir.path().join("repo.git");
+        let repo = git2::Repository::init_bare(&repo_path).unwrap();
+        let sig = git2::Signature::now("test", "test@example.test").unwrap();
+        let mut tb = repo.treebuilder(None).unwrap();
+        tb.insert("doc.txt", repo.blob(b"corpus payload").unwrap(), 0o100644)
+            .unwrap();
+        let tree = repo.find_tree(tb.write().unwrap()).unwrap();
+        let commit = repo
+            .commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
+            .unwrap();
+        drop((tb, tree));
+        drop(repo);
+
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let lookups_ref = Arc::clone(&lookups);
+        let entries = vec![Entry {
+            repo: repo_path,
+            sha: commit.to_string(),
+            mount_path: "/org/repo".into(),
+        }];
+        let source = build(
+            entries,
+            2,
+            Box::new(move |entry| {
+                let git = GitMountSource::open(&entry.repo, Some(&entry.sha))
+                    .map_err(io::Error::other)?;
+                Ok(Arc::new(CountingSource {
+                    inner: Arc::new(git),
+                    lookups: Arc::clone(&lookups_ref),
+                }) as Arc<dyn MountSource>)
+            }),
+        );
+
+        let fi = source.lookup("/org/repo/doc.txt", 0).unwrap();
+        let after_lookup = lookups.load(Ordering::SeqCst);
+        assert!(after_lookup >= 1);
+
+        assert_eq!(source.read(&fi, 64, 0).unwrap(), b"corpus payload");
+        assert_eq!(
+            source.list_xattr(&fi),
+            vec![ratarmount_formats_git::COMMIT_XATTR.to_string()]
+        );
+        assert_eq!(
+            source.get_xattr(&fi, ratarmount_formats_git::COMMIT_XATTR),
+            Some(commit.to_string().into_bytes())
+        );
+        assert_eq!(
+            lookups.load(Ordering::SeqCst),
+            after_lookup,
+            "open, list_xattr, and get_xattr must not call inner lookup"
+        );
+    }
+
+    /// Regression: opener errors and panics must propagate to singleflight waiters,
+    /// clean up `inflight` via `InflightGuard`, and allow subsequent retries to succeed.
+    #[test]
+    fn regression_corpus_opener_error_and_panic_recover_singleflight() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("file"), b"recovered").unwrap();
+        let root = dir.path().to_path_buf();
+
+        let entries = vec![Entry {
+            repo: root.clone(),
+            sha: "b".repeat(40),
+            mount_path: "/r0".into(),
+        }];
+
+        // Mode: 0 = fail with PermissionDenied, 1 = panic, 2 = succeed.
+        let mode = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let release = Arc::new((Mutex::new(0usize), Condvar::new()));
+
+        let mode_c = Arc::clone(&mode);
+        let entered_c = Arc::clone(&entered);
+        let release_c = Arc::clone(&release);
+        let opener_root = root.clone();
+
+        let pool = Arc::new(Pool {
+            entries,
+            capacity: 2,
+            cache: Mutex::new(Cache {
+                lru: LruMap::new(),
+                inflight: HashMap::new(),
+            }),
+            opener: Box::new(move |_| {
+                let m = mode_c.load(Ordering::SeqCst);
+                if m <= 1 {
+                    let round = m + 1;
+                    {
+                        let (lock, cvar) = &*entered_c;
+                        *lock.lock().unwrap() = round;
+                        cvar.notify_all();
+                    }
+                    let (lock, cvar) = &*release_c;
+                    let mut go = lock.lock().unwrap();
+                    while *go < round {
+                        go = cvar.wait(go).unwrap();
+                    }
+                    if m == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "transient open error",
+                        ));
+                    }
+                    panic!("simulated opener panic");
+                }
+                Ok(Arc::new(FolderMountSource::new(&opener_root).unwrap()) as Arc<dyn MountSource>)
+            }),
+        });
+
+        // Round 1: error propagates to both loader and concurrent waiter.
+        std::thread::scope(|scope| {
+            let p1 = Arc::clone(&pool);
+            let h1 = scope.spawn(move || p1.get(0));
+            {
+                let (lock, cvar) = &*entered;
+                let mut cur = lock.lock().unwrap();
+                while *cur < 1 {
+                    cur = cvar.wait(cur).unwrap();
+                }
+            }
+            let p2 = Arc::clone(&pool);
+            let h2 = scope.spawn(move || p2.get(0));
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            {
+                let (lock, cvar) = &*release;
+                *lock.lock().unwrap() = 1;
+                cvar.notify_all();
+            }
+            let e1 = h1.join().unwrap().err().unwrap();
+            let e2 = h2.join().unwrap().err().unwrap();
+            assert_eq!(e1.kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(e2.kind(), io::ErrorKind::PermissionDenied);
+            assert!(e2.to_string().contains("transient open error"));
+        });
+
+        // Round 2: panic wakes concurrent waiter via InflightGuard without deadlock.
+        mode.store(1, Ordering::SeqCst);
+        std::thread::scope(|scope| {
+            let p1 = Arc::clone(&pool);
+            let h1 = scope.spawn(move || p1.get(0));
+            {
+                let (lock, cvar) = &*entered;
+                let mut cur = lock.lock().unwrap();
+                while *cur < 2 {
+                    cur = cvar.wait(cur).unwrap();
+                }
+            }
+            let p2 = Arc::clone(&pool);
+            let h2 = scope.spawn(move || p2.get(0));
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            {
+                let (lock, cvar) = &*release;
+                *lock.lock().unwrap() = 2;
+                cvar.notify_all();
+            }
+            assert!(h1.join().is_err(), "loader thread must propagate panic");
+            let e2 = h2.join().unwrap().err().unwrap();
+            assert!(
+                e2.to_string().contains("panicked"),
+                "waiter must receive panic error: {e2}"
+            );
+        });
+
+        // Round 3: subsequent retry succeeds cleanly once inflight was cleared.
+        mode.store(2, Ordering::SeqCst);
+        let src = pool.get(0).unwrap();
+        let fi = src.lookup("/file", 0).unwrap();
+        assert_eq!(src.read(&fi, 16, 0).unwrap(), b"recovered");
+    }
+
+    /// Regression: probing non-COMMIT_XATTR keys (e.g. FUSE `security.capability`)
+    /// must fast-return `None` without opening or evicting cached repositories.
+    #[test]
+    fn regression_corpus_non_commit_xattr_does_not_open_or_evict() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("file"), b"data").unwrap();
+        let root = dir.path().to_path_buf();
+        let opens = Arc::new(AtomicUsize::new(0));
+        let opens_c = Arc::clone(&opens);
+        let opener_root = root.clone();
+
+        let entries = (0..2)
+            .map(|i| Entry {
+                repo: root.clone(),
+                sha: format!("{i:040x}"),
+                mount_path: format!("/r{i}"),
+            })
+            .collect();
+        let source = build(
+            entries,
+            1,
+            Box::new(move |_| {
+                opens_c.fetch_add(1, Ordering::SeqCst);
+                Ok(Arc::new(FolderMountSource::new(&opener_root).unwrap()) as Arc<dyn MountSource>)
+            }),
+        );
+
+        let fi0 = source.lookup("/r0/file", 0).unwrap();
+        let _fi1 = source.lookup("/r1/file", 0).unwrap();
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
+
+        // r0 is now evicted; probing security.capability on fi0 must not reopen r0 or evict r1.
+        assert_eq!(source.get_xattr(&fi0, "security.capability"), None);
+        assert_eq!(source.get_xattr(&fi0, "security.selinux"), None);
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
+        // r1 must still be hot in cache.
+        assert!(source.lookup("/r1/file", 0).is_some());
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
     }
 }
