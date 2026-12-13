@@ -567,6 +567,9 @@ const SHARED_FRAME_CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// Per-entry ceiling so 8 MiB (+ TAR record boundary) frames cache cleanly while
 /// giant frames do not evict everything in the cache.
 const SHARED_FRAME_CACHE_MAX_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
+/// Default upper bound a concurrent cold-miss waiter blocks on a single-flight
+/// leader before falling back to a local decode.
+const DEFAULT_INFLIGHT_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Shared seekable zstd file.
 pub struct SeekableZstd {
@@ -1091,6 +1094,11 @@ enum InFlightOutcome {
     Failed(io::ErrorKind, String),
 }
 
+enum WaitResult {
+    Completed(InFlightOutcome),
+    TimedOut,
+}
+
 struct InFlightSlot {
     outcome: Mutex<Option<InFlightOutcome>>,
     ready: Condvar,
@@ -1108,23 +1116,35 @@ impl InFlightSlot {
         }
     }
 
-    fn wait(&self) -> InFlightOutcome {
+    fn wait(&self, timeout: std::time::Duration) -> WaitResult {
         #[cfg(test)]
         self.waiters.fetch_add(1, Ordering::AcqRel);
+        let deadline = std::time::Instant::now() + timeout;
         let Ok(mut guard) = self.outcome.lock() else {
-            return InFlightOutcome::Uncached;
+            return WaitResult::Completed(InFlightOutcome::Uncached);
         };
         while guard.is_none() {
-            guard = match self.ready.wait(guard) {
-                Ok(g) => g,
-                Err(_) => return InFlightOutcome::Uncached,
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return WaitResult::TimedOut;
             };
+            if remaining.is_zero() {
+                return WaitResult::TimedOut;
+            }
+            let (next_guard, wait_res) = match self.ready.wait_timeout(guard, remaining) {
+                Ok(pair) => pair,
+                Err(_) => return WaitResult::Completed(InFlightOutcome::Uncached),
+            };
+            guard = next_guard;
+            if guard.is_none() && wait_res.timed_out() {
+                return WaitResult::TimedOut;
+            }
         }
-        match guard.as_ref().unwrap() {
+        let outcome = match guard.as_ref().unwrap() {
             InFlightOutcome::Cached(frame) => InFlightOutcome::Cached(Arc::clone(frame)),
             InFlightOutcome::Uncached => InFlightOutcome::Uncached,
             InFlightOutcome::Failed(kind, msg) => InFlightOutcome::Failed(*kind, msg.clone()),
-        }
+        };
+        WaitResult::Completed(outcome)
     }
 
     fn complete(&self, outcome: InFlightOutcome) {
@@ -1198,6 +1218,7 @@ struct SharedFrameCache {
     max_entries: usize,
     max_bytes: u64,
     max_entry_bytes: u64,
+    in_flight_wait_timeout: std::time::Duration,
     _pressure: Option<ratarmount_core::budget::PressureHook>,
     #[cfg(test)]
     hits: AtomicU64,
@@ -1205,8 +1226,22 @@ struct SharedFrameCache {
 
 impl SharedFrameCache {
     fn new() -> Self {
+        Self::with_limits(
+            SHARED_FRAME_CACHE_MAX_ENTRIES,
+            SHARED_FRAME_CACHE_MAX_BYTES,
+            SHARED_FRAME_CACHE_MAX_ENTRY_BYTES,
+            DEFAULT_INFLIGHT_WAIT_TIMEOUT,
+        )
+    }
+
+    fn with_limits(
+        max_entries: usize,
+        max_bytes: u64,
+        max_entry_bytes: u64,
+        in_flight_wait_timeout: std::time::Duration,
+    ) -> Self {
         let state = Arc::new(Mutex::new(CacheState {
-            entries: VecDeque::with_capacity(SHARED_FRAME_CACHE_MAX_ENTRIES),
+            entries: VecDeque::with_capacity(max_entries),
             total_bytes: 0,
             in_flight: HashMap::new(),
         }));
@@ -1226,9 +1261,10 @@ impl SharedFrameCache {
         });
         Self {
             state,
-            max_entries: SHARED_FRAME_CACHE_MAX_ENTRIES,
-            max_bytes: SHARED_FRAME_CACHE_MAX_BYTES,
-            max_entry_bytes: SHARED_FRAME_CACHE_MAX_ENTRY_BYTES,
+            max_entries,
+            max_bytes,
+            max_entry_bytes,
+            in_flight_wait_timeout,
             _pressure: pressure,
             #[cfg(test)]
             hits: AtomicU64::new(0),
@@ -1445,6 +1481,15 @@ impl SharedFrameCache {
             .get(&frame_idx)
             .map_or(0, |slot| slot.waiters.load(Ordering::Acquire))
     }
+
+    #[cfg(test)]
+    fn has_in_flight(&self, frame_idx: usize) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .in_flight
+            .contains_key(&frame_idx)
+    }
 }
 
 enum FrameBuf {
@@ -1630,6 +1675,8 @@ struct ZstdFrameReader {
     reserved_slots: Arc<AtomicU64>,
     #[cfg(test)]
     decode_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    sync_decode_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 #[derive(Clone, Copy)]
@@ -1905,6 +1952,8 @@ impl ZstdFrameReader {
             reserved_slots: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
             decode_hook: None,
+            #[cfg(test)]
+            sync_decode_hook: None,
         })
     }
 
@@ -2231,8 +2280,15 @@ impl ZstdFrameReader {
         }
 
         // Fast path + single-flight deduplication: concurrent cold misses on the
-        // same frame coordinate so only one thread decodes it.
-        let leader = match self.cache.acquire_or_get(best) {
+        // same frame coordinate so only one thread decodes it. If a leader stalls
+        // past `in_flight_wait_timeout`, the waiter falls back to a local decode
+        // without disturbing the leader's slot or inserting a duplicate entry.
+        enum SyncDecodeMode {
+            Leader(InFlightGuard),
+            Uncached,
+            TimedOutFallback,
+        }
+        let decode_mode = match self.cache.acquire_or_get(best) {
             CacheAcquire::Hit(cached) => {
                 self.frame_data = FrameBuf::Shared(cached);
                 self.frame_idx = Some(best);
@@ -2240,8 +2296,8 @@ impl ZstdFrameReader {
                 self.prefetch(reusable);
                 return Ok(());
             }
-            CacheAcquire::Wait(slot) => match slot.wait() {
-                InFlightOutcome::Cached(cached) => {
+            CacheAcquire::Wait(slot) => match slot.wait(self.cache.in_flight_wait_timeout) {
+                WaitResult::Completed(InFlightOutcome::Cached(cached)) => {
                     #[cfg(test)]
                     self.cache.hits.fetch_add(1, Ordering::Relaxed);
                     self.frame_data = FrameBuf::Shared(cached);
@@ -2250,12 +2306,18 @@ impl ZstdFrameReader {
                     self.prefetch(reusable);
                     return Ok(());
                 }
-                InFlightOutcome::Failed(kind, msg) => {
+                WaitResult::Completed(InFlightOutcome::Failed(kind, msg)) => {
                     return Err(io::Error::new(kind, msg));
                 }
-                InFlightOutcome::Uncached => None,
+                WaitResult::Completed(InFlightOutcome::Uncached) => SyncDecodeMode::Uncached,
+                WaitResult::TimedOut => SyncDecodeMode::TimedOutFallback,
             },
-            CacheAcquire::Leader(guard) => Some(guard),
+            CacheAcquire::Leader(guard) => SyncDecodeMode::Leader(guard),
+        };
+        let (leader, skip_cache_insert) = match decode_mode {
+            SyncDecodeMode::Leader(guard) => (Some(guard), false),
+            SyncDecodeMode::Uncached => (None, false),
+            SyncDecodeMode::TimedOutFallback => (None, true),
         };
 
         let expected = self.frame_size(best);
@@ -2298,6 +2360,10 @@ impl ZstdFrameReader {
             }
         }
 
+        #[cfg(test)]
+        if let Some(hook) = &self.sync_decode_hook {
+            hook();
+        }
         self.stats.synchronous += 1;
         let start = std::time::Instant::now();
         let decode_buf = if (reusable.capacity() as u64) >= expected
@@ -2325,17 +2391,22 @@ impl ZstdFrameReader {
             }
         };
 
-        match self.cache.insert(best, data, frame_memory, leader) {
-            Ok((cached, evicted_buf)) => {
-                self.frame_data = FrameBuf::Shared(cached);
-                self.frame_memory = None;
-                if evicted_buf.capacity() > reusable.capacity() {
-                    reusable = evicted_buf;
+        if skip_cache_insert {
+            self.frame_data = FrameBuf::Owned(data);
+            self.frame_memory = frame_memory;
+        } else {
+            match self.cache.insert(best, data, frame_memory, leader) {
+                Ok((cached, evicted_buf)) => {
+                    self.frame_data = FrameBuf::Shared(cached);
+                    self.frame_memory = None;
+                    if evicted_buf.capacity() > reusable.capacity() {
+                        reusable = evicted_buf;
+                    }
                 }
-            }
-            Err((data, memory)) => {
-                self.frame_data = FrameBuf::Owned(data);
-                self.frame_memory = memory;
+                Err((data, memory)) => {
+                    self.frame_data = FrameBuf::Owned(data);
+                    self.frame_memory = memory;
+                }
             }
         }
         self.frame_idx = Some(best);
@@ -4870,6 +4941,243 @@ mod tests {
             .read_to_end(&mut actual)
             .unwrap();
         assert_eq!(actual, expected);
+        drop(body);
+        assert_eq!(
+            ratarmount_core::budget::MemoryBudget::global()
+                .snapshot()
+                .reserved,
+            0
+        );
+    }
+
+    /// Regression: when a single-flight cold-miss leader stalls past the bounded
+    /// wait timeout, a concurrent waiter must fall back to a local decode and
+    /// return exact bytes without blocking on or disturbing the leader's slot;
+    /// once released, the leader completes cleanly with no duplicate/poisoned state.
+    #[test]
+    fn regression_shared_frame_cache_waiter_falls_back_on_stalled_leader() {
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stalled-leader.zst");
+        let plain0: Vec<u8> = (0..64 * 1024).map(|i| ((i * 19 + 5) % 251) as u8).collect();
+        let plain1: Vec<u8> = (0..16 * 1024).map(|i| ((i * 37 + 3) % 251) as u8).collect();
+        let c0 = encode_frame(&plain0);
+        let c1 = encode_frame(&plain1);
+        let blocks = [
+            (0u64, 0u64),
+            (c0.len() as u64, plain0.len() as u64),
+            (
+                (c0.len() + c1.len()) as u64,
+                (plain0.len() + plain1.len()) as u64,
+            ),
+        ];
+        let mut combined = c0;
+        combined.extend_from_slice(&c1);
+        std::fs::write(&path, &combined).unwrap();
+
+        let mut body = SeekableZstd::open_with_zstd_blocks(&path, 1, &blocks).unwrap();
+        Arc::get_mut(&mut body).unwrap().cache = Arc::new(SharedFrameCache::with_limits(
+            SHARED_FRAME_CACHE_MAX_ENTRIES,
+            SHARED_FRAME_CACHE_MAX_BYTES,
+            SHARED_FRAME_CACHE_MAX_ENTRY_BYTES,
+            Duration::from_millis(30),
+        ));
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let plain0 = Arc::new(plain0);
+
+        std::thread::scope(|scope| {
+            let b_leader = Arc::clone(&body);
+            let p_leader = Arc::clone(&plain0);
+            let rel_leader = Arc::clone(&release);
+            let leader = scope.spawn(move || {
+                let mut r = ZstdFrameReader::open(&b_leader).unwrap();
+                let tx = Mutex::new(Some(started_tx));
+                r.sync_decode_hook = Some(Arc::new(move || {
+                    if let Some(tx) = tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let (lock, cv) = &*rel_leader;
+                    let mut guard = lock.lock().unwrap();
+                    while !*guard {
+                        guard = cv.wait(guard).unwrap();
+                    }
+                }));
+                let mut got = vec![0u8; p_leader.len()];
+                r.read_exact(&mut got).unwrap();
+                assert_eq!(got, *p_leader);
+                r.stats.synchronous
+            });
+
+            started_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("leader must enter sync decode and stall");
+            assert!(body.cache.has_in_flight(0));
+
+            // Waiter arrives while leader is stalled, hits the 30 ms timeout, and
+            // decodes frame 0 locally without blocking on or disturbing the leader.
+            let b_waiter = Arc::clone(&body);
+            let p_waiter = Arc::clone(&plain0);
+            let before = Instant::now();
+            let waiter = scope.spawn(move || {
+                let mut r = ZstdFrameReader::open(&b_waiter).unwrap();
+                r.seek(SeekFrom::Start(4096)).unwrap();
+                let mut slice = vec![0u8; 8192];
+                r.read_exact(&mut slice).unwrap();
+                assert_eq!(slice, p_waiter[4096..4096 + 8192]);
+                r.stats.synchronous
+            });
+            let waiter_sync = waiter.join().unwrap();
+            let elapsed = before.elapsed();
+            assert_eq!(waiter_sync, 1);
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "waiter must not block indefinitely on stalled leader (elapsed {elapsed:?})"
+            );
+            // Waiter must not disturb leader's in-flight slot or insert a duplicate entry.
+            assert!(body.cache.has_in_flight(0));
+            assert_eq!(body.cache.len(), 0);
+
+            // Release the stalled leader; it finishes cleanly and populates the cache once.
+            *release.0.lock().unwrap() = true;
+            release.1.notify_all();
+            assert_eq!(leader.join().unwrap(), 1);
+        });
+
+        assert!(!body.cache.has_in_flight(0));
+        assert_eq!(body.cache.len(), 1);
+        assert_eq!(body.cache.cached_indices(), vec![0]);
+
+        // Subsequent reader gets an instant cache hit (no poisoned state).
+        let mut r3 = ZstdFrameReader::open(&body).unwrap();
+        let mut head = [0u8; 64];
+        r3.read_exact(&mut head).unwrap();
+        assert_eq!(&head, &plain0[..64]);
+        assert_eq!(r3.stats.synchronous, 0);
+    }
+
+    /// Regression: a tight `SharedFrameCache` (at tight entry & byte caps forcing
+    /// constant `evict_for_budget` evictions) combined with tight `MemoryPool`
+    /// budget pressure and concurrent active single-flight leaders must never
+    /// deadlock and must return byte-accurate reads across all threads.
+    #[test]
+    fn regression_shared_frame_cache_eviction_under_memory_pool_pressure_no_deadlock() {
+        use std::time::Duration;
+
+        let name = std::thread::current().name().unwrap().to_string();
+        if std::env::var("RATARMOUNT_BUDGET_TEST").ok().as_deref() != Some(&name) {
+            assert!(std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--nocapture"])
+                .env("RATARMOUNT_BUDGET_TEST", &name)
+                .status()
+                .unwrap()
+                .success());
+            return;
+        }
+        // Tight global budget = 1 MiB -> "zstd-frame" pool cap = 128 KiB.
+        ratarmount_core::budget::MemoryBudget::install(1024 * 1024).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pressure-stress.zst");
+        const FRAMES: usize = 16;
+        const FRAME_SZ: usize = 32 * 1024;
+        let mut expected = Vec::with_capacity(FRAMES * FRAME_SZ);
+        let mut compressed = Vec::new();
+        let mut blocks = Vec::with_capacity(FRAMES + 1);
+        for f in 0..FRAMES {
+            let plain: Vec<u8> = (0..FRAME_SZ)
+                .map(|i| ((f * 31 + i * 7 + i / 257) % 251) as u8)
+                .collect();
+            blocks.push((compressed.len() as u64, expected.len() as u64));
+            compressed.extend_from_slice(&encode_frame(&plain));
+            expected.extend_from_slice(&plain);
+        }
+        blocks.push((compressed.len() as u64, expected.len() as u64));
+        std::fs::write(&path, &compressed).unwrap();
+
+        let mut body = SeekableZstd::open_with_zstd_blocks(&path, 1, &blocks).unwrap();
+        // Tiny cache (max 2 entries / 64 KiB) forces constant `evict_for_budget`
+        // and LRU evictions while sibling threads hold active single-flight slots.
+        Arc::get_mut(&mut body).unwrap().cache = Arc::new(SharedFrameCache::with_limits(
+            2,
+            64 * 1024,
+            64 * 1024,
+            Duration::from_secs(5),
+        ));
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let body_run = Arc::clone(&body);
+        let expected_run = Arc::new(expected);
+        let blocks_run = Arc::new(blocks);
+
+        let driver = std::thread::spawn(move || {
+            let stop_pressure = Arc::new(AtomicBool::new(false));
+            std::thread::scope(|scope| {
+                // Competing MemoryPool pressure threads repeatedly trigger `on_pressure`.
+                for _ in 0..2 {
+                    let stop = Arc::clone(&stop_pressure);
+                    scope.spawn(move || {
+                        let pool = zstd_frame_memory_pool();
+                        while !stop.load(Ordering::Acquire) {
+                            let _guard = pool.reserve(96 * 1024);
+                            std::thread::yield_now();
+                        }
+                    });
+                }
+
+                // 8 concurrent reader threads mixing overlapping hot frames
+                // (active single-flight leaders/waiters) and distinct frames
+                // (constant `evict_for_budget` + spool fallback under contention).
+                let mut readers = Vec::new();
+                for t in 0..8usize {
+                    let b = Arc::clone(&body_run);
+                    let exp = Arc::clone(&expected_run);
+                    let blks = Arc::clone(&blocks_run);
+                    readers.push(scope.spawn(move || {
+                        for iter in 0..64usize {
+                            let frame_idx = if iter % 2 == 0 {
+                                // Overlapping hot frames to maximize single-flight contention.
+                                iter % 3
+                            } else {
+                                // Distinct frames across all 16 frames to churn cache & budget.
+                                (t * 5 + iter) % FRAMES
+                            };
+                            let start = blks[frame_idx].1;
+                            let len = if iter % 7 == 0 && frame_idx + 1 < FRAMES {
+                                // Cross a frame boundary.
+                                FRAME_SZ + 1024
+                            } else {
+                                4096
+                            };
+                            let off = start + ((t * 113 + iter * 29) % (FRAME_SZ - 4096)) as u64;
+                            let capped_len = len.min(exp.len() - off as usize);
+                            let mut r = b.open_reader().unwrap();
+                            r.seek(SeekFrom::Start(off)).unwrap();
+                            let mut got = vec![0u8; capped_len];
+                            r.read_exact(&mut got).unwrap();
+                            assert_eq!(
+                                got,
+                                exp[off as usize..off as usize + capped_len],
+                                "byte mismatch at thread={t} iter={iter} off={off}"
+                            );
+                        }
+                    }));
+                }
+
+                for h in readers {
+                    h.join().unwrap();
+                }
+                stop_pressure.store(true, Ordering::Release);
+            });
+            let _ = done_tx.send(());
+        });
+
+        done_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("concurrent cache eviction under MemoryPool pressure deadlocked or timed out");
+        driver.join().unwrap();
         drop(body);
         assert_eq!(
             ratarmount_core::budget::MemoryBudget::global()
