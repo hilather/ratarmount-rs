@@ -86,90 +86,99 @@ def fake_daemon(tmp_path, stale_replay=False):
                 stream, _ = listener.accept()
             except socket.timeout:
                 continue
+            stream.settimeout(0.1)
             with stream, stream.makefile("rb") as reader:
-                line = reader.readline()
-                requests.raw.append(line)
-                request = json.loads(line)
-                requests.append(request)
-                op = request["op"]
-                result = {}
-                if op == "new":
-                    if request["base"] == "missing":
-                        stream.sendall(b'{"version":1,"ok":false,"error":{"code":"not_found","message":"unknown base"}}\n')
+                while not stopped.is_set():
+                    try:
+                        line = reader.readline()
+                    except socket.timeout:
                         continue
-                    if request["base"] == "old-daemon":
-                        stream.sendall(b'{"version":1,"ok":false,"error":{"code":"unsupported_version","message":"version must be 1"}}\n')
+                    except OSError:
+                        break
+                    if not line:
+                        break
+                    requests.raw.append(line)
+                    request = json.loads(line)
+                    requests.append(request)
+                    op = request["op"]
+                    result = {}
+                    if op == "new":
+                        if request["base"] == "missing":
+                            stream.sendall(b'{"version":1,"ok":false,"error":{"code":"not_found","message":"unknown base"}}\n')
+                            continue
+                        if request["base"] == "old-daemon":
+                            stream.sendall(b'{"version":1,"ok":false,"error":{"code":"unsupported_version","message":"version must be 1"}}\n')
+                            continue
+                        if request["base"] == "old-ok":
+                            stream.sendall(b'{"version":1,"ok":true,"result":[]}\n')
+                            continue
+                        if request.get("request_id") in answers:
+                            result = [dict(a) for a in answers[request["request_id"]]]
+                        else:
+                            taken = set(attempts) | set(retained)
+                            ids = [str(i) for i in range(len(taken) + request["count"])
+                                   if str(i) not in taken][:request["count"]]
+                            result = [dict(id=i, base=request["base"], path=f"/mnt/{i}",
+                                           overlay_dir=f"/overlay/{i}", status="ready")
+                                      for i in ids]
+                            if not (stale_replay and "request_id" in request):
+                                attempts.update((a["id"], a) for a in result)
+                                retain.update((i, request.get("retain", False)) for i in ids)
+                            if "request_id" in request:
+                                answers[request["request_id"]] = [dict(a) for a in result]
+                    elif op == "destroy" and request.get("id") in retained:
+                        reply_error(stream, request, "retained", f"attempt {request['id']} is "
+                                    "retained; retained attempts are never destroyed")
                         continue
-                    if request["base"] == "old-ok":
-                        stream.sendall(b'{"version":1,"ok":true,"result":[]}\n')
-                        continue
-                    if request.get("request_id") in answers:
-                        result = [dict(a) for a in answers[request["request_id"]]]
-                    else:
-                        taken = set(attempts) | set(retained)
-                        ids = [str(i) for i in range(len(taken) + request["count"])
-                               if str(i) not in taken][:request["count"]]
-                        result = [dict(id=i, base=request["base"], path=f"/mnt/{i}",
-                                       overlay_dir=f"/overlay/{i}", status="ready")
-                                  for i in ids]
-                        if not (stale_replay and "request_id" in request):
-                            attempts.update((a["id"], a) for a in result)
-                            retain.update((i, request.get("retain", False)) for i in ids)
-                        if "request_id" in request:
-                            answers[request["request_id"]] = [dict(a) for a in result]
-                elif op == "destroy" and request.get("id") in retained:
-                    reply_error(stream, request, "retained", f"attempt {request['id']} is "
-                                "retained; retained attempts are never destroyed")
-                    continue
-                elif op == "destroy" and stale_replay and request.get("id") \
-                        and request["id"] not in attempts:
-                    reply_error(stream, request, "not_found", "unknown attempt")
-                    continue
-                elif op == "finalize":
-                    key = request["id"]
-                    if key in attempts and retain.get(key):
-                        retained[key] = dict(attempts.pop(key), status="retained",
-                                             path=f"/state/retained/{key}/mnt",
-                                             overlay_dir=f"/state/retained/{key}/overlay")
-                    elif key in attempts:
-                        attempts[key] = dict(attempts[key], status="finalized")
-                    attempt = attempts.get(key) or retained.get(key)
-                    if attempt is None:
+                    elif op == "destroy" and stale_replay and request.get("id") \
+                            and request["id"] not in attempts:
                         reply_error(stream, request, "not_found", "unknown attempt")
                         continue
-                    root = os.path.dirname(attempt["path"])
-                    result = dict(status=attempt["status"], attempt=attempt,
-                                  patch_hash={"files": 1}, layer_digest="sha256:" + "0" * 64,
-                                  stack_digest=None, fsck_result="ok", bytes_written=6,
-                                  erofs_denied=None, manifest_path=f"{root}/manifest.jsonl",
-                                  journal_summary=None,
-                                  bundle=f"{root}/bundle.tar.zst" if request.get("pack") else None)
-                elif op == "list":
-                    if request.get("base") == "bad-version":
-                        stream.sendall(b'{"version":9,"ok":true,"result":[]}\n')
-                        continue
-                    if request.get("base") == "truncated":
-                        stream.sendall(b'{"version":1')
-                        continue
-                    result = list(attempts.values())
-                    if request.get("all"):
-                        result += retained.values()
-                elif op == "diff":
-                    result = {"patch": "diff --git a/a b/a\n+snowman: ☃\n"}
-                elif op == "stats":
-                    result = {"bytes_in_overlay": 42, "files_present": 1}
-                elif op == "destroy":
-                    if request.get("id"):
-                        attempts.pop(request["id"], None)
-                    else:
+                    elif op == "finalize":
+                        key = request["id"]
+                        if key in attempts and retain.get(key):
+                            retained[key] = dict(attempts.pop(key), status="retained",
+                                                 path=f"/state/retained/{key}/mnt",
+                                                 overlay_dir=f"/state/retained/{key}/overlay")
+                        elif key in attempts:
+                            attempts[key] = dict(attempts[key], status="finalized")
+                        attempt = attempts.get(key) or retained.get(key)
+                        if attempt is None:
+                            reply_error(stream, request, "not_found", "unknown attempt")
+                            continue
+                        root = os.path.dirname(attempt["path"])
+                        result = dict(status=attempt["status"], attempt=attempt,
+                                      patch_hash={"files": 1}, layer_digest="sha256:" + "0" * 64,
+                                      stack_digest=None, fsck_result="ok", bytes_written=6,
+                                      erofs_denied=None, manifest_path=f"{root}/manifest.jsonl",
+                                      journal_summary=None,
+                                      bundle=f"{root}/bundle.tar.zst" if request.get("pack") else None)
+                    elif op == "list":
+                        if request.get("base") == "bad-version":
+                            stream.sendall(b'{"version":9,"ok":true,"result":[]}\n')
+                            continue
+                        if request.get("base") == "truncated":
+                            stream.sendall(b'{"version":1')
+                            break
+                        result = list(attempts.values())
+                        if request.get("all"):
+                            result += retained.values()
+                    elif op == "diff":
+                        result = {"patch": "diff --git a/a b/a\n+snowman: ☃\n"}
+                    elif op == "stats":
+                        result = {"bytes_in_overlay": 42, "files_present": 1}
+                    elif op == "destroy":
+                        if request.get("id"):
+                            attempts.pop(request["id"], None)
+                        else:
+                            attempts.clear()
+                    elif op == "shutdown":
                         attempts.clear()
-                elif op == "shutdown":
-                    attempts.clear()
-                reply = dict(version=request["version"], ok=True, result=result)
-                encoded = (json.dumps(reply) + "\n").encode()
-                # Fragment the JSON and newline across writes.
-                stream.sendall(encoded[:7])
-                stream.sendall(encoded[7:])
+                    reply = dict(version=request["version"], ok=True, result=result)
+                    encoded = (json.dumps(reply) + "\n").encode()
+                    # Fragment the JSON and newline across writes.
+                    stream.sendall(encoded[:7])
+                    stream.sendall(encoded[7:])
 
     thread = threading.Thread(target=serve)
     thread.start()
@@ -794,6 +803,77 @@ class TestRatarmountSandboxThreadingAndPooling(unittest.TestCase):
                 assert client.list() == []
                 assert client.list() == []
                 assert seen == ["list", "new", "list", "list", "list"]
+                client.close()
+            finally:
+                t.join(timeout=3)
+                assert not t.is_alive()
+
+    def test_regression_stale_presend_broken_pipe_reconnects_safely_for_mutation(self):
+        """Regression: when a pooled socket was closed by the server while idle
+        so sendall() fails with BrokenPipeError before bytes are delivered, a
+        mutation may reconnect once without duplicating execution."""
+        with tempfile.TemporaryDirectory() as tmp:
+            address = str(Path(tmp) / "stale.sock")
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            listener.bind(address)
+            listener.listen(16)
+            listener.settimeout(2.0)
+            seen = []
+            closed_first = threading.Event()
+
+            def server():
+                try:
+                    # Connection 1: serve list(), then close cleanly while idle.
+                    s1, _ = listener.accept()
+                    with s1, s1.makefile("rb") as r1:
+                        req1 = json.loads(r1.readline())
+                        seen.append(req1["op"])
+                        s1.sendall(b'{"version":1,"ok":true,"result":[]}\n')
+                    closed_first.set()
+                    # Connection 2: receive the retried non-idempotent new() once.
+                    s2, _ = listener.accept()
+                    with s2, s2.makefile("rb") as r2:
+                        req2 = json.loads(r2.readline())
+                        seen.append(req2["op"])
+                        s2.sendall(
+                            b'{"version":1,"ok":true,"result":[{"id":"a0","base":"task",'
+                            b'"path":"/mnt/a0","overlay_dir":"/ov/a0","status":"ready"}]}\n'
+                        )
+                finally:
+                    listener.close()
+
+            t = threading.Thread(target=server)
+            t.start()
+            try:
+                client = RatarmountSandbox(address, timeout=2)
+                assert client.list() == []
+                assert closed_first.wait(timeout=2.0)
+                # Force the pooled socket to look live to poll(0) and then fail
+                # on sendall with BrokenPipeError, mirroring a stale peer close
+                # detected at send time.
+                holder = client._local.holder
+                pooled, reader = holder.conn
+
+                class _BrokenOnSend:
+                    def settimeout(self, timeout):
+                        pooled.settimeout(timeout)
+
+                    def sendall(self, data):
+                        raise BrokenPipeError("peer closed idle socket")
+
+                    def close(self):
+                        pooled.close()
+
+                orig_check = client._socket_ready_or_closed
+                client._socket_ready_or_closed = lambda _s: False
+                holder.conn = (_BrokenOnSend(), reader)
+                try:
+                    attempts = client.new("task", count=1)
+                finally:
+                    client._socket_ready_or_closed = orig_check
+                assert [a.id for a in attempts] == ["a0"]
+                assert seen == ["list", "new"]
+                client._owned.clear()
                 client.close()
             finally:
                 t.join(timeout=3)

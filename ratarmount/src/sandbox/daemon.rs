@@ -1863,23 +1863,93 @@ fn send(stream: &mut UnixStream, bytes: &[u8]) -> io::Result<()> {
 }
 
 const MAX_CONNECTIONS: usize = 256;
+const MIN_CONNECTIONS: usize = 16;
+const NOFILE_HEADROOM: u64 = 64;
+const ACCEPT_FD_EXHAUSTED_BACKOFF: Duration = Duration::from_millis(20);
+
+fn rlimit_nofile_soft() -> Option<u64> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid out-pointer for `getrlimit(RLIMIT_NOFILE)`.
+    let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
+    if rc != 0 || limit.rlim_cur == libc::RLIM_INFINITY {
+        return None;
+    }
+    #[allow(clippy::useless_conversion)]
+    Some(u64::from(limit.rlim_cur))
+}
+
+/// Cap concurrent client connections against the process `RLIMIT_NOFILE` soft
+/// limit, leaving headroom for the listener, mountinfo watch, lock, and attempt
+/// fds. On standard Linux hosts (`RLIMIT_NOFILE >= 1024`), this retains the
+/// full `MAX_CONNECTIONS` (256) with zero throughput loss.
+fn effective_max_connections(nofile_soft: Option<u64>) -> usize {
+    let Some(soft) = nofile_soft else {
+        return MAX_CONNECTIONS;
+    };
+    let budgeted = soft.saturating_sub(NOFILE_HEADROOM) / 2;
+    let capped = usize::try_from(budgeted).unwrap_or(usize::MAX);
+    capped.clamp(MIN_CONNECTIONS, MAX_CONNECTIONS)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AcceptErrorAction {
+    StopDrain,
+    Retry,
+    BackoffFdExhausted,
+    Fatal,
+}
+
+fn classify_accept_error(err: &io::Error) -> AcceptErrorAction {
+    if matches!(err.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) {
+        return AcceptErrorAction::BackoffFdExhausted;
+    }
+    match err.kind() {
+        io::ErrorKind::WouldBlock => AcceptErrorAction::StopDrain,
+        io::ErrorKind::Interrupted
+        | io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::ConnectionReset => AcceptErrorAction::Retry,
+        _ => AcceptErrorAction::Fatal,
+    }
+}
 
 fn serve_loop<M: Mounter>(
     listener: &UnixListener,
     supervisor: &mut Supervisor<M>,
     max_connections: usize,
 ) -> Result<()> {
+    serve_loop_with_accept(listener, supervisor, max_connections, |l| {
+        l.accept().map(|(stream, _)| stream)
+    })
+}
+
+fn serve_loop_with_accept<M: Mounter, F>(
+    listener: &UnixListener,
+    supervisor: &mut Supervisor<M>,
+    max_connections: usize,
+    mut accept_next: F,
+) -> Result<()>
+where
+    F: FnMut(&UnixListener) -> io::Result<UnixStream>,
+{
     let mut connections: Vec<Connection> = Vec::new();
     let mut pollfds: Vec<libc::pollfd> = Vec::new();
     let mut bytes = [0u8; 8192];
+    let mut fd_exhausted_until: Option<Instant> = None;
     while !supervisor.stopping && !crate::overlay_commit::term_requested() {
         supervisor.supervise();
-        // Drain all pending connections up to max_connections. When at capacity,
-        // stop calling accept() and omit the listener from poll() so the kernel
-        // listen backlog applies backpressure instead of silently dropping sockets.
-        while connections.len() < max_connections {
-            match listener.accept() {
-                Ok((stream, _)) => {
+        if fd_exhausted_until.is_some_and(|until| Instant::now() >= until) {
+            fd_exhausted_until = None;
+        }
+        // Drain all pending connections up to max_connections. When at capacity
+        // or backing off from EMFILE/ENFILE, stop calling accept() and omit the
+        // listener from poll() so the kernel listen backlog applies backpressure
+        // without silently dropping sockets or busy-spinning.
+        while connections.len() < max_connections && fd_exhausted_until.is_none() {
+            match accept_next(listener) {
+                Ok(stream) => {
                     stream.set_nonblocking(true)?;
                     connections.push(Connection {
                         stream,
@@ -1888,21 +1958,19 @@ fn serve_loop<M: Mounter>(
                         ready: true,
                     });
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::Interrupted
-                            | io::ErrorKind::ConnectionAborted
-                            | io::ErrorKind::ConnectionReset
-                    ) =>
-                {
-                    continue;
-                }
-                Err(e) => return Err(e.into()),
+                Err(e) => match classify_accept_error(&e) {
+                    AcceptErrorAction::StopDrain => break,
+                    AcceptErrorAction::Retry => continue,
+                    AcceptErrorAction::BackoffFdExhausted => {
+                        fd_exhausted_until = Some(Instant::now() + ACCEPT_FD_EXHAUSTED_BACKOFF);
+                        break;
+                    }
+                    AcceptErrorAction::Fatal => return Err(e.into()),
+                },
             }
         }
-        let was_at_cap = connections.len() >= max_connections;
+        let before_retain_len = connections.len();
+        let was_at_cap = before_retain_len >= max_connections;
         connections.retain_mut(|connection| {
             if supervisor.stopping {
                 return false;
@@ -1953,13 +2021,18 @@ fn serve_loop<M: Mounter>(
         if supervisor.stopping || crate::overlay_commit::term_requested() {
             break;
         }
-        // If we just freed a connection slot from capacity, loop immediately to
-        // accept any queued clients waiting in the listen backlog.
+        // If closing a connection freed an fd while backed off on EMFILE/ENFILE,
+        // retry accepting immediately; likewise when freeing a slot from cap.
+        let freed_slot = connections.len() < before_retain_len;
+        if freed_slot && fd_exhausted_until.is_some() {
+            fd_exhausted_until = None;
+            continue;
+        }
         if was_at_cap && connections.len() < max_connections {
             continue;
         }
         pollfds.clear();
-        let listener_polled = connections.len() < max_connections;
+        let listener_polled = connections.len() < max_connections && fd_exhausted_until.is_none();
         if listener_polled {
             pollfds.push(libc::pollfd {
                 fd: listener.as_raw_fd(),
@@ -1983,21 +2056,28 @@ fn serve_loop<M: Mounter>(
                 .attempts
                 .values()
                 .any(|attempt| attempt.status == "ready");
-        let timeout_ms: libc::c_int = if has_starting {
+        let mut timeout_ms: libc::c_int = if has_starting {
             10
         } else if has_ready || !connections.is_empty() {
             25
         } else {
             100
         };
-        // SAFETY: pollfds contains only live descriptors borrowed for this call.
-        let rc = unsafe {
-            libc::poll(
-                pollfds.as_mut_ptr(),
-                pollfds.len() as libc::nfds_t,
-                timeout_ms,
-            )
+        if let Some(until) = fd_exhausted_until {
+            let remaining_ms = until
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .clamp(1, ACCEPT_FD_EXHAUSTED_BACKOFF.as_millis())
+                as libc::c_int;
+            timeout_ms = timeout_ms.min(remaining_ms);
+        }
+        let poll_ptr = if pollfds.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            pollfds.as_mut_ptr()
         };
+        // SAFETY: pollfds contains only live descriptors borrowed for this call.
+        let rc = unsafe { libc::poll(poll_ptr, pollfds.len() as libc::nfds_t, timeout_ms) };
         if rc < 0 {
             let err = io::Error::last_os_error();
             if err.kind() != io::ErrorKind::Interrupted {
@@ -2041,7 +2121,11 @@ pub fn serve(
     // `Supervisor::open`'s signature is R1a's; the cap is set after it.
     supervisor.max_retained = max_retained;
     crate::overlay_commit::install_term_signal_flag();
-    serve_loop(&socket.listener, &mut supervisor, MAX_CONNECTIONS)
+    serve_loop(
+        &socket.listener,
+        &mut supervisor,
+        effective_max_connections(rlimit_nofile_soft()),
+    )
 }
 
 /// Regression: create-base must preserve Git URL aliases for the shared factory parser.
@@ -2374,5 +2458,209 @@ mod lock_tests {
         assert!(!sup.attempts.contains_key("attempt-c"));
         assert!(!sup.root.join("attempts/attempt-b").exists());
         assert!(!sup.root.join("attempts/attempt-c").exists());
+    }
+
+    /// Regression: `MAX_CONNECTIONS` (256) must clamp safely against low
+    /// `RLIMIT_NOFILE` budgets while staying at full 256 on normal Linux limits
+    /// (`>= 1024`) and unlimited/unknown limits.
+    #[test]
+    fn regression_daemon_max_connections_clamps_to_rlimit_nofile() {
+        assert_eq!(effective_max_connections(Some(0)), MIN_CONNECTIONS);
+        assert_eq!(effective_max_connections(Some(64)), MIN_CONNECTIONS);
+        assert_eq!(effective_max_connections(Some(128)), 32);
+        assert_eq!(effective_max_connections(Some(256)), 96);
+        assert_eq!(effective_max_connections(Some(576)), MAX_CONNECTIONS);
+        assert_eq!(effective_max_connections(Some(1024)), MAX_CONNECTIONS);
+        assert_eq!(effective_max_connections(Some(1_048_576)), MAX_CONNECTIONS);
+        assert_eq!(effective_max_connections(Some(u64::MAX)), MAX_CONNECTIONS);
+        assert_eq!(effective_max_connections(None), MAX_CONNECTIONS);
+        // Live process RLIMIT_NOFILE query must yield a valid bounded cap.
+        let live = effective_max_connections(rlimit_nofile_soft());
+        assert!((MIN_CONNECTIONS..=MAX_CONNECTIONS).contains(&live));
+    }
+
+    /// Regression: `EMFILE`/`ENFILE` from `accept()` must neither crash the
+    /// daemon nor busy-spin; `serve_loop` must back off cleanly and recover
+    /// once descriptors become available.
+    #[test]
+    fn regression_daemon_accept_emfile_backoff_does_not_spin_or_crash() {
+        use std::io::{BufRead, BufReader};
+
+        assert_eq!(
+            classify_accept_error(&io::Error::from_raw_os_error(libc::EMFILE)),
+            AcceptErrorAction::BackoffFdExhausted
+        );
+        assert_eq!(
+            classify_accept_error(&io::Error::from_raw_os_error(libc::ENFILE)),
+            AcceptErrorAction::BackoffFdExhausted
+        );
+        assert_eq!(
+            classify_accept_error(&io::Error::from(io::ErrorKind::WouldBlock)),
+            AcceptErrorAction::StopDrain
+        );
+        for kind in [
+            io::ErrorKind::Interrupted,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::ConnectionReset,
+        ] {
+            assert_eq!(
+                classify_accept_error(&io::Error::from(kind)),
+                AcceptErrorAction::Retry
+            );
+        }
+        assert_eq!(
+            classify_accept_error(&io::Error::from_raw_os_error(libc::EINVAL)),
+            AcceptErrorAction::Fatal
+        );
+
+        let dir = private_tempdir();
+        let root = dir.path().to_path_buf();
+        let sock = root.join("api.sock");
+        let guard = SocketGuard::bind(&sock).unwrap();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (timestamps_tx, timestamps_rx) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let mut supervisor =
+                Supervisor::open(&root, 8, Duration::from_secs(5), Fake::default()).unwrap();
+            let mut injected_failures = 0usize;
+            let mut emfile_times: Vec<Instant> = Vec::new();
+            ready_tx.send(()).unwrap();
+            let result =
+                serve_loop_with_accept(&guard.listener, &mut supervisor, MAX_CONNECTIONS, |l| {
+                    if injected_failures < 2 {
+                        injected_failures += 1;
+                        emfile_times.push(Instant::now());
+                        return Err(io::Error::from_raw_os_error(if injected_failures == 1 {
+                            libc::EMFILE
+                        } else {
+                            libc::ENFILE
+                        }));
+                    }
+                    l.accept().map(|(stream, _)| stream)
+                });
+            timestamps_tx.send(emfile_times).unwrap();
+            result.unwrap();
+        });
+        ready_rx.recv().unwrap();
+
+        let mut client = UnixStream::connect(&sock).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client
+            .write_all(b"{\"version\":1,\"op\":\"list\",\"base\":null}\n")
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(&client).read_line(&mut line).unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(
+            reply["ok"], true,
+            "daemon must recover after EMFILE: {line}"
+        );
+
+        client
+            .write_all(b"{\"version\":1,\"op\":\"shutdown\"}\n")
+            .unwrap();
+        line.clear();
+        BufReader::new(&client).read_line(&mut line).unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["ok"], true, "{line}");
+
+        server.join().unwrap();
+        let emfile_times = timestamps_rx.recv().unwrap();
+        assert_eq!(emfile_times.len(), 2);
+        let gap = emfile_times[1].saturating_duration_since(emfile_times[0]);
+        assert!(
+            gap >= Duration::from_millis(15),
+            "EMFILE/ENFILE retry must back off instead of busy-spinning (gap={gap:?})"
+        );
+    }
+
+    /// Regression: a client that writes a partial JSON request line without a
+    /// trailing newline and immediately closes the socket (EOF) must NOT cause
+    /// the daemon to execute the partial command, must leave state unchanged,
+    /// and must not disrupt subsequent requests (proving pre-send broken-pipe
+    /// reconnect in the Python client cannot duplicate mutations).
+    #[test]
+    fn regression_daemon_ignores_half_written_request_on_eof() {
+        use std::io::{BufRead, BufReader};
+
+        let dir = private_tempdir();
+        let root = dir.path().to_path_buf();
+        let base_dir = root.join("base-src");
+        private_dir(&base_dir).unwrap();
+        fs::write(base_dir.join("hello.txt"), b"hi\n").unwrap();
+        let sock = root.join("api.sock");
+        let guard = SocketGuard::bind(&sock).unwrap();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let base_source = base_dir.to_str().unwrap().to_owned();
+        let server = thread::spawn(move || {
+            let mut supervisor =
+                Supervisor::open(&root, 8, Duration::from_secs(5), Fake::default()).unwrap();
+            supervisor
+                .handle(Operation::CreateBase {
+                    name: "task".into(),
+                    source: base_source,
+                    options: BaseOptions::default(),
+                })
+                .unwrap();
+            ready_tx.send(()).unwrap();
+            serve_loop(&guard.listener, &mut supervisor, MAX_CONNECTIONS).unwrap();
+        });
+        ready_rx.recv().unwrap();
+
+        // 1. Truncated JSON without '\n', then immediate EOF.
+        {
+            let mut partial = UnixStream::connect(&sock).unwrap();
+            partial
+                .write_all(b"{\"version\":1,\"op\":\"new\",\"base\":\"task\",\"count\":1")
+                .unwrap();
+        }
+        // 2. Complete JSON object still missing the '\n' line terminator, then immediate EOF.
+        let full_new_body =
+            b"{\"version\":1,\"op\":\"new\",\"base\":\"task\",\"count\":1,\"overlay\":\"disk\",\"quota\":null,\"readonly_globs\":[]}";
+        {
+            let mut unterminated = UnixStream::connect(&sock).unwrap();
+            unterminated.write_all(full_new_body).unwrap();
+        }
+
+        // Subsequent client sees zero attempts created and can still run full requests cleanly.
+        let mut client = UnixStream::connect(&sock).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = BufReader::new(client.try_clone().unwrap());
+
+        client
+            .write_all(b"{\"version\":1,\"op\":\"list\",\"base\":null}\n")
+            .unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["ok"], true, "{line}");
+        assert_eq!(
+            reply["result"],
+            json!([]),
+            "unterminated requests must never execute: {line}"
+        );
+
+        // Sending the exact same payload WITH its trailing '\n' succeeds normally.
+        client.write_all(full_new_body).unwrap();
+        client.write_all(b"\n").unwrap();
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["ok"], true, "{line}");
+        assert_eq!(reply["result"].as_array().unwrap().len(), 1);
+
+        client
+            .write_all(b"{\"version\":1,\"op\":\"shutdown\"}\n")
+            .unwrap();
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["ok"], true, "{line}");
+
+        server.join().unwrap();
     }
 }

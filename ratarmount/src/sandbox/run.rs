@@ -2993,4 +2993,61 @@ mod tests {
             "kill\nrm\nkill\nrm\n"
         );
     }
+
+    /// Regression: `Cleanup::record_runtime_exit` skips post-exit `kill`/`rm`
+    /// when the container exits with status 0, which relies on `--rm` being
+    /// present in every container runtime argv construction path. Assert `--rm`
+    /// precedes the image name for every runtime and option combination so a
+    /// future argv edit cannot silently leak containers.
+    #[test]
+    fn regression_sandbox_run_every_clean_exit_argv_includes_rm() {
+        let cases: &[&[&str]] = &[
+            &[],
+            &["--runtime", "docker"],
+            &["--runtime", "podman"],
+            &["--runtime", "docker", "--network", "bridge", "--cpus", "2"],
+            &[
+                "--runtime",
+                "podman",
+                "--network",
+                "host",
+                "--memory",
+                "512m",
+                "--env",
+                "FOO=bar",
+                "--cap-add",
+                "SYS_PTRACE",
+                "--pids-limit",
+                "128",
+                "--tmpfs",
+                "--seal",
+                "--json",
+                "--timeout",
+                "30",
+            ],
+        ];
+        for extra in cases {
+            let parsed = args(extra);
+            let argv = runtime_argv(
+                &parsed,
+                Path::new("/mnt"),
+                "ratarmount-run-test",
+                1000,
+                1000,
+            );
+            assert_eq!(argv[0], "run", "extra={extra:?}: {argv:?}");
+            let image_pos = argv
+                .iter()
+                .position(|a| a == "busybox")
+                .expect("image name must appear in runtime argv");
+            let rm_pos = argv
+                .iter()
+                .position(|a| a == "--rm")
+                .expect("every clean-exit runtime argv must include --rm");
+            assert!(
+                rm_pos > 0 && rm_pos < image_pos,
+                "--rm must be a runtime run flag before the image name (extra={extra:?}): {argv:?}"
+            );
+        }
+    }
 }
