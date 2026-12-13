@@ -18,6 +18,57 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+#[derive(Clone, PartialEq, Eq)]
+struct ArtifactStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+    sha256: String,
+    disk_bytes: u64,
+}
+
+impl ArtifactStamp {
+    fn of(file: &File, sha256: &str, disk_bytes: u64) -> io::Result<Self> {
+        let meta = file.metadata()?;
+        Ok(Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+            sha256: sha256.to_owned(),
+            disk_bytes,
+        })
+    }
+}
+
+fn ensure_verified(
+    file: &mut File,
+    task_id: &str,
+    sha256: &str,
+    disk_bytes: u64,
+    verified: &mut BTreeMap<String, ArtifactStamp>,
+) -> io::Result<()> {
+    let before = ArtifactStamp::of(file, sha256, disk_bytes)?;
+    if verified.get(task_id) == Some(&before) {
+        return Ok(());
+    }
+    source::verify_artifact(file, sha256, disk_bytes)?;
+    let after = ArtifactStamp::of(file, sha256, disk_bytes)?;
+    if after == before {
+        verified.insert(task_id.to_owned(), after);
+    } else {
+        verified.remove(task_id);
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 struct Manifest {
     platforms: Vec<Platform>,
@@ -200,6 +251,7 @@ pub(super) fn execute(
             .parent()
             .ok_or_else(|| invalid("manifest has no parent"))?;
         let mut files = BTreeMap::new();
+        let mut verified = BTreeMap::new();
         let mut artifacts = BTreeMap::new();
         let maximum = manifest
             .tasks
@@ -283,7 +335,13 @@ pub(super) fn execute(
                 }
             }
             let mut file = owned::open_artifact(&artifact)?;
-            source::verify_artifact(&mut file, &task.artifact.sha256, task.resources.disk_bytes)?;
+            ensure_verified(
+                &mut file,
+                &task.id,
+                &task.artifact.sha256,
+                task.resources.disk_bytes,
+                &mut verified,
+            )?;
             #[cfg(test)]
             if inject("admission-slow").is_err() {
                 std::thread::sleep(std::time::Duration::from_millis(500));
@@ -299,18 +357,20 @@ pub(super) fn execute(
             work_parent,
             id,
             files,
+            verified,
             load,
             paths,
             fuse,
         ))
     })();
-    let (executable, out, work, work_parent, id, mut files, load, paths, fuse) = match admitted {
-        Ok(value) => value,
-        Err(error) => {
-            eprintln!("sandbox bench: selection: {error}");
-            return Ok(2);
-        }
-    };
+    let (executable, out, work, work_parent, id, mut files, verified, load, paths, fuse) =
+        match admitted {
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!("sandbox bench: selection: {error}");
+                return Ok(2);
+            }
+        };
     let signals = runtime::Signals::install().map_err(|e| e.to_string())?;
     for platform in manifest
         .platforms
@@ -346,6 +406,7 @@ pub(super) fn execute(
             diagnostic: &diagnostic,
             started,
             fuse,
+            verified,
             args,
             bytes,
             paths: &paths,
@@ -415,6 +476,7 @@ struct Scratch<'a> {
     diagnostic: &'a RefCell<Option<Value>>,
     started: Instant,
     fuse: Option<BenchMountConfig>,
+    verified: BTreeMap<String, ArtifactStamp>,
     args: &'a BenchArgs,
     bytes: &'a [u8],
     paths: &'a record::AdmittedPaths,
@@ -890,6 +952,7 @@ fn readiness(client: &BenchClient, daemon: &mut Daemon) -> io::Result<()> {
 struct FuseEntry<'a> {
     task: &'a Task,
     file: &'a mut File,
+    verified: &'a mut BTreeMap<String, ArtifactStamp>,
     artifact: &'a Path,
     name: &'a str,
     executable: &'a Path,
@@ -938,6 +1001,7 @@ impl FuseBatch {
         let FuseEntry {
             task,
             file,
+            verified,
             artifact,
             name,
             executable,
@@ -980,7 +1044,13 @@ impl FuseBatch {
             }
             row["recovery"] = serde_json::json!(out.join("fuse-recovery.json"));
             if !self.bases.contains(&task.id) {
-                source::verify_artifact(file, &task.artifact.sha256, task.resources.disk_bytes)?;
+                ensure_verified(
+                    file,
+                    &task.id,
+                    &task.artifact.sha256,
+                    task.resources.disk_bytes,
+                    verified,
+                )?;
                 self.keep = true;
                 self.client
                     .exchange(
@@ -1324,6 +1394,7 @@ fn execute_owned(
         diagnostic,
         started,
         fuse,
+        mut verified,
         args,
         bytes,
         paths,
@@ -1466,6 +1537,7 @@ fn execute_owned(
                 let result = fuse.as_mut().unwrap().prepare(FuseEntry {
                     task,
                     file: files.get_mut(&task.id).unwrap(),
+                    verified: &mut verified,
                     artifact: &paths.artifacts[&task.id],
                     name: &name,
                     executable,
@@ -1478,15 +1550,22 @@ fn execute_owned(
                 return result;
             }
             let file = files.get_mut(&task.id).unwrap();
-            source::verify_artifact(file, &task.artifact.sha256, task.resources.disk_bytes)?;
+            ensure_verified(
+                file,
+                &task.id,
+                &task.artifact.sha256,
+                task.resources.disk_bytes,
+                &mut verified,
+            )?;
             #[cfg(test)]
             inject("pre-runtime-create")?;
             let tree_root = owned::create_directory(&scratch, &index.to_string())?;
             #[cfg(test)]
             EXTRACTS.with(|count| count.set(count.get() + 1));
-            source::extract(
+            source::extract_verified(
                 file,
                 tree_root,
+                Some(&task.artifact.sha256),
                 &task.artifact.tar_stream_sha256,
                 task.resources.disk_bytes,
             )?;
@@ -2684,12 +2763,14 @@ mod tests {
         let logs = owned::open_directory(&f.dir.path().join("state")).unwrap();
         let parent = owned::open_directory(&f.dir.path().join("work")).unwrap();
         let mut file = owned::open_artifact(&f.dir.path().join("archive")).unwrap();
+        let mut verified = BTreeMap::new();
         let mut row = serde_json::json!({"index":0,"lifecycle_ms":{},"mount":{}});
         hook(|h| h.validator_error = true);
         let mut prepare = |fuse: &mut FuseBatch, task: &Task, row: &mut Value| {
             fuse.prepare(FuseEntry {
                 task,
                 file: &mut file,
+                verified: &mut verified,
                 artifact: Path::new("/source"),
                 name: "x",
                 executable: Path::new("/runtime"),
@@ -4063,6 +4144,7 @@ mod tests {
                             }
                             config
                         }),
+                    verified: BTreeMap::new(),
                     args: &self.args,
                     bytes: &self.bytes,
                     paths: &record::AdmittedPaths {
@@ -4523,5 +4605,83 @@ mod tests {
             );
             drop(signals);
         }
+    }
+    // Regression: native repeats re-hashed the entire compressed archive before
+    // every extraction even when unchanged; stamp caching + single-pass verified
+    // extraction skips redundant standalone reads while still catching tampering.
+    #[test]
+    fn regression_bench_native_repeats_skip_redundant_verify_and_catch_tamper() {
+        let _signals = runtime::InterruptScope::new();
+        let mut f = Fixture::new();
+        source::VERIFY_CALLS.with(|c| c.set(0));
+        EXTRACTS.with(|c| c.set(0));
+        let status = f.run().unwrap();
+        assert_eq!(status.status, "passed");
+        assert_eq!(f.rows().len(), 3);
+        EXTRACTS.with(|c| assert_eq!(c.get(), 3, "all 3 native entries extracted"));
+        // Only the first unverified entry runs standalone verify_artifact; the
+        // remaining 2 repeats reuse the stamp and verify in a single pass during
+        // extract_verified.
+        source::VERIFY_CALLS.with(|c| {
+            assert_eq!(
+                c.get(),
+                1,
+                "unchanged artifact must not re-run standalone verify_artifact on every repeat"
+            )
+        });
+
+        // Direct single-pass check: extract_verified catches a tampered
+        // compressed artifact digest even when tar-stream digest is skipped/checked.
+        let tree_parent = owned::open_directory(&f.dir.path().join("work")).unwrap();
+        let root = owned::create_directory(&tree_parent, "tamper-test").unwrap();
+        let file = f.files.get_mut("mojo").unwrap();
+        let err = source::extract_verified(
+            file,
+            root,
+            Some("sha256:0000000000000000000000000000000000000000000000000000000000000000"),
+            &f.manifest.tasks[0].artifact.tar_stream_sha256,
+            f.manifest.tasks[0].resources.disk_bytes,
+        )
+        .err()
+        .unwrap();
+        assert!(
+            err.to_string().contains("artifact sha256 mismatch"),
+            "{err}"
+        );
+        owned::remove_tree(&tree_parent, "tamper-test").unwrap();
+
+        // In-place tamper between repeats invalidates ArtifactStamp in ensure_verified.
+        let mut verified = BTreeMap::new();
+        let expected_sha = f.manifest.tasks[0].artifact.sha256.clone();
+        let disk_bytes = f.manifest.tasks[0].resources.disk_bytes;
+        let archive_path = f.dir.path().join("archive");
+        source::VERIFY_CALLS.with(|c| c.set(0));
+        {
+            let file = f.files.get_mut("mojo").unwrap();
+            ensure_verified(file, "mojo", &expected_sha, disk_bytes, &mut verified).unwrap();
+            ensure_verified(file, "mojo", &expected_sha, disk_bytes, &mut verified).unwrap();
+        }
+        source::VERIFY_CALLS.with(|c| assert_eq!(c.get(), 1));
+        // Overwrite the archive in-place (changes size/mtime/ctime on the same inode).
+        let mut writer = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&archive_path)
+            .unwrap();
+        writer.write_all(b"TAMPERED-IN-PLACE-DATA").unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+        let err = ensure_verified(
+            f.files.get_mut("mojo").unwrap(),
+            "mojo",
+            &expected_sha,
+            disk_bytes,
+            &mut verified,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("artifact sha256 mismatch"),
+            "{err}"
+        );
+        source::VERIFY_CALLS.with(|c| assert_eq!(c.get(), 2));
     }
 }

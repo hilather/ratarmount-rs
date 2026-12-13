@@ -16,7 +16,7 @@ use ratarmount_compositing::{overlay_fsck, ClassifiedBase, OverlayMeta};
 use ratarmount_core::MountSource;
 use serde_json::{json, Value};
 use std::fs::{self, File, Metadata};
-use std::io::{self, BufReader};
+use std::io::{self, BufReader, BufWriter, Write};
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -243,7 +243,10 @@ pub fn finalize_top(
         clippy::disallowed_methods,
         reason = r###"internal-read:v1 {"id":"IR-B0131-M01","item":"ratarmount::sandbox::finalize::finalize_top","disposition":"output-owner","mode_policy":"unchanged-from-e6ca64e","category":"output-owner","reason":"Preserve this reviewed output acquisition and its existing permissions.","creation":{"policy":"unchanged-from-e6ca64e","basis":"Retain the individually reviewed baseline creation and permission policy at this site."}}"###
     )]
-    overlay_changes::write_manifest(&changes, &mut File::create(manifest)?)?;
+    let manifest_file = File::create(manifest)?;
+    let mut manifest_writer = BufWriter::new(manifest_file);
+    overlay_changes::write_manifest(&changes, &mut manifest_writer)?;
+    manifest_writer.flush()?;
     #[cfg(test)]
     if let Some(hook) = request.before_meta_read.as_mut() {
         hook("report");
@@ -263,7 +266,10 @@ pub fn finalize_top(
                 clippy::disallowed_methods,
                 reason = r###"internal-read:v1 {"id":"IR-B0133-M01","item":"ratarmount::sandbox::finalize::finalize_top","disposition":"output-owner","mode_policy":"unchanged-from-e6ca64e","category":"output-owner","reason":"Preserve this reviewed output acquisition and its existing permissions.","creation":{"policy":"unchanged-from-e6ca64e","basis":"Retain the individually reviewed baseline creation and permission policy at this site."}}"###
             )]
-            serde_json::to_writer(File::create(path)?, &summary)?;
+            let summary_file = File::create(path)?;
+            let mut summary_writer = BufWriter::new(summary_file);
+            serde_json::to_writer(&mut summary_writer, &summary)?;
+            summary_writer.flush()?;
             Some(
                 // Coverage in brief; the full object is in the summary file.
                 json!({"path":path, "files_read":summary.files_read.len(), "files_read_then_written":summary.files_read_then_written.len(), "files_written_blind":summary.files_written_blind.len(),
@@ -293,7 +299,7 @@ use super::process::{Mounter, StopOutcome};
 use super::protocol::{ApiError, Attempt, Base, OperationV2};
 use super::requests::{self, Status, Target};
 use ratarmount_compositing::LowerLayerRecord;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::MetadataExt;
 use std::time::Duration;
@@ -663,7 +669,7 @@ impl<M: Mounter> Supervisor<M> {
         if let Some(target) = self.retained_target(id) {
             return Ok(target);
         }
-        if self.held().contains(id) {
+        if self.is_held(id) {
             return Err(self.not_served(id));
         }
         Err(ApiError::new("not_found", "unknown attempt"))
@@ -1021,23 +1027,21 @@ impl<M: Mounter> Supervisor<M> {
     }
 
     /// The chain of a tree (§5.6 S3): its parent and every directory above
-    /// it on the parent's device, up to the root of that filesystem. The
-    /// first directory on another device ends it, unopened. A parent that
-    /// cannot be read is the caller's refusal: `invalid_request` before the
-    /// stop, `io` in step S (only a race after the tree's own `lstat` reaches
-    /// that there).
-    fn chain(&self, tree: &Path) -> std::result::Result<Vec<PathBuf>, (PathBuf, io::Error)> {
+    /// it on the parent's device, up to the root of that filesystem, along
+    /// with the shared device ID already read by `device_of`. The first
+    /// directory on another device ends it, unopened.
+    fn chain(&self, tree: &Path) -> std::result::Result<Vec<(PathBuf, u64)>, (PathBuf, io::Error)> {
         let Some(parent) = tree.parent() else {
             return Ok(Vec::new());
         };
         let device = self
             .device_of(parent)
             .map_err(|e| (parent.to_path_buf(), e))?;
-        let mut chain = vec![parent.to_path_buf()];
+        let mut chain = vec![(parent.to_path_buf(), device)];
         let mut current = parent.parent();
         while let Some(dir) = current {
             match self.device_of(dir) {
-                Ok(found) if found == device => chain.push(dir.to_path_buf()),
+                Ok(found) if found == device => chain.push((dir.to_path_buf(), device)),
                 // Another device, or a directory that cannot be stat'ed
                 // (which needs only search permission on its parent): the
                 // chain ends there.
@@ -1109,6 +1113,8 @@ impl<M: Mounter> Supervisor<M> {
                 format!("finalize: reading the mount table: {}", e.message),
             )
         })?;
+        let mut opened_ancestors: HashSet<PathBuf> = HashSet::new();
+        let mut checked_fs: HashSet<PathBuf> = HashSet::new();
         for tree in trees {
             let path = tree.path;
             let root = crate::overlay_pack::open_root(path)
@@ -1127,17 +1133,25 @@ impl<M: Mounter> Supervisor<M> {
             let chain = self
                 .chain(path)
                 .map_err(|(dir, e)| invalid(format!("{} cannot be read: {e}", dir.display())))?;
-            for (i, dir) in chain.into_iter().enumerate() {
-                let directory = super::state_log::open_dir(&dir).map_err(|e| {
-                    invalid(format!(
-                        "{} cannot be opened: {e}; finalize syncs every directory above the state directory, the bundle cache and each lower on the same filesystem, so each must be readable",
-                        dir.display()
-                    ))
-                })?;
-                if i == 0 {
-                    self.check_filesystem(directory.as_fd(), &dir, Some(path))?;
+            for (i, (dir, device)) in chain.into_iter().enumerate() {
+                let need_open = if i == 0 {
+                    !checked_fs.contains(&dir)
+                } else {
+                    !opened_ancestors.contains(&dir)
+                };
+                if need_open {
+                    let directory = super::state_log::open_dir(&dir).map_err(|e| {
+                        invalid(format!(
+                            "{} cannot be opened: {e}; finalize syncs every directory above the state directory, the bundle cache and each lower on the same filesystem, so each must be readable",
+                            dir.display()
+                        ))
+                    })?;
+                    if i == 0 {
+                        self.check_filesystem(directory.as_fd(), &dir, Some(path))?;
+                        checked_fs.insert(dir.clone());
+                    }
+                    opened_ancestors.insert(dir.clone());
                 }
-                let device = self.device_of(&dir).unwrap_or(u64::MAX);
                 if self.poisoned.contains(&device) {
                     return Err(poisoned_error(&dir));
                 }
@@ -1239,11 +1253,8 @@ impl<M: Mounter> Supervisor<M> {
             let chain = self
                 .chain(tree)
                 .map_err(|(dir, e)| io_error("finalize: step S", &dir, e))?;
-            for dir in chain {
-                if self
-                    .device_of(&dir)
-                    .is_ok_and(|device| self.poisoned.contains(&device))
-                {
+            for (dir, device) in chain {
+                if self.poisoned.contains(&device) {
                     return Err(poisoned_error(&dir));
                 }
                 chains.insert(dir);

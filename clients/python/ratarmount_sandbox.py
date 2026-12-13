@@ -27,12 +27,46 @@ handed off, so a stale replay does not fail the cleanup.
 import base64
 import json
 import os
+import select
 import socket as _socket
+import threading
+import time
+import weakref
 
 _VERSION = 1
 _VERSION_2 = 2
 _MAX_REQUEST = 1024 * 1024
 _MAX_RESPONSE = 64 * 1024 * 1024
+# Drop idle pooled sockets before the supervisor's 30 s idle connection timeout.
+_MAX_IDLE_SECONDS = 20.0
+_IDEMPOTENT_OPS = frozenset(("list", "stats", "diff"))
+
+
+def _close_conn_entry(conn, pool, lock):
+    """Idempotently remove and close a pooled (sock, reader) pair."""
+    with lock:
+        pool.discard(conn)
+    sock, reader = conn
+    try:
+        reader.close()
+    except OSError:
+        pass
+    try:
+        sock.close()
+    except OSError:
+        pass
+
+
+class _ConnHolder:
+    """Thread-local wrapper whose finalizer closes the socket on thread exit."""
+
+    def __init__(self, conn, pool, lock):
+        self.conn = conn
+        self.last_used = time.monotonic()
+        self._finalizer = weakref.finalize(self, _close_conn_entry, conn, pool, lock)
+
+    def close(self):
+        self._finalizer()
 
 
 class SandboxError(RuntimeError):
@@ -84,7 +118,8 @@ class Attempt:
         """
         report = self._client.finalize(self.id, pack=pack, request_id=request_id)
         # The client already updated its owned object (maybe this one); idempotent.
-        self._update(report["attempt"])
+        with self._client._lock:
+            self._update(report["attempt"])
         return report
 
     def _update(self, data):
@@ -95,8 +130,11 @@ class Attempt:
             self.journal_path = os.path.join(os.path.dirname(self.path), "journal.jsonl")
 
     def destroy(self):
-        if not self._destroyed:
-            self._client.destroy(id=self.id)
+        with self._client._lock:
+            if self._destroyed:
+                return
+        self._client.destroy(id=self.id)
+        with self._client._lock:
             self._destroyed = True
 
     def _destroy_implicitly(self):
@@ -107,20 +145,22 @@ class Attempt:
         retained); implicit cleanup must not fail on those, and sends nothing
         for an attempt known to be retained.
         """
-        if self.status == "retained" or self.id in self._client._retained:
-            self._client._hand_off(self.id)
-            return
+        with self._client._lock:
+            if self.status == "retained" or self.id in self._client._retained:
+                self._client._hand_off_locked(self.id)
+                return
         try:
             self.destroy()
         except SandboxError as error:
             if error.code not in ("not_found", "retained"):
                 raise
-            self._destroyed = True
-            owned = self._client._owned.pop(self.id, None)
-            if owned is not None:
-                owned._destroyed = True
-            if error.code == "retained":
-                self._client._retained.add(self.id)
+            with self._client._lock:
+                self._destroyed = True
+                owned = self._client._owned.pop(self.id, None)
+                if owned is not None:
+                    owned._destroyed = True
+                if error.code == "retained":
+                    self._client._retained.add(self.id)
 
     def __enter__(self):
         return self
@@ -131,7 +171,7 @@ class Attempt:
 
 
 class RatarmountSandbox:
-    """Connect to a supervisor socket; calls use separate connections.
+    """Thread-safe client for a supervisor socket with per-thread persistent connections.
 
     Example::
 
@@ -147,22 +187,130 @@ class RatarmountSandbox:
     def __init__(self, socket, timeout=3600):
         self.socket = str(socket)
         self.timeout = timeout
+        self._lock = threading.Lock()
+        self._local = threading.local()
+        self._pool = set()
         self._owned = {}
         self._retained = set()
+
+    @staticmethod
+    def _socket_ready_or_closed(sock):
+        """Return True if the idle socket has unread data, EOF, or an error."""
+        try:
+            poller = select.poll()
+            poller.register(
+                sock,
+                select.POLLIN | select.POLLHUP | select.POLLERR | select.POLLNVAL,
+            )
+            return bool(poller.poll(0))
+        except (OSError, ValueError):
+            return True
+
+    def _get_conn(self):
+        holder = getattr(self._local, "holder", None)
+        if holder is not None:
+            sock, reader = holder.conn
+            stale = (
+                (time.monotonic() - holder.last_used) >= _MAX_IDLE_SECONDS
+                or self._socket_ready_or_closed(sock)
+            )
+            if not stale:
+                return holder, True
+            self._drop_conn(holder)
+        sock = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+        try:
+            sock.settimeout(self.timeout)
+            sock.connect(self.socket)
+            reader = sock.makefile("rb")
+        except Exception:
+            sock.close()
+            raise
+        conn = (sock, reader)
+        with self._lock:
+            self._pool.add(conn)
+        holder = _ConnHolder(conn, self._pool, self._lock)
+        self._local.holder = holder
+        return holder, False
+
+    def _drop_conn(self, holder=None):
+        if holder is None:
+            holder = getattr(self._local, "holder", None)
+        if holder is None:
+            return
+        if getattr(self._local, "holder", None) is holder:
+            self._local.holder = None
+        holder.close()
+
+    def _close_all_conns(self):
+        with self._lock:
+            conns = list(self._pool)
+            self._pool.clear()
+        self._local.holder = None
+        for sock, reader in conns:
+            try:
+                reader.close()
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    @staticmethod
+    def _is_idempotent(op, fields):
+        if op in _IDEMPOTENT_OPS:
+            return True
+        return op in ("new", "finalize") and fields.get("request_id") is not None
 
     def _call(self, op, version=_VERSION, **fields):
         request = json.dumps(dict(version=version, op=op, **fields))
         data = request.encode("utf-8") + b"\n"
         if len(data) > _MAX_REQUEST:
             raise ValueError("sandbox request exceeds 1 MiB")
-        with _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM) as stream:
-            stream.settimeout(self.timeout)
-            stream.connect(self.socket)
-            stream.sendall(data)
-            with stream.makefile("rb") as reader:
+        idempotent = self._is_idempotent(op, fields)
+        for attempt in range(2):
+            holder, reused = self._get_conn()
+            sock, reader = holder.conn
+            try:
+                sock.settimeout(self.timeout)
+                sock.sendall(data)
+            except BrokenPipeError:
+                # Stale peer closure detected at send time: safe to reconnect
+                # once even for mutations because no request was accepted.
+                self._drop_conn(holder)
+                if reused and attempt == 0:
+                    continue
+                raise
+            except (ConnectionResetError, ConnectionAbortedError):
+                self._drop_conn(holder)
+                if reused and attempt == 0 and idempotent:
+                    continue
+                raise
+            except OSError:
+                self._drop_conn(holder)
+                raise
+            try:
                 line = reader.readline(_MAX_RESPONSE + 1)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                self._drop_conn(holder)
+                if reused and attempt == 0 and idempotent:
+                    continue
+                raise
+            except OSError:
+                self._drop_conn(holder)
+                raise
+            if line == b"":
+                self._drop_conn(holder)
+                if reused and attempt == 0 and idempotent:
+                    continue
+                raise SandboxError("protocol", "oversized or incomplete response")
+            holder.last_used = time.monotonic()
+            break
         if len(line) > _MAX_RESPONSE or not line.endswith(b"\n"):
+            self._drop_conn(holder)
             raise SandboxError("protocol", "oversized or incomplete response")
+        if op == "shutdown":
+            self._drop_conn(holder)
         try:
             response = json.loads(line)
             if not isinstance(response, dict):
@@ -230,7 +378,8 @@ class RatarmountSandbox:
                 fields["overlay_durability"] = overlay_durability
             data = self._call("new", version=_VERSION_2, **fields)
         attempts = [Attempt(self, item, journal=journal is not None) for item in data]
-        self._owned.update((a.id, a) for a in attempts if a.id not in self._retained)
+        with self._lock:
+            self._owned.update((a.id, a) for a in attempts if a.id not in self._retained)
         return attempts
 
     def list(self, base=None, all=False):
@@ -261,42 +410,55 @@ class RatarmountSandbox:
         if request_id is not None:
             fields["request_id"] = request_id
         report = self._call("finalize", version=_VERSION_2, **fields)
-        owned = self._owned.get(id)
-        if report["status"] == "retained":
-            self._hand_off(id)
-        if owned is not None:
-            owned._update(report["attempt"])
+        with self._lock:
+            owned = self._owned.get(id)
+            if report["status"] == "retained":
+                self._hand_off_locked(id)
+            if owned is not None:
+                owned._update(report["attempt"])
         return report
 
-    def _hand_off(self, id):
+    def _hand_off_locked(self, id):
         """A retained attempt is the daemon's: never owned or destroyed again."""
         self._retained.add(id)
         self._owned.pop(id, None)
+
+    def _hand_off(self, id):
+        with self._lock:
+            self._hand_off_locked(id)
 
     def destroy(self, *, id=None, base=None):
         if (id is None) == (base is None):
             raise ValueError("destroy requires exactly one of id or base")
         result = self._call("destroy", id=id, base=base)
-        for key, attempt in list(self._owned.items()):
-            if key == id or (base is not None and attempt.base == base):
-                attempt._destroyed = True
-                del self._owned[key]
+        with self._lock:
+            for key, attempt in list(self._owned.items()):
+                if key == id or (base is not None and attempt.base == base):
+                    attempt._destroyed = True
+                    del self._owned[key]
         return result
 
     def shutdown(self):
         result = self._call("shutdown")
-        for attempt in self._owned.values():
-            attempt._destroyed = True
-        self._owned.clear()
+        self._close_all_conns()
+        with self._lock:
+            for attempt in self._owned.values():
+                attempt._destroyed = True
+            self._owned.clear()
         return result
 
     def close(self):
         error = None
-        for attempt in list(self._owned.values()):
-            try:
-                attempt._destroy_implicitly()
-            except (SandboxError, OSError) as failure:
-                error = failure
+        try:
+            with self._lock:
+                owned = list(self._owned.values())
+            for attempt in owned:
+                try:
+                    attempt._destroy_implicitly()
+                except (SandboxError, OSError) as failure:
+                    error = failure
+        finally:
+            self._close_all_conns()
         if error is not None:
             raise error
 

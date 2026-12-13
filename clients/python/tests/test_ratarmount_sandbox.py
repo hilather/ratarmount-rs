@@ -1,13 +1,44 @@
 """Regression tests using a local fake daemon; no FUSE or third-party client code."""
 
+import contextlib
+import gc
 import json
 import os
 from pathlib import Path
+import re
+import select
 import socket
 import sys
+import tempfile
 import threading
+import unittest
 
-import pytest
+try:
+    import pytest
+except ImportError:
+    class _ExcInfo:
+        def __init__(self):
+            self.value = None
+
+    class _PytestShim:
+        @staticmethod
+        def fixture(fn):
+            return fn
+
+        @staticmethod
+        @contextlib.contextmanager
+        def raises(exc_type, match=None):
+            info = _ExcInfo()
+            try:
+                yield info
+            except exc_type as exc:
+                info.value = exc
+                if match is not None and re.search(match, str(exc)) is None:
+                    raise AssertionError(f"{exc!r} did not match {match!r}") from exc
+            else:
+                raise AssertionError(f"Expected {exc_type.__name__} to be raised")
+
+    pytest = _PytestShim()
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ratarmount_sandbox import RatarmountSandbox, SandboxError  # noqa: E402
@@ -55,90 +86,99 @@ def fake_daemon(tmp_path, stale_replay=False):
                 stream, _ = listener.accept()
             except socket.timeout:
                 continue
+            stream.settimeout(0.1)
             with stream, stream.makefile("rb") as reader:
-                line = reader.readline()
-                requests.raw.append(line)
-                request = json.loads(line)
-                requests.append(request)
-                op = request["op"]
-                result = {}
-                if op == "new":
-                    if request["base"] == "missing":
-                        stream.sendall(b'{"version":1,"ok":false,"error":{"code":"not_found","message":"unknown base"}}\n')
+                while not stopped.is_set():
+                    try:
+                        line = reader.readline()
+                    except socket.timeout:
                         continue
-                    if request["base"] == "old-daemon":
-                        stream.sendall(b'{"version":1,"ok":false,"error":{"code":"unsupported_version","message":"version must be 1"}}\n')
+                    except OSError:
+                        break
+                    if not line:
+                        break
+                    requests.raw.append(line)
+                    request = json.loads(line)
+                    requests.append(request)
+                    op = request["op"]
+                    result = {}
+                    if op == "new":
+                        if request["base"] == "missing":
+                            stream.sendall(b'{"version":1,"ok":false,"error":{"code":"not_found","message":"unknown base"}}\n')
+                            continue
+                        if request["base"] == "old-daemon":
+                            stream.sendall(b'{"version":1,"ok":false,"error":{"code":"unsupported_version","message":"version must be 1"}}\n')
+                            continue
+                        if request["base"] == "old-ok":
+                            stream.sendall(b'{"version":1,"ok":true,"result":[]}\n')
+                            continue
+                        if request.get("request_id") in answers:
+                            result = [dict(a) for a in answers[request["request_id"]]]
+                        else:
+                            taken = set(attempts) | set(retained)
+                            ids = [str(i) for i in range(len(taken) + request["count"])
+                                   if str(i) not in taken][:request["count"]]
+                            result = [dict(id=i, base=request["base"], path=f"/mnt/{i}",
+                                           overlay_dir=f"/overlay/{i}", status="ready")
+                                      for i in ids]
+                            if not (stale_replay and "request_id" in request):
+                                attempts.update((a["id"], a) for a in result)
+                                retain.update((i, request.get("retain", False)) for i in ids)
+                            if "request_id" in request:
+                                answers[request["request_id"]] = [dict(a) for a in result]
+                    elif op == "destroy" and request.get("id") in retained:
+                        reply_error(stream, request, "retained", f"attempt {request['id']} is "
+                                    "retained; retained attempts are never destroyed")
                         continue
-                    if request["base"] == "old-ok":
-                        stream.sendall(b'{"version":1,"ok":true,"result":[]}\n')
-                        continue
-                    if request.get("request_id") in answers:
-                        result = [dict(a) for a in answers[request["request_id"]]]
-                    else:
-                        taken = set(attempts) | set(retained)
-                        ids = [str(i) for i in range(len(taken) + request["count"])
-                               if str(i) not in taken][:request["count"]]
-                        result = [dict(id=i, base=request["base"], path=f"/mnt/{i}",
-                                       overlay_dir=f"/overlay/{i}", status="ready")
-                                  for i in ids]
-                        if not (stale_replay and "request_id" in request):
-                            attempts.update((a["id"], a) for a in result)
-                            retain.update((i, request.get("retain", False)) for i in ids)
-                        if "request_id" in request:
-                            answers[request["request_id"]] = [dict(a) for a in result]
-                elif op == "destroy" and request.get("id") in retained:
-                    reply_error(stream, request, "retained", f"attempt {request['id']} is "
-                                "retained; retained attempts are never destroyed")
-                    continue
-                elif op == "destroy" and stale_replay and request.get("id") \
-                        and request["id"] not in attempts:
-                    reply_error(stream, request, "not_found", "unknown attempt")
-                    continue
-                elif op == "finalize":
-                    key = request["id"]
-                    if key in attempts and retain.get(key):
-                        retained[key] = dict(attempts.pop(key), status="retained",
-                                             path=f"/state/retained/{key}/mnt",
-                                             overlay_dir=f"/state/retained/{key}/overlay")
-                    elif key in attempts:
-                        attempts[key] = dict(attempts[key], status="finalized")
-                    attempt = attempts.get(key) or retained.get(key)
-                    if attempt is None:
+                    elif op == "destroy" and stale_replay and request.get("id") \
+                            and request["id"] not in attempts:
                         reply_error(stream, request, "not_found", "unknown attempt")
                         continue
-                    root = os.path.dirname(attempt["path"])
-                    result = dict(status=attempt["status"], attempt=attempt,
-                                  patch_hash={"files": 1}, layer_digest="sha256:" + "0" * 64,
-                                  stack_digest=None, fsck_result="ok", bytes_written=6,
-                                  erofs_denied=None, manifest_path=f"{root}/manifest.jsonl",
-                                  journal_summary=None,
-                                  bundle=f"{root}/bundle.tar.zst" if request.get("pack") else None)
-                elif op == "list":
-                    if request.get("base") == "bad-version":
-                        stream.sendall(b'{"version":9,"ok":true,"result":[]}\n')
-                        continue
-                    if request.get("base") == "truncated":
-                        stream.sendall(b'{"version":1')
-                        continue
-                    result = list(attempts.values())
-                    if request.get("all"):
-                        result += retained.values()
-                elif op == "diff":
-                    result = {"patch": "diff --git a/a b/a\n+snowman: ☃\n"}
-                elif op == "stats":
-                    result = {"bytes_in_overlay": 42, "files_present": 1}
-                elif op == "destroy":
-                    if request.get("id"):
-                        attempts.pop(request["id"], None)
-                    else:
+                    elif op == "finalize":
+                        key = request["id"]
+                        if key in attempts and retain.get(key):
+                            retained[key] = dict(attempts.pop(key), status="retained",
+                                                 path=f"/state/retained/{key}/mnt",
+                                                 overlay_dir=f"/state/retained/{key}/overlay")
+                        elif key in attempts:
+                            attempts[key] = dict(attempts[key], status="finalized")
+                        attempt = attempts.get(key) or retained.get(key)
+                        if attempt is None:
+                            reply_error(stream, request, "not_found", "unknown attempt")
+                            continue
+                        root = os.path.dirname(attempt["path"])
+                        result = dict(status=attempt["status"], attempt=attempt,
+                                      patch_hash={"files": 1}, layer_digest="sha256:" + "0" * 64,
+                                      stack_digest=None, fsck_result="ok", bytes_written=6,
+                                      erofs_denied=None, manifest_path=f"{root}/manifest.jsonl",
+                                      journal_summary=None,
+                                      bundle=f"{root}/bundle.tar.zst" if request.get("pack") else None)
+                    elif op == "list":
+                        if request.get("base") == "bad-version":
+                            stream.sendall(b'{"version":9,"ok":true,"result":[]}\n')
+                            continue
+                        if request.get("base") == "truncated":
+                            stream.sendall(b'{"version":1')
+                            break
+                        result = list(attempts.values())
+                        if request.get("all"):
+                            result += retained.values()
+                    elif op == "diff":
+                        result = {"patch": "diff --git a/a b/a\n+snowman: ☃\n"}
+                    elif op == "stats":
+                        result = {"bytes_in_overlay": 42, "files_present": 1}
+                    elif op == "destroy":
+                        if request.get("id"):
+                            attempts.pop(request["id"], None)
+                        else:
+                            attempts.clear()
+                    elif op == "shutdown":
                         attempts.clear()
-                elif op == "shutdown":
-                    attempts.clear()
-                reply = dict(version=request["version"], ok=True, result=result)
-                encoded = (json.dumps(reply) + "\n").encode()
-                # Fragment the JSON and newline across writes.
-                stream.sendall(encoded[:7])
-                stream.sendall(encoded[7:])
+                    reply = dict(version=request["version"], ok=True, result=result)
+                    encoded = (json.dumps(reply) + "\n").encode()
+                    # Fragment the JSON and newline across writes.
+                    stream.sendall(encoded[:7])
+                    stream.sendall(encoded[7:])
 
     thread = threading.Thread(target=serve)
     thread.start()
@@ -536,3 +576,412 @@ def test_regression_overlay_durability_sends_v2_only_when_relaxed(daemon):
     assert json.loads(requests.raw[-1]) == dict(
         version=2, op="new", base="task", count=1, overlay="disk", quota=None,
         readonly_globs=[], overlay_durability="off")
+
+
+def _keepalive_daemon(tmp_path, *, disconnect_after=None):
+    """Multi-client keep-alive fake daemon supporting persistent connections."""
+    address = str(tmp_path / "keepalive.sock")
+    stopped = threading.Event()
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(address)
+    listener.listen(128)
+    listener.setblocking(False)
+    state_lock = threading.Lock()
+    stats = {"accepts": 0, "requests": 0, "next_id": 0}
+    attempts = {}
+    retained = {}
+    retain_flags = {}
+    conns = []
+
+    def handle_request(request):
+        with state_lock:
+            stats["requests"] += 1
+            op = request["op"]
+            if op == "new":
+                count = request["count"]
+                ids = []
+                for _ in range(count):
+                    aid = f"attempt-{stats['next_id']}"
+                    stats["next_id"] += 1
+                    attempts[aid] = dict(
+                        id=aid, base=request["base"], path=f"/mnt/{aid}",
+                        overlay_dir=f"/overlay/{aid}", status="ready")
+                    retain_flags[aid] = request.get("retain", False)
+                    ids.append(attempts[aid])
+                return dict(version=request["version"], ok=True, result=ids)
+            if op == "list":
+                items = list(attempts.values())
+                if request.get("all"):
+                    items += list(retained.values())
+                return dict(version=request["version"], ok=True, result=items)
+            if op == "stats":
+                return dict(version=request["version"], ok=True,
+                            result={"bytes_in_overlay": 7, "files_present": 1})
+            if op == "diff":
+                return dict(version=request["version"], ok=True, result={"patch": ""})
+            if op == "finalize":
+                aid = request["id"]
+                if aid in attempts and retain_flags.get(aid):
+                    retained[aid] = dict(
+                        attempts.pop(aid), status="retained",
+                        path=f"/state/retained/{aid}/mnt",
+                        overlay_dir=f"/state/retained/{aid}/overlay")
+                elif aid in attempts:
+                    attempts[aid] = dict(attempts[aid], status="finalized")
+                att = attempts.get(aid) or retained.get(aid)
+                if att is None:
+                    return dict(version=request["version"], ok=False,
+                                error=dict(code="not_found", message="unknown attempt"))
+                root = os.path.dirname(att["path"])
+                return dict(
+                    version=request["version"], ok=True,
+                    result=dict(
+                        status=att["status"], attempt=att, patch_hash={"files": 0},
+                        layer_digest="sha256:" + "0" * 64, stack_digest=None,
+                        fsck_result="ok", bytes_written=0, erofs_denied=0,
+                        manifest_path=f"{root}/manifest.jsonl",
+                        journal_summary=None, bundle=None))
+            if op == "destroy":
+                aid = request.get("id")
+                if aid in retained:
+                    return dict(version=request["version"], ok=False,
+                                error=dict(code="retained", message="retained"))
+                if aid is not None:
+                    attempts.pop(aid, None)
+                else:
+                    attempts.clear()
+                return dict(version=request["version"], ok=True, result={"destroyed": True})
+            return dict(version=request["version"], ok=True, result={})
+
+    def serve():
+        try:
+            while not stopped.is_set():
+                rlist = [listener] + [c[0] for c in conns]
+                readable, _, _ = select.select(rlist, [], [], 0.02)
+                if listener in readable:
+                    while True:
+                        try:
+                            stream, _ = listener.accept()
+                        except BlockingIOError:
+                            break
+                        stream.setblocking(False)
+                        with state_lock:
+                            stats["accepts"] += 1
+                        conns.append([stream, bytearray(), 0])
+                kept = []
+                for entry in conns:
+                    stream, buf, served = entry
+                    if stream not in readable:
+                        kept.append(entry)
+                        continue
+                    try:
+                        chunk = stream.recv(8192)
+                    except BlockingIOError:
+                        kept.append(entry)
+                        continue
+                    except OSError:
+                        stream.close()
+                        continue
+                    if not chunk:
+                        stream.close()
+                        continue
+                    buf.extend(chunk)
+                    close_now = False
+                    while b"\n" in buf:
+                        idx = buf.index(b"\n")
+                        line = bytes(buf[:idx])
+                        del buf[:idx + 1]
+                        req = json.loads(line)
+                        reply = handle_request(req)
+                        stream.sendall((json.dumps(reply) + "\n").encode())
+                        served += 1
+                        if disconnect_after is not None and served >= disconnect_after:
+                            close_now = True
+                            break
+                    entry[2] = served
+                    if close_now:
+                        stream.close()
+                    else:
+                        kept.append(entry)
+                conns[:] = kept
+        finally:
+            for stream, _, _ in conns:
+                stream.close()
+            listener.close()
+
+    thread = threading.Thread(target=serve)
+    thread.start()
+
+    def stop():
+        stopped.set()
+        thread.join(timeout=3)
+        assert not thread.is_alive()
+
+    return address, stats, attempts, retained, stop
+
+
+class TestRatarmountSandboxThreadingAndPooling(unittest.TestCase):
+    """Regression tests for thread safety, persistent socket reuse, and reconnect."""
+
+    def test_regression_persistent_socket_reused_across_rpcs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            address, stats, _, _, stop = _keepalive_daemon(Path(tmp))
+            try:
+                with RatarmountSandbox(address, timeout=2) as client:
+                    for _ in range(10):
+                        client.list()
+                    assert stats["requests"] == 10
+                    assert stats["accepts"] == 1
+                assert len(client._pool) == 0
+            finally:
+                stop()
+
+    def test_regression_transparent_reconnect_after_server_disconnect(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            address, stats, _, _, stop = _keepalive_daemon(Path(tmp), disconnect_after=1)
+            try:
+                with RatarmountSandbox(address, timeout=2) as client:
+                    for _ in range(5):
+                        assert client.list() == []
+                    assert stats["requests"] == 5
+                    assert stats["accepts"] == 5
+                assert len(client._pool) == 0
+            finally:
+                stop()
+
+    def test_regression_non_idempotent_disconnect_does_not_duplicate_mutation(self):
+        """Regression: disconnecting after receiving a non-idempotent request
+        must raise instead of re-sending it; idempotent requests may retry once."""
+        with tempfile.TemporaryDirectory() as tmp:
+            address = str(Path(tmp) / "drop.sock")
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            listener.bind(address)
+            listener.listen(16)
+            listener.settimeout(2.0)
+            seen = []
+
+            def server():
+                try:
+                    # Connection 1: answer initial list(), then on the 2nd
+                    # request (non-idempotent new()) read it and drop without reply.
+                    s1, _ = listener.accept()
+                    with s1, s1.makefile("rb") as r1:
+                        req1 = json.loads(r1.readline())
+                        seen.append(req1["op"])
+                        s1.sendall(b'{"version":1,"ok":true,"result":[]}\n')
+                        req2 = json.loads(r1.readline())
+                        seen.append(req2["op"])
+                        # Drop without replying!
+                    # Connection 2 (for idempotent retry test):
+                    # Answer list(), then drop on 2nd list(), then answer on conn 3.
+                    s2, _ = listener.accept()
+                    with s2, s2.makefile("rb") as r2:
+                        req3 = json.loads(r2.readline())
+                        seen.append(req3["op"])
+                        s2.sendall(b'{"version":1,"ok":true,"result":[]}\n')
+                        req4 = json.loads(r2.readline())
+                        seen.append(req4["op"])
+                    s3, _ = listener.accept()
+                    with s3, s3.makefile("rb") as r3:
+                        req5 = json.loads(r3.readline())
+                        seen.append(req5["op"])
+                        s3.sendall(b'{"version":1,"ok":true,"result":[]}\n')
+                finally:
+                    listener.close()
+
+            t = threading.Thread(target=server)
+            t.start()
+            try:
+                client = RatarmountSandbox(address, timeout=2)
+                assert client.list() == []
+                with pytest.raises(SandboxError) as err:
+                    client.new("task", count=1)
+                assert err.value.code == "protocol"
+                # Exactly one non-idempotent "new" was received (never duplicated).
+                assert seen == ["list", "new"]
+                # Idempotent list() transparently reconnects once on mid-flight EOF.
+                assert client.list() == []
+                assert client.list() == []
+                assert seen == ["list", "new", "list", "list", "list"]
+                client.close()
+            finally:
+                t.join(timeout=3)
+                assert not t.is_alive()
+
+    def test_regression_stale_presend_broken_pipe_reconnects_safely_for_mutation(self):
+        """Regression: when a pooled socket was closed by the server while idle
+        so sendall() fails with BrokenPipeError before bytes are delivered, a
+        mutation may reconnect once without duplicating execution."""
+        with tempfile.TemporaryDirectory() as tmp:
+            address = str(Path(tmp) / "stale.sock")
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            listener.bind(address)
+            listener.listen(16)
+            listener.settimeout(2.0)
+            seen = []
+            closed_first = threading.Event()
+
+            def server():
+                try:
+                    # Connection 1: serve list(), then close cleanly while idle.
+                    s1, _ = listener.accept()
+                    with s1, s1.makefile("rb") as r1:
+                        req1 = json.loads(r1.readline())
+                        seen.append(req1["op"])
+                        s1.sendall(b'{"version":1,"ok":true,"result":[]}\n')
+                    closed_first.set()
+                    # Connection 2: receive the retried non-idempotent new() once.
+                    s2, _ = listener.accept()
+                    with s2, s2.makefile("rb") as r2:
+                        req2 = json.loads(r2.readline())
+                        seen.append(req2["op"])
+                        s2.sendall(
+                            b'{"version":1,"ok":true,"result":[{"id":"a0","base":"task",'
+                            b'"path":"/mnt/a0","overlay_dir":"/ov/a0","status":"ready"}]}\n'
+                        )
+                finally:
+                    listener.close()
+
+            t = threading.Thread(target=server)
+            t.start()
+            try:
+                client = RatarmountSandbox(address, timeout=2)
+                assert client.list() == []
+                assert closed_first.wait(timeout=2.0)
+                # Force the pooled socket to look live to poll(0) and then fail
+                # on sendall with BrokenPipeError, mirroring a stale peer close
+                # detected at send time.
+                holder = client._local.holder
+                pooled, reader = holder.conn
+
+                class _BrokenOnSend:
+                    def settimeout(self, timeout):
+                        pooled.settimeout(timeout)
+
+                    def sendall(self, data):
+                        raise BrokenPipeError("peer closed idle socket")
+
+                    def close(self):
+                        pooled.close()
+
+                orig_check = client._socket_ready_or_closed
+                client._socket_ready_or_closed = lambda _s: False
+                holder.conn = (_BrokenOnSend(), reader)
+                try:
+                    attempts = client.new("task", count=1)
+                finally:
+                    client._socket_ready_or_closed = orig_check
+                assert [a.id for a in attempts] == ["a0"]
+                assert seen == ["list", "new"]
+                client._owned.clear()
+                client.close()
+            finally:
+                t.join(timeout=3)
+                assert not t.is_alive()
+
+    def test_regression_thread_exit_cleans_up_pooled_socket(self):
+        """Regression: short-lived worker threads must not leak pooled FDs."""
+        with tempfile.TemporaryDirectory() as tmp:
+            address, _, _, _, stop = _keepalive_daemon(Path(tmp))
+            try:
+                with RatarmountSandbox(address, timeout=2) as client:
+                    def worker():
+                        assert client.list() == []
+
+                    threads = [threading.Thread(target=worker) for _ in range(8)]
+                    for t in threads:
+                        t.start()
+                    for t in threads:
+                        t.join(timeout=5)
+                        assert not t.is_alive()
+                    gc.collect()
+                    assert len(client._pool) == 0
+            finally:
+                stop()
+
+    def test_regression_concurrent_multithreaded_client_operations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            address, stats, attempts, retained, stop = _keepalive_daemon(Path(tmp))
+            errors = []
+            try:
+                with RatarmountSandbox(address, timeout=5) as client:
+                    def worker(worker_id):
+                        try:
+                            for step in range(8):
+                                retain = (step % 2 == 0)
+                                created = client.new("task", count=1, retain=retain)
+                                att = created[0]
+                                att.stats()
+                                att.diff()
+                                if retain:
+                                    report = att.finalize()
+                                    assert report["status"] == "retained"
+                                else:
+                                    att.destroy()
+                        except Exception as exc:  # pragma: no cover - test assertion
+                            errors.append((worker_id, exc))
+
+                    threads = [threading.Thread(target=worker, args=(i,)) for i in range(12)]
+                    for t in threads:
+                        t.start()
+                    for t in threads:
+                        t.join(timeout=15)
+                        assert not t.is_alive()
+
+                    assert errors == [], f"worker errors: {errors}"
+                    assert len(client._owned) == 0
+                    assert len(client._retained) == 12 * 4
+                    # Each of the 12 worker threads reused a single persistent socket.
+                    assert stats["accepts"] <= 13
+                assert len(client._pool) == 0
+                assert attempts == {}
+                assert len(retained) == 12 * 4
+            finally:
+                stop()
+
+    def test_regression_legacy_suite_under_unittest(self):
+        """Ensure all pytest-style regressions also pass under stdlib unittest."""
+        test_regression_latin1_patch_bytes_are_not_replaced()
+        for fn in (
+            test_regression_batch_context_cleans_only_its_attempts,
+            test_regression_v1_request_bytes_unchanged,
+            test_regression_attempt_context_cleanup_on_exception,
+            test_regression_structured_errors_and_bad_framing,
+            test_regression_base_destroy_and_shutdown_do_not_double_destroy,
+            test_regression_request_id_sends_v2,
+            test_regression_new_lowers_journal_sends_v2,
+            test_regression_new_lowers_single_path_is_refused,
+            test_regression_attempt_journal_path,
+            test_regression_v1_error_envelope_answering_v2,
+            test_regression_finalize_and_retain_send_v2,
+            test_regression_replay_does_not_reown_retained_attempt,
+            test_regression_fresh_client_replay_exits_cleanly,
+            test_regression_list_all_includes_retained,
+            test_regression_overlay_durability_sends_v2_only_when_relaxed,
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                gen = fake_daemon(Path(tmp))
+                ctx = next(gen)
+                try:
+                    fn(ctx)
+                finally:
+                    ctx[0]._close_all_conns()
+                    try:
+                        next(gen)
+                    except StopIteration:
+                        pass
+        for fn in (
+            test_regression_stale_replay_client_context_cleanup,
+            test_regression_stale_replay_attempt_context_cleanup,
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                gen = fake_daemon(Path(tmp), stale_replay=True)
+                ctx = next(gen)
+                try:
+                    fn(ctx)
+                finally:
+                    ctx[0]._close_all_conns()
+                    try:
+                        next(gen)
+                    except StopIteration:
+                        pass

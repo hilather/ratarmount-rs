@@ -463,6 +463,13 @@ pub struct RequestRecords {
     order: BTreeMap<u64, String>,
     next_position: u64,
     live_bytes: u64,
+    /// Incremental counts for `Status::Running` records (for O(1) `may_compact`
+    /// and `admit`).
+    running_count: usize,
+    running_bytes: u64,
+    /// IDs of live `Subject::Finalize` records (the only records that can be
+    /// pinned, so `admit` never scans `Subject::New` records).
+    finalize_ids: HashSet<String>,
     reserved: HashMap<String, usize>,
     limits: Limits,
     /// `None` from open until the supervisor knows which targets exist.
@@ -500,6 +507,9 @@ impl RequestRecords {
             order: BTreeMap::new(),
             next_position: 0,
             live_bytes: 0,
+            running_count: 0,
+            running_bytes: 0,
+            finalize_ids: HashSet::new(),
             reserved: HashMap::new(),
             limits,
             pins: None,
@@ -513,11 +523,6 @@ impl RequestRecords {
             Subject::New => false,
             Subject::Finalize(target) => self.pins.as_ref().is_none_or(|pins| pins.holds(target)),
         }
-    }
-
-    /// Whether `record` may make room for a new one: finished and not pinned.
-    fn evictable(&self, record: &Record) -> bool {
-        record.t != Status::Running && !self.pinned(record)
     }
 
     /// The records [`apply`](Self::apply) would evict for a line of `bytes`
@@ -558,7 +563,15 @@ impl RequestRecords {
         for id in &parsed.attempts {
             *self.reserved.entry(id.clone()).or_default() += 1;
         }
-        self.live_bytes += line.len() as u64;
+        let line_len = line.len() as u64;
+        self.live_bytes += line_len;
+        if parsed.t == Status::Running {
+            self.running_count += 1;
+            self.running_bytes += line_len;
+        }
+        if matches!(parsed.subject, Subject::Finalize(_)) {
+            self.finalize_ids.insert(parsed.id.clone());
+        }
         self.order.insert(position, parsed.id.clone());
         self.records.insert(
             parsed.id.clone(),
@@ -599,25 +612,45 @@ impl RequestRecords {
     /// pinned record there is nothing to protect, and R1a's rule stands: the
     /// set may stay over a cap by its running records, and nothing is refused.
     fn admit(&self, id: &str, bytes: u64) -> Result<()> {
-        let protect = self
-            .records
-            .iter()
-            .any(|(key, record)| key != id && record.t != Status::Running && self.pinned(record));
+        let bytes = bytes.max(self.limits.record_bytes);
+        let (mut raw_count, mut raw_live) = (self.records.len() + 1, self.live_bytes + bytes);
+        let mut running_count = self.running_count;
+        let mut running_bytes = self.running_bytes;
+        if let Some(old) = self.records.get(id) {
+            raw_count -= 1;
+            raw_live -= old.line.len() as u64;
+            if old.t == Status::Running {
+                running_count -= 1;
+                running_bytes -= old.line.len() as u64;
+            }
+        }
+        // O(1) fast paths: if the full set already fits under both caps (even
+        // without evicting anything), or there are no finalize records to pin,
+        // admission always succeeds without scanning `self.records`.
+        if (raw_count <= self.limits.records && raw_live <= self.limits.live_bytes)
+            || self.finalize_ids.is_empty()
+        {
+            return Ok(());
+        }
+        let mut protect = false;
+        let mut pinned_count = 0usize;
+        let mut pinned_bytes = 0u64;
+        for key in &self.finalize_ids {
+            if key == id {
+                continue;
+            }
+            let record = &self.records[key];
+            if record.t != Status::Running && self.pinned(record) {
+                protect = true;
+                pinned_count += 1;
+                pinned_bytes += record.line.len() as u64;
+            }
+        }
         if !protect {
             return Ok(());
         }
-        let bytes = bytes.max(self.limits.record_bytes);
-        let (mut count, mut live) = (self.records.len() + 1, self.live_bytes + bytes);
-        if let Some(old) = self.records.get(id) {
-            count -= 1;
-            live -= old.line.len() as u64;
-        }
-        for (key, record) in &self.records {
-            if key != id && self.evictable(record) {
-                count -= 1;
-                live -= record.line.len() as u64;
-            }
-        }
+        let count = 1 + running_count + pinned_count;
+        let live = bytes + running_bytes + pinned_bytes;
         if count > self.limits.records || live > self.limits.live_bytes {
             return Err(ApiError::new(
                 "capacity",
@@ -635,7 +668,15 @@ impl RequestRecords {
             return;
         };
         self.order.remove(&record.position);
-        self.live_bytes -= record.line.len() as u64;
+        let line_len = record.line.len() as u64;
+        self.live_bytes -= line_len;
+        if record.t == Status::Running {
+            self.running_count -= 1;
+            self.running_bytes -= line_len;
+        }
+        if matches!(record.subject, Subject::Finalize(_)) {
+            self.finalize_ids.remove(id);
+        }
         for attempt in &record.attempts {
             if let Some(count) = self.reserved.get_mut(attempt) {
                 *count -= 1;
@@ -676,7 +717,7 @@ impl Records for RequestRecords {
 
     /// No record is running (§5.5 Compaction).
     fn may_compact(&self) -> bool {
-        !self.records.values().any(|r| r.t == Status::Running)
+        self.running_count == 0
     }
 
     fn compaction_floor(&self) -> u64 {

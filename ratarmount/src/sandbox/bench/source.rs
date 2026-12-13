@@ -9,7 +9,13 @@ use std::io::{self, Read, Seek};
 
 const MAX_ENTRIES: usize = 100_000;
 const MAX_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+#[cfg(test)]
+thread_local! {
+    pub(super) static VERIFY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 pub(super) fn verify_artifact(file: &mut File, digest: &str, disk_bytes: u64) -> io::Result<()> {
+    #[cfg(test)]
+    VERIFY_CALLS.with(|count| count.set(count.get() + 1));
     if file.metadata()?.len() > disk_bytes.min(MAX_BYTES) {
         return Err(invalid("artifact byte bound exceeded"));
     }
@@ -131,15 +137,34 @@ impl Tree {
     }
 }
 // No automatic deletion: the caller must first establish that the runtime stopped.
+#[cfg(test)]
 pub(super) fn extract(
     file: &mut File,
     root: OwnedFd,
     digest: &str,
     max_bytes: u64,
 ) -> io::Result<Tree> {
-    file.rewind()?;
+    extract_verified(file, root, None, digest, max_bytes)
+}
+
+/// Extracts a single-frame `.tar.zst` archive into `root`, verifying both the
+/// compressed artifact SHA-256 (when `artifact_digest` is provided) and the
+/// decompressed tar-stream SHA-256 in a single streaming pass.
+pub(super) fn extract_verified(
+    file: &mut File,
+    root: OwnedFd,
+    artifact_digest: Option<&str>,
+    digest: &str,
+    max_bytes: u64,
+) -> io::Result<Tree> {
+    let bound = max_bytes.min(MAX_BYTES);
     let size = file.metadata()?.len();
-    let mut decoder = zstd::stream::read::Decoder::new(&mut *file)?.single_frame();
+    if artifact_digest.is_some() && size > bound {
+        return Err(invalid("artifact byte bound exceeded"));
+    }
+    file.rewind()?;
+    let mut compressed = Hashed::new(&mut *file, bound);
+    let mut decoder = zstd::stream::read::Decoder::new(&mut compressed)?.single_frame();
     decoder.window_log_max(27)?;
     let mut tree = Tree {
         root,
@@ -149,14 +174,20 @@ pub(super) fn extract(
     let extracted = (|| {
         extract_tar(
             &mut tree,
-            Hashed::new(&mut decoder, max_bytes.min(MAX_BYTES)),
+            Hashed::new(&mut decoder, bound),
             digest,
             MAX_ENTRIES,
         )?;
-        let mut buffered = decoder.finish();
+        let buffered = decoder.finish();
         let remaining = buffered.buffer().len() as u64;
-        if buffered.get_mut().stream_position()? - remaining != size {
+        let compressed = buffered.into_inner();
+        if compressed.reader.stream_position()? - remaining != size {
             return Err(invalid("artifact must contain exactly one zstd frame"));
+        }
+        if let Some(expected) = artifact_digest {
+            if compressed.digest() != expected {
+                return Err(invalid("artifact sha256 mismatch"));
+            }
         }
         Ok(())
     })();

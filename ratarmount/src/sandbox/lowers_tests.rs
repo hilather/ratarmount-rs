@@ -1638,3 +1638,65 @@ fn regression_supervisor_lower_recheck_completes_after_deadline() {
         state.lower_layer_timeouts
     );
 }
+
+/// Regression: `recheck_lowers` reopened SQLite `OverlayMeta` for every attempt
+/// in a batch sharing the same lowers. `recheck_with_cache` must populate the
+/// cache once per unique lower path while still checking every attempt's
+/// reported records.
+#[test]
+fn regression_recheck_with_cache_deduplicates_meta_reads() {
+    use super::lowers::{recheck_with_cache, Kind, Lower};
+    let world = World::new();
+    let a = world.layer("shared-a", &[], Identity::Strong(X), &[("a.txt", "a\n")]);
+    let rec = record(&a);
+    let meta = ratarmount_compositing::OverlayMeta::read_no_recovery(&a)
+        .unwrap()
+        .unwrap()
+        .values()
+        .clone();
+    let validated = vec![Lower {
+        kind: Kind::Directory,
+        path: a.clone(),
+        meta: meta.clone(),
+    }];
+    let mut cache = std::collections::HashMap::new();
+    recheck_with_cache(
+        "attempt-1",
+        &validated,
+        std::slice::from_ref(&rec),
+        &mut cache,
+    )
+    .unwrap();
+    assert_eq!(cache.len(), 1);
+    assert_eq!(cache.get(&a), Some(&meta));
+    // Remove the SQLite metadata DB on disk after the first read so any
+    // uncached SQLite read fails; subsequent attempts must pass from cache
+    // while a mismatched reported digest still fails closed.
+    let db = a.join(ratarmount_compositing::HIDDEN_DB);
+    let mode = fs::metadata(&a).unwrap().permissions().mode();
+    fs::set_permissions(&a, fs::Permissions::from_mode(mode | 0o200)).unwrap();
+    fs::remove_file(&db).unwrap();
+    assert!(
+        super::lowers::recheck("uncached", &validated, std::slice::from_ref(&rec)).is_err(),
+        "uncached recheck must fail once the SQLite DB is removed"
+    );
+    let mut bad = rec.clone();
+    bad.layer_digest =
+        "sha256:0000000000000000000000000000000000000000000000000000000000000000".into();
+    let err = recheck_with_cache(
+        "attempt-2",
+        &validated,
+        std::slice::from_ref(&bad),
+        &mut cache,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "lower_changed");
+    recheck_with_cache(
+        "attempt-3",
+        &validated,
+        std::slice::from_ref(&rec),
+        &mut cache,
+    )
+    .unwrap();
+    assert_eq!(cache.len(), 1);
+}

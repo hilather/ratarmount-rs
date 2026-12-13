@@ -1657,3 +1657,67 @@ fn request_log_compaction_timing() {
     }
     panic!("no compaction");
 }
+
+/// Regression: O(1) `admit()` fast path and incremental `running_count` /
+/// `finalize_ids` tracking must preserve exact admission and compaction rules
+/// across pinned, unpinned, running, overwritten, and cap-boundary records.
+#[test]
+fn regression_requests_admit_fast_path_parity() {
+    let dir = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let hash = format!("sha256:{}", "a".repeat(64));
+    // Cap at 3 records total, 4 KiB live bytes, 1 KiB per-record cap.
+    let limits = Limits::new(3, 4096, 1024, 1024).unwrap();
+    let mut log = RequestLog::open(dir.path(), limits).unwrap();
+    let t1 = requests::Target {
+        id: "attempt-1".into(),
+        instance: "1".repeat(32),
+    };
+    let t2 = requests::Target {
+        id: "attempt-2".into(),
+        instance: "2".repeat(32),
+    };
+    log.set_pins(requests::Pins {
+        targets: [t1.clone(), t2.clone()].into_iter().collect(),
+        ids: Default::default(),
+    });
+    // Record 1: pinned finalize done.
+    log.begin_finalize("f1", &hash, &t1).unwrap();
+    log.finish_finalize("f1", &hash, &t1, Ok(json!({"ok": 1})))
+        .unwrap();
+    // Record 2: pinned finalize done.
+    log.begin_finalize("f2", &hash, &t2).unwrap();
+    log.finish_finalize("f2", &hash, &t2, Ok(json!({"ok": 2})))
+        .unwrap();
+    // Record 3: unpinned new done (evictable).
+    log.begin("n1", &hash).unwrap();
+    log.finish("n1", &hash, Ok((vec![], json!([])))).unwrap();
+    // Record 4: evicts n1, keeping both pinned finalize records f1 and f2.
+    log.begin("n2", &hash).unwrap();
+    log.finish("n2", &hash, Ok((vec![], json!([])))).unwrap();
+    assert!(log.lookup("f1").is_some());
+    assert!(log.lookup("f2").is_some());
+    assert!(log.lookup("n1").is_none());
+    assert!(log.lookup("n2").is_some());
+    // Fill the 3rd slot with a third pinned finalize record f3 (still fits: 3 == cap).
+    let t3 = requests::Target {
+        id: "attempt-3".into(),
+        instance: "3".repeat(32),
+    };
+    log.pin(t3.clone());
+    log.begin_finalize("f3", &hash, &t3).unwrap();
+    log.finish_finalize("f3", &hash, &t3, Ok(json!({"ok": 3})))
+        .unwrap();
+    // Now all 3 slots are pinned finalize records: a 4th distinct request must be refused.
+    let err = log.begin("n3", &hash).unwrap_err();
+    assert_eq!(err.code, "capacity", "{}", err.message);
+    // Unpinning t3 makes f3 evictable again, so n3 is admitted.
+    log.unpin(&t3);
+    log.begin("n3", &hash).unwrap();
+    log.finish("n3", &hash, Ok((vec![], json!([])))).unwrap();
+    assert!(log.lookup("f1").is_some());
+    assert!(log.lookup("f2").is_some());
+    assert!(log.lookup("n3").is_some());
+}

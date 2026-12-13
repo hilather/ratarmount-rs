@@ -7,13 +7,15 @@ use ratarmount_session::factory;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -329,11 +331,65 @@ pub struct TestIds {
     pub next: u32,
 }
 
+/// Cached read-only `MountBundle` for a single-file archive base (no binds or
+/// recursion), invalidated whenever the source file or any prepared artifact's
+/// `(dev, ino, len, mtime, ctime)` metadata changes.
+#[derive(Clone, PartialEq, Eq)]
+struct FileStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+impl FileStamp {
+    fn of_regular_file(path: &Path) -> Option<Self> {
+        let meta = fs::metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        Some(Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        })
+    }
+}
+
+const MAX_CACHED_BASES: usize = 32;
+
+struct CachedBase {
+    source_path: PathBuf,
+    source_stamp: FileStamp,
+    artifacts: Vec<(PathBuf, FileStamp)>,
+    bundle: factory::MountBundle,
+    last_used: u64,
+}
+
+impl CachedBase {
+    fn still_valid(&self) -> bool {
+        FileStamp::of_regular_file(&self.source_path).as_ref() == Some(&self.source_stamp)
+            && self
+                .artifacts
+                .iter()
+                .all(|(path, stamp)| FileStamp::of_regular_file(path).as_ref() == Some(stamp))
+    }
+}
+
 pub struct Supervisor<M: Mounter> {
     pub root: PathBuf,
     pub mounter: M,
     pub attempts: BTreeMap<String, Attempt>,
     bases: BTreeMap<String, Base>,
+    cached_bases: BTreeMap<String, CachedBase>,
+    cached_base_tick: u64,
     ram_root: Option<PathBuf>,
     max_attempts: usize,
     pub(super) timeout: Duration,
@@ -475,6 +531,8 @@ impl<M: Mounter> Supervisor<M> {
             mounter,
             attempts: BTreeMap::new(),
             bases,
+            cached_bases: BTreeMap::new(),
+            cached_base_tick: 0,
             ram_root,
             max_attempts,
             timeout,
@@ -632,12 +690,27 @@ impl<M: Mounter> Supervisor<M> {
 
     /// Polls `starting` and `ready` attempts only: a `crashed` one stays
     /// crashed, and `finalizing` and `finalized` ones belong to finalize.
+    /// Uses `Mounter::poll_all` so `ProcessMounter` takes at most one mount-table
+    /// snapshot per sweep instead of reading `/proc/self/mountinfo` per attempt.
     pub fn supervise(&mut self) {
-        for attempt in self.attempts.values_mut() {
-            if !matches!(attempt.status.as_str(), "starting" | "ready") {
-                continue;
+        let states = {
+            let active: Vec<&Attempt> = self
+                .attempts
+                .values()
+                .filter(|attempt| matches!(attempt.status.as_str(), "starting" | "ready"))
+                .collect();
+            if active.is_empty() {
+                return;
             }
-            match self.mounter.poll(attempt) {
+            self.mounter.poll_all(&active)
+        };
+        for (attempt, state) in self
+            .attempts
+            .values_mut()
+            .filter(|attempt| matches!(attempt.status.as_str(), "starting" | "ready"))
+            .zip(states)
+        {
+            match state {
                 Ok(MountState::Ready) => attempt.status = "ready".into(),
                 Ok(MountState::Starting) if attempt.status == "starting" => {}
                 _ => attempt.status = "crashed".into(),
@@ -803,7 +876,7 @@ impl<M: Mounter> Supervisor<M> {
                     let source = classified.source();
                     (Some(classified), source)
                 } else {
-                    (None, open_base(&base, &indexes)?.source)
+                    (None, self.open_base_cached(&base, &indexes)?)
                 };
                 let composed = crate::MountLowerStack::compose_layers(source, &layers)
                     .map_err(|e| ApiError::new("diff_failed", e.to_string()))?;
@@ -867,15 +940,14 @@ impl<M: Mounter> Supervisor<M> {
                             .filter(|a| a.base == name)
                             .map(|a| a.id.clone())
                             .collect();
-                        for id in ids {
-                            self.destroy(&id)?;
-                        }
+                        self.destroy_many(&ids, true)?;
                     }
                     _ => return Err(invalid("destroy requires exactly one of id or base")),
                 }
                 Ok(json!({"destroyed": true}))
             }
             Operation::Shutdown => {
+                self.cached_bases.clear();
                 self.destroy_all()?;
                 self.stopping = true;
                 Ok(json!({"shutdown": true}))
@@ -1144,7 +1216,6 @@ impl<M: Mounter> Supervisor<M> {
             self.record_preflight(request, name, count, ram.as_deref())?;
         }
         let mut ids = Vec::new();
-        let held = self.held();
         let deadline = Instant::now() + self.timeout;
         let result = (|| {
             for _ in 0..count {
@@ -1170,7 +1241,7 @@ impl<M: Mounter> Supervisor<M> {
                     let drawn = dir.file_name().and_then(|name| name.to_str());
                     // Also never an ID a retained record or name holds
                     // (R1c-1 §5.7).
-                    if !drawn.is_some_and(|id| self.requests.is_reserved(id) || held.contains(id)) {
+                    if !drawn.is_some_and(|id| self.requests.is_reserved(id) || self.is_held(id)) {
                         break dir;
                     }
                     // Still empty, and never recorded as an attempt.
@@ -1234,6 +1305,7 @@ impl<M: Mounter> Supervisor<M> {
                     },
                 )?;
             }
+            let mut poll_delay = Duration::from_millis(1);
             loop {
                 self.supervise();
                 if let Some(id) = ids.iter().find(|id| self.attempts[*id].status == "crashed") {
@@ -1257,13 +1329,15 @@ impl<M: Mounter> Supervisor<M> {
                 if ids.iter().all(|id| self.attempts[id].status == "ready") {
                     break;
                 }
-                if Instant::now() >= deadline {
+                let now = Instant::now();
+                if now >= deadline {
                     return Err(ApiError::new(
                         "timeout",
                         "attempt mount readiness timed out",
                     ));
                 }
-                thread::sleep(Duration::from_millis(20));
+                let step = process::next_poll_delay(&mut poll_delay).min(deadline - now);
+                thread::sleep(step);
             }
             if !layered.is_empty() {
                 self.recheck_lowers(&ids, &layered, deadline)?;
@@ -1298,7 +1372,8 @@ impl<M: Mounter> Supervisor<M> {
     /// batch is ready, each reports the layers it took and what it composed is
     /// read again; both must equal `layered`, within the batch deadline. A
     /// step that completes after the deadline is a `timeout` like one that
-    /// does not complete.
+    /// does not complete. SQLite metadata reads for shared lower paths are
+    /// deduplicated across the batch.
     fn recheck_lowers(
         &mut self,
         ids: &[String],
@@ -1313,6 +1388,7 @@ impl<M: Mounter> Supervisor<M> {
                 Ok(())
             }
         };
+        let mut meta_cache: HashMap<PathBuf, BTreeMap<String, String>> = HashMap::new();
         for id in ids {
             in_time()?;
             let left = deadline.saturating_duration_since(Instant::now());
@@ -1336,11 +1412,78 @@ impl<M: Mounter> Supervisor<M> {
                     }
                 })?;
             in_time()?;
-            lowers::recheck(id, layered, &records)?;
+            lowers::recheck_with_cache(id, layered, &records, &mut meta_cache)?;
             in_time()?;
             self.taken_lowers.insert(id.clone(), Some(records));
         }
         Ok(())
+    }
+
+    /// Cached read-only `MountSource` for single-file archive bases (no binds
+    /// or recursion), revalidated by `(dev, ino, len, mtime, ctime)` of both
+    /// the archive and its prepared artifacts before reuse. Captures the source
+    /// stamp before and after opening to avoid TOCTOU caching of a mutated file,
+    /// and bounds the cache to `MAX_CACHED_BASES` entries (LRU eviction).
+    fn open_base_cached(
+        &mut self,
+        base: &Base,
+        indexes: &Path,
+    ) -> Result<Arc<dyn ratarmount_core::MountSource>> {
+        let cacheable = base.options.binds.is_empty() && !base.options.recursive;
+        if cacheable {
+            if let Some(cached) = self.cached_bases.get_mut(&base.name) {
+                if cached.still_valid() {
+                    self.cached_base_tick = self.cached_base_tick.wrapping_add(1);
+                    cached.last_used = self.cached_base_tick;
+                    return Ok(Arc::clone(&cached.bundle.source));
+                }
+            }
+            self.cached_bases.remove(&base.name);
+        }
+        let source_path = PathBuf::from(&base.source);
+        let before_stamp = if cacheable {
+            FileStamp::of_regular_file(&source_path)
+        } else {
+            None
+        };
+        let bundle = open_base(base, indexes)?;
+        let source = Arc::clone(&bundle.source);
+        if let Some(before) = before_stamp {
+            let after = FileStamp::of_regular_file(&source_path);
+            if after.as_ref() == Some(&before) {
+                let artifacts: Option<Vec<(PathBuf, FileStamp)>> = bundle
+                    .prepared_artifacts
+                    .iter()
+                    .map(|p| FileStamp::of_regular_file(p).map(|s| (p.clone(), s)))
+                    .collect();
+                if let Some(artifacts) = artifacts {
+                    if !self.cached_bases.contains_key(&base.name)
+                        && self.cached_bases.len() >= MAX_CACHED_BASES
+                    {
+                        if let Some(evict_key) = self
+                            .cached_bases
+                            .iter()
+                            .min_by_key(|(_, entry)| entry.last_used)
+                            .map(|(k, _)| k.clone())
+                        {
+                            self.cached_bases.remove(&evict_key);
+                        }
+                    }
+                    self.cached_base_tick = self.cached_base_tick.wrapping_add(1);
+                    self.cached_bases.insert(
+                        base.name.clone(),
+                        CachedBase {
+                            source_path,
+                            source_stamp: before,
+                            artifacts,
+                            bundle,
+                            last_used: self.cached_base_tick,
+                        },
+                    );
+                }
+            }
+        }
+        Ok(source)
     }
 
     pub fn destroy(&mut self, id: &str) -> Result<()> {
@@ -1375,15 +1518,96 @@ impl<M: Mounter> Supervisor<M> {
         Ok(())
     }
 
-    pub fn destroy_all(&mut self) -> Result<()> {
-        let ids: Vec<_> = self.attempts.keys().cloned().collect();
+    fn destroy_many(&mut self, ids: &[String], first_error: bool) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        if ids.len() == 1 {
+            return self.destroy(&ids[0]);
+        }
+        let mut attempts = Vec::with_capacity(ids.len());
         let mut error = None;
         for id in ids {
-            if let Err(e) = self.destroy(&id) {
-                error = Some(e);
+            match self
+                .refuse_retained_destroy(id)
+                .and_then(|()| self.attempt(id).cloned())
+            {
+                Ok(attempt) => attempts.push(attempt),
+                Err(err) => {
+                    if first_error {
+                        return Err(err);
+                    }
+                    error = Some(err);
+                }
+            }
+        }
+        let paths: Vec<&Path> = attempts.iter().map(|a| a.path.as_path()).collect();
+        let cleaned = self.mounter.cleanup_many(&paths);
+        // Remove attempt trees concurrently for every attempt whose mount cleanup succeeded.
+        let results: Vec<Mutex<Result<()>>> = cleaned.into_iter().map(Mutex::new).collect();
+        let workers = attempts.len().min(16);
+        let next = AtomicUsize::new(0);
+        thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    if idx >= attempts.len() {
+                        break;
+                    }
+                    if results[idx].lock().unwrap().is_err() {
+                        continue;
+                    }
+                    let attempt = &attempts[idx];
+                    let id = &attempt.id;
+                    let root = attempt.path.parent().expect("attempt root");
+                    let removed = (|| -> Result<()> {
+                        if !attempt.overlay_dir.starts_with(root) {
+                            crate::overlay_pack::remove_tree(&attempt.overlay_dir).map_err(
+                                |e| {
+                                    io_error(
+                                        &format!("destroy of attempt {id}: removing its overlay"),
+                                        &attempt.overlay_dir,
+                                        e,
+                                    )
+                                },
+                            )?;
+                        }
+                        crate::overlay_pack::remove_tree(root).map_err(|e| {
+                            io_error(&format!("destroy of attempt {id}: removing it"), root, e)
+                        })?;
+                        Ok(())
+                    })();
+                    if let Err(err) = removed {
+                        *results[idx].lock().unwrap() = Err(err);
+                    }
+                });
+            }
+        });
+        for (attempt, slot) in attempts.into_iter().zip(results) {
+            match slot.into_inner().unwrap() {
+                Ok(()) => {
+                    self.attempts.remove(&attempt.id);
+                    self.taken_lowers.remove(&attempt.id);
+                    if let Some(state) = self.attempt_state.remove(&attempt.id) {
+                        self.requests.unpin(&requests::Target {
+                            id: attempt.id,
+                            instance: state.instance,
+                        });
+                    }
+                }
+                Err(err) => {
+                    if !first_error || error.is_none() {
+                        error = Some(err);
+                    }
+                }
             }
         }
         error.map_or(Ok(()), Err)
+    }
+
+    pub fn destroy_all(&mut self) -> Result<()> {
+        let ids: Vec<_> = self.attempts.keys().cloned().collect();
+        self.destroy_many(&ids, false)
     }
 }
 
@@ -1594,6 +1818,7 @@ struct Connection {
     stream: UnixStream,
     input: Vec<u8>,
     active: Instant,
+    ready: bool,
 }
 
 /// Answers one request line (§5.2), for `serve` and the tests. A reply sent
@@ -1637,6 +1862,239 @@ fn send(stream: &mut UnixStream, bytes: &[u8]) -> io::Result<()> {
     result
 }
 
+const MAX_CONNECTIONS: usize = 256;
+const MIN_CONNECTIONS: usize = 16;
+const NOFILE_HEADROOM: u64 = 64;
+const ACCEPT_FD_EXHAUSTED_BACKOFF: Duration = Duration::from_millis(20);
+
+fn rlimit_nofile_soft() -> Option<u64> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid out-pointer for `getrlimit(RLIMIT_NOFILE)`.
+    let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
+    if rc != 0 || limit.rlim_cur == libc::RLIM_INFINITY {
+        return None;
+    }
+    #[allow(clippy::useless_conversion)]
+    Some(u64::from(limit.rlim_cur))
+}
+
+/// Cap concurrent client connections against the process `RLIMIT_NOFILE` soft
+/// limit, leaving headroom for the listener, mountinfo watch, lock, and attempt
+/// fds. On standard Linux hosts (`RLIMIT_NOFILE >= 1024`), this retains the
+/// full `MAX_CONNECTIONS` (256) with zero throughput loss.
+fn effective_max_connections(nofile_soft: Option<u64>) -> usize {
+    let Some(soft) = nofile_soft else {
+        return MAX_CONNECTIONS;
+    };
+    let budgeted = soft.saturating_sub(NOFILE_HEADROOM) / 2;
+    let capped = usize::try_from(budgeted).unwrap_or(usize::MAX);
+    capped.clamp(MIN_CONNECTIONS, MAX_CONNECTIONS)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AcceptErrorAction {
+    StopDrain,
+    Retry,
+    BackoffFdExhausted,
+    Fatal,
+}
+
+fn classify_accept_error(err: &io::Error) -> AcceptErrorAction {
+    if matches!(err.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) {
+        return AcceptErrorAction::BackoffFdExhausted;
+    }
+    match err.kind() {
+        io::ErrorKind::WouldBlock => AcceptErrorAction::StopDrain,
+        io::ErrorKind::Interrupted
+        | io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::ConnectionReset => AcceptErrorAction::Retry,
+        _ => AcceptErrorAction::Fatal,
+    }
+}
+
+fn serve_loop<M: Mounter>(
+    listener: &UnixListener,
+    supervisor: &mut Supervisor<M>,
+    max_connections: usize,
+) -> Result<()> {
+    serve_loop_with_accept(listener, supervisor, max_connections, |l| {
+        l.accept().map(|(stream, _)| stream)
+    })
+}
+
+fn serve_loop_with_accept<M: Mounter, F>(
+    listener: &UnixListener,
+    supervisor: &mut Supervisor<M>,
+    max_connections: usize,
+    mut accept_next: F,
+) -> Result<()>
+where
+    F: FnMut(&UnixListener) -> io::Result<UnixStream>,
+{
+    let mut connections: Vec<Connection> = Vec::new();
+    let mut pollfds: Vec<libc::pollfd> = Vec::new();
+    let mut bytes = [0u8; 8192];
+    let mut fd_exhausted_until: Option<Instant> = None;
+    while !supervisor.stopping && !crate::overlay_commit::term_requested() {
+        supervisor.supervise();
+        if fd_exhausted_until.is_some_and(|until| Instant::now() >= until) {
+            fd_exhausted_until = None;
+        }
+        // Drain all pending connections up to max_connections. When at capacity
+        // or backing off from EMFILE/ENFILE, stop calling accept() and omit the
+        // listener from poll() so the kernel listen backlog applies backpressure
+        // without silently dropping sockets or busy-spinning.
+        while connections.len() < max_connections && fd_exhausted_until.is_none() {
+            match accept_next(listener) {
+                Ok(stream) => {
+                    stream.set_nonblocking(true)?;
+                    connections.push(Connection {
+                        stream,
+                        input: Vec::new(),
+                        active: Instant::now(),
+                        ready: true,
+                    });
+                }
+                Err(e) => match classify_accept_error(&e) {
+                    AcceptErrorAction::StopDrain => break,
+                    AcceptErrorAction::Retry => continue,
+                    AcceptErrorAction::BackoffFdExhausted => {
+                        fd_exhausted_until = Some(Instant::now() + ACCEPT_FD_EXHAUSTED_BACKOFF);
+                        break;
+                    }
+                    AcceptErrorAction::Fatal => return Err(e.into()),
+                },
+            }
+        }
+        let before_retain_len = connections.len();
+        let was_at_cap = before_retain_len >= max_connections;
+        connections.retain_mut(|connection| {
+            if supervisor.stopping {
+                return false;
+            }
+            if !connection.ready {
+                return connection.active.elapsed() < Duration::from_secs(30);
+            }
+            connection.ready = false;
+            let mut eof = false;
+            while connection.input.len() <= MAX_REQUEST {
+                match connection.stream.read(&mut bytes) {
+                    Ok(0) => {
+                        eof = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        connection.input.extend_from_slice(&bytes[..n]);
+                        connection.active = Instant::now();
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => return false,
+                }
+            }
+            while let Some(end) = connection.input.iter().position(|c| *c == b'\n') {
+                let response = respond(supervisor, &connection.input[..end]);
+                connection.input.drain(..=end);
+                connection.active = Instant::now();
+                if send(&mut connection.stream, &response).is_err() || supervisor.stopping {
+                    return false;
+                }
+            }
+            if connection.input.len() > MAX_REQUEST {
+                let _ = send(
+                    &mut connection.stream,
+                    &encode(
+                        &Response::from_result(VERSION, Err(invalid("request exceeds 1 MiB"))),
+                        MAX_RESPONSE,
+                    ),
+                );
+                return false;
+            }
+            if eof {
+                return false;
+            }
+            connection.active.elapsed() < Duration::from_secs(30)
+        });
+        if supervisor.stopping || crate::overlay_commit::term_requested() {
+            break;
+        }
+        // If closing a connection freed an fd while backed off on EMFILE/ENFILE,
+        // retry accepting immediately; likewise when freeing a slot from cap.
+        let freed_slot = connections.len() < before_retain_len;
+        if freed_slot && fd_exhausted_until.is_some() {
+            fd_exhausted_until = None;
+            continue;
+        }
+        if was_at_cap && connections.len() < max_connections {
+            continue;
+        }
+        pollfds.clear();
+        let listener_polled = connections.len() < max_connections && fd_exhausted_until.is_none();
+        if listener_polled {
+            pollfds.push(libc::pollfd {
+                fd: listener.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        for connection in &connections {
+            pollfds.push(libc::pollfd {
+                fd: connection.stream.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        let has_starting = supervisor
+            .attempts
+            .values()
+            .any(|attempt| attempt.status == "starting");
+        let has_ready = !has_starting
+            && supervisor
+                .attempts
+                .values()
+                .any(|attempt| attempt.status == "ready");
+        let mut timeout_ms: libc::c_int = if has_starting {
+            10
+        } else if has_ready || !connections.is_empty() {
+            25
+        } else {
+            100
+        };
+        if let Some(until) = fd_exhausted_until {
+            let remaining_ms = until
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .clamp(1, ACCEPT_FD_EXHAUSTED_BACKOFF.as_millis())
+                as libc::c_int;
+            timeout_ms = timeout_ms.min(remaining_ms);
+        }
+        let poll_ptr = if pollfds.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            pollfds.as_mut_ptr()
+        };
+        // SAFETY: pollfds contains only live descriptors borrowed for this call.
+        let rc = unsafe { libc::poll(poll_ptr, pollfds.len() as libc::nfds_t, timeout_ms) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err.into());
+            }
+        } else if rc > 0 {
+            let offset = usize::from(listener_polled);
+            for (i, connection) in connections.iter_mut().enumerate() {
+                if pollfds[offset + i].revents != 0 {
+                    connection.ready = true;
+                }
+            }
+        }
+    }
+    supervisor.destroy_all()
+}
+
 pub fn serve(
     socket: &Path,
     root: &Path,
@@ -1663,58 +2121,11 @@ pub fn serve(
     // `Supervisor::open`'s signature is R1a's; the cap is set after it.
     supervisor.max_retained = max_retained;
     crate::overlay_commit::install_term_signal_flag();
-    let mut connections: Vec<Connection> = Vec::new();
-    while !supervisor.stopping && !crate::overlay_commit::term_requested() {
-        supervisor.supervise();
-        match socket.listener.accept() {
-            Ok((stream, _)) if connections.len() < 32 => {
-                stream.set_nonblocking(true)?;
-                connections.push(Connection {
-                    stream,
-                    input: Vec::new(),
-                    active: Instant::now(),
-                });
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-            Err(e) => return Err(e.into()),
-        }
-        connections.retain_mut(|connection| {
-            if supervisor.stopping {
-                return false;
-            }
-            let mut bytes = [0; 8192];
-            match connection.stream.read(&mut bytes) {
-                Ok(0) if !connection.input.contains(&b'\n') => return false,
-                Ok(0) => {}
-                Ok(n) => {
-                    connection.input.extend_from_slice(&bytes[..n]);
-                    connection.active = Instant::now();
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                Err(_) => return false,
-            }
-            if let Some(end) = connection.input.iter().position(|c| *c == b'\n') {
-                let response = respond(&mut supervisor, &connection.input[..end]);
-                connection.input.drain(..=end);
-                connection.active = Instant::now();
-                return send(&mut connection.stream, &response).is_ok();
-            }
-            if connection.input.len() > MAX_REQUEST {
-                let _ = send(
-                    &mut connection.stream,
-                    &encode(
-                        &Response::from_result(VERSION, Err(invalid("request exceeds 1 MiB"))),
-                        MAX_RESPONSE,
-                    ),
-                );
-                return false;
-            }
-            connection.active.elapsed() < Duration::from_secs(30)
-        });
-        thread::sleep(Duration::from_millis(10));
-    }
-    supervisor.destroy_all()
+    serve_loop(
+        &socket.listener,
+        &mut supervisor,
+        effective_max_connections(rlimit_nofile_soft()),
+    )
 }
 
 /// Regression: create-base must preserve Git URL aliases for the shared factory parser.
@@ -1785,5 +2196,471 @@ mod lock_tests {
             assert!(inherited.borrow().is_some(), "lock hook ran");
             File::open(lock_path).unwrap().try_lock().unwrap();
         }
+    }
+
+    /// Regression: `serve()` silently dropped connections beyond 32 by calling
+    /// `accept()` and immediately dropping the stream, and slept 10 ms per tick.
+    /// The `poll()` loop must serve >32 simultaneous clients, apply kernel
+    /// backlog backpressure at `max_connections` without silently closing
+    /// sockets, and wake up promptly on requests.
+    #[test]
+    fn regression_serve_loop_handles_more_than_32_clients_and_backpressure() {
+        use std::io::{BufRead, BufReader};
+
+        for (max_conns, total_clients) in [(MAX_CONNECTIONS, 48usize), (4usize, 10usize)] {
+            let dir = private_tempdir();
+            let root = dir.path().to_path_buf();
+            let sock = root.join("api.sock");
+            let guard = SocketGuard::bind(&sock).unwrap();
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let server = thread::spawn(move || {
+                let mut supervisor =
+                    Supervisor::open(&root, 8, Duration::from_secs(5), Fake::default()).unwrap();
+                ready_tx.send(()).unwrap();
+                serve_loop(&guard.listener, &mut supervisor, max_conns).unwrap();
+            });
+            ready_rx.recv().unwrap();
+
+            // Open all client streams concurrently before sending requests so
+            // >32 (and >max_conns in the backpressure case) are live at once.
+            let mut streams = Vec::with_capacity(total_clients);
+            for _ in 0..total_clients {
+                let s = UnixStream::connect(&sock).unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                s.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+                streams.push(s);
+            }
+
+            // Send one request on each stream; in the backpressure case (4 cap,
+            // 10 clients), dropping each completed stream frees slots so every
+            // queued client is served cleanly with zero silent drops.
+            for mut stream in streams {
+                stream
+                    .write_all(b"{\"version\":1,\"op\":\"list\",\"base\":null}\n")
+                    .unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                let reply: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(reply["ok"], true, "max_conns={max_conns}: {line}");
+                // Second request on the same persistent connection succeeds too.
+                stream
+                    .write_all(b"{\"version\":1,\"op\":\"list\",\"base\":null}\n")
+                    .unwrap();
+                line.clear();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                let reply: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(reply["ok"], true, "persistent reuse failed: {line}");
+            }
+
+            // Cleanly shut down the serve loop.
+            let mut killer = UnixStream::connect(&sock).unwrap();
+            killer
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            killer
+                .write_all(b"{\"version\":1,\"op\":\"shutdown\"}\n")
+                .unwrap();
+            let mut line = String::new();
+            BufReader::new(&killer).read_line(&mut line).unwrap();
+            let reply: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(reply["ok"], true, "{line}");
+            server.join().unwrap();
+        }
+    }
+
+    /// Regression: `is_held()` and `held_count()` avoid cloning the `BTreeSet`
+    /// of up to 4,096 retained IDs while matching `held()` exactly.
+    #[test]
+    fn regression_retained_is_held_and_held_count_match_held_set() {
+        let dir = private_tempdir();
+        let mut sup =
+            Supervisor::open(dir.path(), 8, Duration::from_secs(5), Fake::default()).unwrap();
+        assert_eq!(sup.held_count(), 0);
+        assert!(!sup.is_held("a1"));
+
+        // Add bare retained IDs and live attempts (one with retain=true, one false).
+        sup.bare_retained.insert("bare-1".into());
+        sup.bare_retained.insert("bare-2".into());
+        for (id, retain) in [("live-keep", true), ("live-plain", false), ("bare-1", true)] {
+            sup.attempts.insert(
+                id.into(),
+                Attempt {
+                    id: id.into(),
+                    base: "b".into(),
+                    path: dir.path().join(id).join("mnt"),
+                    overlay_dir: dir.path().join(id).join("overlay"),
+                    status: "ready".into(),
+                },
+            );
+            sup.attempt_state.insert(
+                id.into(),
+                AttemptState {
+                    instance: "0".repeat(32),
+                    retain,
+                    ..Default::default()
+                },
+            );
+        }
+        let expected = sup.held();
+        assert_eq!(sup.held_count(), expected.len());
+        for probe in ["bare-1", "bare-2", "live-keep", "live-plain", "unknown"] {
+            assert_eq!(
+                sup.is_held(probe),
+                expected.contains(probe),
+                "mismatch for {probe}"
+            );
+        }
+    }
+
+    /// Regression: `open_base_cached` must reuse the cached `MountSource` for an
+    /// unchanged regular-file TAR base, invalidate immediately when the archive
+    /// changes on disk, and enforce `MAX_CACHED_BASES`.
+    #[test]
+    fn regression_open_base_cached_hits_and_invalidates_on_change() {
+        let dir = private_tempdir();
+        let tar_path = dir.path().join("base.tar");
+        let write_tar = |content: &[u8]| {
+            let mut builder = tar::Builder::new(Vec::new());
+            let mut header = tar::Header::new_ustar();
+            header.set_mode(0o644);
+            header.set_size(content.len() as u64);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "file.txt", content)
+                .unwrap();
+            fs::write(&tar_path, builder.into_inner().unwrap()).unwrap();
+        };
+        let prepare_index = |indexes: &Path| {
+            let mut opts = ratarmount_core::OpenOptions {
+                index_folders: vec![indexes.to_path_buf()],
+                write_index: true,
+                read_only_index: false,
+                ..Default::default()
+            };
+            factory::build_mount_source_with_bindings(
+                std::slice::from_ref(&tar_path),
+                &mut opts,
+                false,
+                factory::CompositingOptions::default(),
+                factory::SourceBindings::default(),
+            )
+            .unwrap();
+        };
+        write_tar(b"v1\n");
+
+        let mut sup =
+            Supervisor::open(dir.path(), 8, Duration::from_secs(5), Fake::default()).unwrap();
+        let base = Base {
+            name: "tarbase".into(),
+            source: tar_path.to_str().unwrap().into(),
+            options: BaseOptions::default(),
+        };
+        let indexes = sup.indexes(&base.name);
+        private_dir(&indexes).unwrap();
+        prepare_index(&indexes);
+
+        let first = sup.open_base_cached(&base, &indexes).unwrap();
+        assert_eq!(sup.cached_bases.len(), 1);
+        let second = sup.open_base_cached(&base, &indexes).unwrap();
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "unchanged archive base must hit the cache"
+        );
+
+        // Mutating the archive on disk invalidates the cache immediately
+        // (and the stale prepared index fails closed instead of serving stale cache).
+        write_tar(b"v2-longer-content\n");
+        let err = sup.open_base_cached(&base, &indexes).err().unwrap();
+        assert_eq!(err.code, "base_open_failed", "{}", err.message);
+        assert!(sup.cached_bases.is_empty());
+
+        // Re-preparing the index lets open_base_cached load and cache a fresh source.
+        prepare_index(&indexes);
+        let third = sup.open_base_cached(&base, &indexes).unwrap();
+        assert!(
+            !Arc::ptr_eq(&first, &third),
+            "re-prepared archive base must return a fresh MountSource"
+        );
+
+        // Cache size never exceeds MAX_CACHED_BASES (LRU eviction).
+        let index_file = fs::read_dir(&indexes)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.extension().is_some_and(|e| e == "sqlite"))
+            .unwrap();
+        let index_bytes = fs::read(&index_file).unwrap();
+        let index_name = index_file.file_name().unwrap().to_owned();
+        for i in 0..(MAX_CACHED_BASES + 5) {
+            let b = Base {
+                name: format!("b{i}"),
+                source: tar_path.to_str().unwrap().into(),
+                options: BaseOptions::default(),
+            };
+            let idx = sup.indexes(&b.name);
+            private_dir(&idx).unwrap();
+            fs::write(idx.join(&index_name), &index_bytes).unwrap();
+            sup.open_base_cached(&b, &idx).unwrap();
+            assert!(sup.cached_bases.len() <= MAX_CACHED_BASES);
+        }
+        assert_eq!(sup.cached_bases.len(), MAX_CACHED_BASES);
+    }
+
+    /// Regression: in `destroy_all()`, a pre-check failure on one attempt ID
+    /// must not abort cleanup of all remaining attempts (leaking mounts at shutdown).
+    #[test]
+    fn regression_destroy_all_cleans_remaining_attempts_after_precheck_error() {
+        let dir = private_tempdir();
+        let mut sup =
+            Supervisor::open(dir.path(), 8, Duration::from_secs(5), Fake::default()).unwrap();
+        // Create two normal attempts on disk and one whose ID is also in `retained`
+        // (triggering `refuse_retained_destroy` during pre-check).
+        let mut created = Vec::new();
+        for id in ["attempt-a", "attempt-b", "attempt-c"] {
+            let root = sup.root.join("attempts").join(id);
+            let mnt = root.join("mnt");
+            let overlay = root.join("overlay");
+            private_dir(&root).unwrap();
+            private_dir(&mnt).unwrap();
+            private_dir(&overlay).unwrap();
+            let attempt = Attempt {
+                id: id.into(),
+                base: "task".into(),
+                path: mnt,
+                overlay_dir: overlay,
+                status: "ready".into(),
+            };
+            sup.attempts.insert(id.into(), attempt.clone());
+            sup.attempt_state.insert(
+                id.into(),
+                AttemptState {
+                    instance: "0".repeat(32),
+                    ..Default::default()
+                },
+            );
+            created.push(attempt);
+        }
+        // Mark "attempt-a" as retained so its pre-check fails with "retained".
+        sup.retained.insert(
+            "attempt-a".into(),
+            super::super::retained::RetainedEntry {
+                attempt: created[0].clone(),
+                instance: "0".repeat(32),
+                report: json!({}),
+                records: None,
+                acknowledged: true,
+            },
+        );
+        let err = sup.destroy_all().unwrap_err();
+        assert_eq!(err.code, "retained");
+        // Despite attempt-a failing pre-check, attempt-b and attempt-c were cleaned up!
+        assert!(sup.attempts.contains_key("attempt-a"));
+        assert!(!sup.attempts.contains_key("attempt-b"));
+        assert!(!sup.attempts.contains_key("attempt-c"));
+        assert!(!sup.root.join("attempts/attempt-b").exists());
+        assert!(!sup.root.join("attempts/attempt-c").exists());
+    }
+
+    /// Regression: `MAX_CONNECTIONS` (256) must clamp safely against low
+    /// `RLIMIT_NOFILE` budgets while staying at full 256 on normal Linux limits
+    /// (`>= 1024`) and unlimited/unknown limits.
+    #[test]
+    fn regression_daemon_max_connections_clamps_to_rlimit_nofile() {
+        assert_eq!(effective_max_connections(Some(0)), MIN_CONNECTIONS);
+        assert_eq!(effective_max_connections(Some(64)), MIN_CONNECTIONS);
+        assert_eq!(effective_max_connections(Some(128)), 32);
+        assert_eq!(effective_max_connections(Some(256)), 96);
+        assert_eq!(effective_max_connections(Some(576)), MAX_CONNECTIONS);
+        assert_eq!(effective_max_connections(Some(1024)), MAX_CONNECTIONS);
+        assert_eq!(effective_max_connections(Some(1_048_576)), MAX_CONNECTIONS);
+        assert_eq!(effective_max_connections(Some(u64::MAX)), MAX_CONNECTIONS);
+        assert_eq!(effective_max_connections(None), MAX_CONNECTIONS);
+        // Live process RLIMIT_NOFILE query must yield a valid bounded cap.
+        let live = effective_max_connections(rlimit_nofile_soft());
+        assert!((MIN_CONNECTIONS..=MAX_CONNECTIONS).contains(&live));
+    }
+
+    /// Regression: `EMFILE`/`ENFILE` from `accept()` must neither crash the
+    /// daemon nor busy-spin; `serve_loop` must back off cleanly and recover
+    /// once descriptors become available.
+    #[test]
+    fn regression_daemon_accept_emfile_backoff_does_not_spin_or_crash() {
+        use std::io::{BufRead, BufReader};
+
+        assert_eq!(
+            classify_accept_error(&io::Error::from_raw_os_error(libc::EMFILE)),
+            AcceptErrorAction::BackoffFdExhausted
+        );
+        assert_eq!(
+            classify_accept_error(&io::Error::from_raw_os_error(libc::ENFILE)),
+            AcceptErrorAction::BackoffFdExhausted
+        );
+        assert_eq!(
+            classify_accept_error(&io::Error::from(io::ErrorKind::WouldBlock)),
+            AcceptErrorAction::StopDrain
+        );
+        for kind in [
+            io::ErrorKind::Interrupted,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::ConnectionReset,
+        ] {
+            assert_eq!(
+                classify_accept_error(&io::Error::from(kind)),
+                AcceptErrorAction::Retry
+            );
+        }
+        assert_eq!(
+            classify_accept_error(&io::Error::from_raw_os_error(libc::EINVAL)),
+            AcceptErrorAction::Fatal
+        );
+
+        let dir = private_tempdir();
+        let root = dir.path().to_path_buf();
+        let sock = root.join("api.sock");
+        let guard = SocketGuard::bind(&sock).unwrap();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (timestamps_tx, timestamps_rx) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let mut supervisor =
+                Supervisor::open(&root, 8, Duration::from_secs(5), Fake::default()).unwrap();
+            let mut injected_failures = 0usize;
+            let mut emfile_times: Vec<Instant> = Vec::new();
+            ready_tx.send(()).unwrap();
+            let result =
+                serve_loop_with_accept(&guard.listener, &mut supervisor, MAX_CONNECTIONS, |l| {
+                    if injected_failures < 2 {
+                        injected_failures += 1;
+                        emfile_times.push(Instant::now());
+                        return Err(io::Error::from_raw_os_error(if injected_failures == 1 {
+                            libc::EMFILE
+                        } else {
+                            libc::ENFILE
+                        }));
+                    }
+                    l.accept().map(|(stream, _)| stream)
+                });
+            timestamps_tx.send(emfile_times).unwrap();
+            result.unwrap();
+        });
+        ready_rx.recv().unwrap();
+
+        let mut client = UnixStream::connect(&sock).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client
+            .write_all(b"{\"version\":1,\"op\":\"list\",\"base\":null}\n")
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(&client).read_line(&mut line).unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(
+            reply["ok"], true,
+            "daemon must recover after EMFILE: {line}"
+        );
+
+        client
+            .write_all(b"{\"version\":1,\"op\":\"shutdown\"}\n")
+            .unwrap();
+        line.clear();
+        BufReader::new(&client).read_line(&mut line).unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["ok"], true, "{line}");
+
+        server.join().unwrap();
+        let emfile_times = timestamps_rx.recv().unwrap();
+        assert_eq!(emfile_times.len(), 2);
+        let gap = emfile_times[1].saturating_duration_since(emfile_times[0]);
+        assert!(
+            gap >= Duration::from_millis(15),
+            "EMFILE/ENFILE retry must back off instead of busy-spinning (gap={gap:?})"
+        );
+    }
+
+    /// Regression: a client that writes a partial JSON request line without a
+    /// trailing newline and immediately closes the socket (EOF) must NOT cause
+    /// the daemon to execute the partial command, must leave state unchanged,
+    /// and must not disrupt subsequent requests (proving pre-send broken-pipe
+    /// reconnect in the Python client cannot duplicate mutations).
+    #[test]
+    fn regression_daemon_ignores_half_written_request_on_eof() {
+        use std::io::{BufRead, BufReader};
+
+        let dir = private_tempdir();
+        let root = dir.path().to_path_buf();
+        let base_dir = root.join("base-src");
+        private_dir(&base_dir).unwrap();
+        fs::write(base_dir.join("hello.txt"), b"hi\n").unwrap();
+        let sock = root.join("api.sock");
+        let guard = SocketGuard::bind(&sock).unwrap();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let base_source = base_dir.to_str().unwrap().to_owned();
+        let server = thread::spawn(move || {
+            let mut supervisor =
+                Supervisor::open(&root, 8, Duration::from_secs(5), Fake::default()).unwrap();
+            supervisor
+                .handle(Operation::CreateBase {
+                    name: "task".into(),
+                    source: base_source,
+                    options: BaseOptions::default(),
+                })
+                .unwrap();
+            ready_tx.send(()).unwrap();
+            serve_loop(&guard.listener, &mut supervisor, MAX_CONNECTIONS).unwrap();
+        });
+        ready_rx.recv().unwrap();
+
+        // 1. Truncated JSON without '\n', then immediate EOF.
+        {
+            let mut partial = UnixStream::connect(&sock).unwrap();
+            partial
+                .write_all(b"{\"version\":1,\"op\":\"new\",\"base\":\"task\",\"count\":1")
+                .unwrap();
+        }
+        // 2. Complete JSON object still missing the '\n' line terminator, then immediate EOF.
+        let full_new_body =
+            b"{\"version\":1,\"op\":\"new\",\"base\":\"task\",\"count\":1,\"overlay\":\"disk\",\"quota\":null,\"readonly_globs\":[]}";
+        {
+            let mut unterminated = UnixStream::connect(&sock).unwrap();
+            unterminated.write_all(full_new_body).unwrap();
+        }
+
+        // Subsequent client sees zero attempts created and can still run full requests cleanly.
+        let mut client = UnixStream::connect(&sock).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = BufReader::new(client.try_clone().unwrap());
+
+        client
+            .write_all(b"{\"version\":1,\"op\":\"list\",\"base\":null}\n")
+            .unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["ok"], true, "{line}");
+        assert_eq!(
+            reply["result"],
+            json!([]),
+            "unterminated requests must never execute: {line}"
+        );
+
+        // Sending the exact same payload WITH its trailing '\n' succeeds normally.
+        client.write_all(full_new_body).unwrap();
+        client.write_all(b"\n").unwrap();
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["ok"], true, "{line}");
+        assert_eq!(reply["result"].as_array().unwrap().len(), 1);
+
+        client
+            .write_all(b"{\"version\":1,\"op\":\"shutdown\"}\n")
+            .unwrap();
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["ok"], true, "{line}");
+
+        server.join().unwrap();
     }
 }
