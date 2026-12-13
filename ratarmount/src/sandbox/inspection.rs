@@ -277,12 +277,28 @@ fn request<T: serde::de::DeserializeOwned>(
             .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "inspection timed out"))
     };
     let mut stream = connect(&socket_path(attempt), &left)?;
-    stream.set_write_timeout(Some(left()?))?;
+    let initial = left()?;
+    // Set both timeouts before writing the command: on macOS (XNU), calling
+    // setsockopt(SO_RCVTIMEO) after the server has already replied and closed
+    // its end of the Unix socket returns EINVAL (os error 22).
+    stream.set_read_timeout(Some(initial))?;
+    stream.set_write_timeout(Some(initial))?;
     stream.write_all(command)?;
     let mut reply = Vec::new();
     let mut chunk = [0u8; 8192];
+    let mut first_read = true;
     let end = loop {
-        stream.set_read_timeout(Some(left()?))?;
+        let remaining = left()?;
+        if !first_read {
+            // Refresh the timeout for multi-chunk replies, but tolerate macOS
+            // EINVAL if the peer already closed after sending the final bytes.
+            match stream.set_read_timeout(Some(remaining)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::InvalidInput => {}
+                Err(e) => return Err(e),
+            }
+        }
+        first_read = false;
         let n = match stream.read(&mut chunk) {
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -418,5 +434,54 @@ mod accepted_socket_tests {
             drop_start.elapsed()
         );
         assert!(!sock.exists());
+    }
+
+    /// Regression: on macOS (XNU), calling `set_read_timeout` (`SO_RCVTIMEO`)
+    /// after `write_all` races with a fast server that replies and closes its
+    /// Unix socket before the client enters the read loop, returning `EINVAL`.
+    /// Setting the initial read timeout before `write_all` and tolerating
+    /// `InvalidInput` on subsequent multi-chunk refreshes keeps both fast
+    /// single-chunk and multi-chunk peer-closed replies reliable.
+    #[test]
+    fn regression_inspection_fast_reply_close_does_not_fail_read_timeout() {
+        let dir = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let attempt = Attempt {
+            id: "attempt-fast".into(),
+            base: "task".into(),
+            path: dir.path().join("mnt"),
+            overlay_dir: dir.path().join("overlay"),
+            status: "ready".into(),
+        };
+        let sock = socket_path(&attempt);
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = thread::spawn(move || {
+            // 20 fast single-chunk replies with immediate peer close.
+            for _ in 0..20 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 64];
+                let n = stream.read(&mut buf).unwrap();
+                assert_eq!(&buf[..n], b"lower_layers\n");
+                stream.write_all(b"[]\n").unwrap();
+                drop(stream);
+            }
+            // 1 multi-chunk reply followed by immediate peer close.
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 64];
+            let n = stream.read(&mut buf).unwrap();
+            assert_eq!(&buf[..n], b"lower_layers\n");
+            stream.write_all(b"[").unwrap();
+            thread::sleep(Duration::from_millis(5));
+            stream.write_all(b"]\n").unwrap();
+            drop(stream);
+        });
+
+        for _ in 0..21 {
+            let layers = lower_layers(&attempt, Duration::from_secs(2)).unwrap();
+            assert!(layers.is_empty());
+        }
+        server.join().unwrap();
     }
 }
