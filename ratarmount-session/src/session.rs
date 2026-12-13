@@ -16,7 +16,7 @@ use ratarmount_index::{
 };
 use secrecy::ExposeSecret;
 
-use crate::factory::{self, CompositingOptions, MountBundle};
+use crate::factory::{self, CompositingOptions, LocalExtentKind, MountBundle};
 use crate::resolve::resolve_index;
 use crate::types::{
     DirCursor, DirEnt, DirPage, IndexPolicy, MemberExtent, OffsetCursor, OffsetPage, OpenRequest,
@@ -349,52 +349,121 @@ impl Session {
             .map(|fi| dirent_from_file_info(path, &fi)))
     }
 
-    /// Return the actual data-byte extent of a local, top-level plain TAR file.
+    /// Look up raw [`FileInfo`] once so callers can pass it directly to
+    /// [`Self::open_range_from_info`], [`Self::read_range_from_info`], or
+    /// [`Self::read_into_from_info`] without a second index lookup.
+    pub fn lookup_file_info(&self, path: &str) -> Result<Option<FileInfo>, Error> {
+        let path = query_normpath(path);
+        Ok(self.mount_source().lookup(&path, 0))
+    }
+
+    /// Return the actual data-byte extent of a local, top-level contiguous
+    /// member (plain TAR, `.safetensors`/`.gguf` tensor payload, local folder
+    /// file, or plain local single file).
     ///
     /// Compressed/remote/split archives, recursive sessions, sparse/generated
     /// members, directories and links return `None`. Missing members return
     /// [`Error::NotFound`], as in [`Self::read_range`]. The caller must keep the
-    /// backing archive unchanged for the lifetime of any mapping or read.
+    /// backing file unchanged for the lifetime of any mapping or read.
     pub fn member_extent(&self, path: &str) -> Result<Option<MemberExtent>, Error> {
         let path = query_normpath(path);
         let fi = self
             .mount_source()
             .lookup(&path, 0)
             .ok_or(Error::NotFound)?;
-        let file = match &self.source {
-            OpenedSource::Bundle(b) => b.plain_tar_file.as_ref(),
+        let backing = match &self.source {
+            OpenedSource::Bundle(b) => b.local_extent.as_ref(),
             OpenedSource::Local(_) => None,
         };
-        let Some(file) = file else {
+        let Some(backing) = backing else {
             return Ok(None);
         };
         if fi.mode & ratarmount_core::S_IFMT != ratarmount_core::S_IFREG || !fi.linkname.is_empty()
         {
             return Ok(None);
         }
-        let Some(ud) = fi.userdata.iter().find_map(|data| match data {
-            UserData::Tar(ud) => Some(ud),
-            UserData::Other(_) | UserData::SymlinkTarget(_) => None,
-        }) else {
-            return Ok(None);
-        };
-        if ud.issparse || ud.isgenerated || ud.recursiondepth != 0 || ud.offsetheader.is_none() {
-            return Ok(None);
+        match backing.kind {
+            LocalExtentKind::IndexedFile => {
+                let Some(ud) = fi.userdata.iter().find_map(|data| match data {
+                    UserData::Tar(ud) => Some(ud),
+                    UserData::Other(_) | UserData::SymlinkTarget(_) => None,
+                }) else {
+                    return Ok(None);
+                };
+                if ud.issparse
+                    || ud.isgenerated
+                    || ud.recursiondepth != 0
+                    || ud.offsetheader.is_none()
+                {
+                    return Ok(None);
+                }
+                let metadata =
+                    std::fs::metadata(&backing.path).map_err(crate::read::map_member_io)?;
+                if !metadata.is_file()
+                    || ud
+                        .offset
+                        .checked_add(fi.size)
+                        .is_none_or(|end| end > metadata.len())
+                {
+                    return Ok(None);
+                }
+                Ok(Some(MemberExtent {
+                    file: backing.path.clone(),
+                    offset: ud.offset,
+                    len: fi.size,
+                }))
+            }
+            LocalExtentKind::SingleFile => {
+                let metadata =
+                    std::fs::metadata(&backing.path).map_err(crate::read::map_member_io)?;
+                if !metadata.is_file() || fi.size > metadata.len() {
+                    return Ok(None);
+                }
+                Ok(Some(MemberExtent {
+                    file: backing.path.clone(),
+                    offset: 0,
+                    len: fi.size,
+                }))
+            }
+            LocalExtentKind::Folder => {
+                let Some(vpath) = fi.userdata.iter().rev().find_map(|data| match data {
+                    UserData::Other(s) if s.starts_with('/') => Some(s.as_str()),
+                    _ => None,
+                }) else {
+                    return Ok(None);
+                };
+                let candidate = backing.path.join(vpath.trim_start_matches('/'));
+                let sym_meta = match std::fs::symlink_metadata(&candidate) {
+                    Ok(m) => m,
+                    Err(_) => return Ok(None),
+                };
+                if !sym_meta.is_file() {
+                    return Ok(None);
+                }
+                let canon = match std::fs::canonicalize(&candidate) {
+                    Ok(c) if c.starts_with(&backing.path) => c,
+                    _ => return Ok(None),
+                };
+                // Confirm the MountSource itself agrees this is a contiguous backing extent.
+                let Some(ext) = self.mount_source().backing_extent(&fi) else {
+                    return Ok(None);
+                };
+                let metadata = std::fs::metadata(&canon).map_err(crate::read::map_member_io)?;
+                if !metadata.is_file()
+                    || ext
+                        .offset
+                        .checked_add(ext.len)
+                        .is_none_or(|end| end > metadata.len())
+                {
+                    return Ok(None);
+                }
+                Ok(Some(MemberExtent {
+                    file: canon,
+                    offset: ext.offset,
+                    len: ext.len,
+                }))
+            }
         }
-        let metadata = std::fs::metadata(file).map_err(crate::read::map_member_io)?;
-        if !metadata.is_file()
-            || ud
-                .offset
-                .checked_add(fi.size)
-                .is_none_or(|end| end > metadata.len())
-        {
-            return Ok(None);
-        }
-        Ok(Some(MemberExtent {
-            file: file.clone(),
-            offset: ud.offset,
-            len: fi.size,
-        }))
     }
 
     /// Page newest-wins regular payload files by `(offsetheader, fullpath)`.
@@ -603,8 +672,8 @@ fn check_recreate_never(archive: &Path, loc: &CatalogLoc) -> Result<(), Error> {
             if !p.exists() {
                 return Err(Error::NotFound);
             }
-            let cat =
-                SqliteIndex::open_prepared(p).map_err(|e| Error::CorruptIndex(e.to_string()))?;
+            let cat = SqliteIndex::open_catalog_prepared(p)
+                .map_err(|e| Error::CorruptIndex(e.to_string()))?;
             match cat.check_tarstats_matches_archive(archive) {
                 Ok(()) => Ok(()),
                 Err(IndexError::Mismatch(msg)) => Err(Error::CorruptIndex(msg)),

@@ -126,9 +126,9 @@ def test_regression_mmap_unaligned_member_is_zero_copy_and_survives_close(sample
         assert isinstance(view.obj, mmap.mmap)
         assert view.readonly
         assert view == archive.read(name) == data
-        # Access the actual exporter: this is a slice of mmap, not bytes copied into a view.
+        # Access the actual exporter: this is a slice of the whole-file mmap, not a copy.
         with tarfile.open(path) as tar:
-            offset = tar.getmember(name).offset_data % mmap.ALLOCATIONGRANULARITY
+            offset = tar.getmember(name).offset_data
         assert view.obj[offset:offset + len(data)] == data
         with pytest.raises(TypeError):
             view[0:0] = b""
@@ -141,6 +141,115 @@ def test_regression_mmap_unaligned_member_is_zero_copy_and_survives_close(sample
     backing = held.obj
     held.release()
     backing.close()
+
+
+def test_regression_mmap_caches_single_backing_mapping_and_closes_on_archive_close(sample):
+    path, payloads = sample
+    archive = ratar.open(path)
+    v1 = archive.mmap("a/first.txt")
+    v2 = archive.mmap("a/second.txt")
+    v3 = archive.mmap("z-last-name.bin")
+    assert v1.obj is v2.obj is v3.obj
+    backing = v1.obj
+    assert bytes(v1) == payloads["a/first.txt"]
+    assert bytes(v2) == payloads["a/second.txt"]
+    assert bytes(v3[:64]) == payloads["z-last-name.bin"][:64]
+    v1.release()
+    v2.release()
+    v3.release()
+    assert not backing.closed
+    archive.close()
+    assert backing.closed
+
+
+def test_regression_read_into_bytearray_memoryview_and_recreate_never(sample):
+    path, payloads = sample
+    # Build sidecar index once.
+    with ratar.open(path, index="sidecar") as builder:
+        assert builder.read("a/first.txt") == payloads["a/first.txt"]
+    # Reopen lock-free with recreate="never" and read_only=True.
+    for opts in ({"index": "sidecar", "recreate": "never"}, {"read_only": True}):
+        with ratar.open(path, **opts) as archive:
+            buf = bytearray(32)
+            n = archive.read_into("/z-last-name.bin", buf, offset=100)
+            assert n == 32
+            assert buf == payloads["z-last-name.bin"][100:132]
+            big = bytearray(64)
+            mv = memoryview(big)[8:40]
+            n2 = archive.read_into("/a/first.txt", mv)
+            assert n2 == len(payloads["a/first.txt"])
+            assert bytes(mv[:n2]) == payloads["a/first.txt"]
+            mv.release()
+            with pytest.raises(TypeError):
+                archive.read_into("/a/first.txt", b"immutable")
+            with pytest.raises(ValueError):
+                archive.read_into("/a/first.txt", buf, offset=-1)
+    with pytest.raises(ValueError):
+        ratar.open(path, read_only=True, recreate="always")
+    with pytest.raises(ValueError):
+        ratar.open(path, recreate="bogus")
+
+
+def test_regression_mmap_folder_single_file_lru_eviction_and_bounds(tmp_path):
+    # 1. FolderMountSource: LRU cap prevents unbounded VMA growth across >64 files.
+    folder = tmp_path / "dir"
+    folder.mkdir()
+    for i in range(72):
+        (folder / f"f{i:03d}.bin").write_bytes(f"payload-{i:03d}".encode())
+    with ratar.open(folder) as archive:
+        first_backing = None
+        for i in range(72):
+            view = archive.mmap(f"/f{i:03d}.bin")
+            assert bytes(view) == f"payload-{i:03d}".encode()
+            if i == 0:
+                first_backing = view.obj
+            view.release()
+        assert len(archive._mmaps) <= archive._mmap_cache_max
+        assert first_backing is not None and first_backing.closed
+
+    # 2. Plain single file mmap works zero-copy.
+    single = tmp_path / "single.bin"
+    single.write_bytes(b"single-mmap-bytes")
+    with ratar.open(single) as archive:
+        view = archive.mmap("/single.bin")
+        assert bytes(view) == b"single-mmap-bytes"
+        view.release()
+
+    # 3. Bounds check refuses silent truncation when cached mmap is shorter than extent.
+    with ratar.open(single) as archive:
+        archive._native = type("_Proxy", (), {
+            "closed": False,
+            "close": archive._native.close,
+            "extent": lambda self, p: (single, 0, len(b"single-mmap-bytes") + 100),
+        })()
+        with pytest.raises(ratar.NotMappable, match=r"shorter"):
+            archive.mmap("/single.bin")
+
+    # 4. Concurrent mmap() vs close() must leave zero leaked mappings in _mmaps.
+    for _ in range(10):
+        archive = ratar.open(single)
+        barrier = threading.Barrier(2)
+
+        def mapper():
+            barrier.wait()
+            try:
+                v = archive.mmap("/single.bin")
+                v.release()
+            except ValueError:
+                pass
+
+        def closer():
+            barrier.wait()
+            archive.close()
+
+        t1 = threading.Thread(target=mapper)
+        t2 = threading.Thread(target=closer)
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+        assert archive.closed
+        assert len(archive._mmaps) == 0
 
 
 def test_regression_compressed_member_mmap_does_not_copy(sample, tmp_path):

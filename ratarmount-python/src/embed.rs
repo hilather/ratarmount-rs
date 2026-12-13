@@ -2,18 +2,99 @@
 
 use std::io::Read;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use pyo3::exceptions::{PyException, PyImportError, PyIsADirectoryError, PyKeyError, PyValueError};
+use pyo3::exceptions::{
+    PyException, PyImportError, PyIsADirectoryError, PyKeyError, PyTypeError, PyValueError,
+};
+use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyBytes, PyDict, PyType};
+use pyo3::types::{PyBytes, PyDict, PyMemoryView, PySlice, PyType};
 use ratarmount_index::checked_open::{self, InstallStatus, Witness};
 use ratarmount_session::{
-    DirCursor, DirEnt, Error, ExtractRequest, IndexPolicy, OffsetCursor, OpenRequest, Overwrite,
-    ParallelizationSpec, ReadRequest, Recreate, Session,
+    is_dir_mode, DirCursor, DirEnt, Error, ExtractRequest, IndexPolicy, OffsetCursor, OpenRequest,
+    Overwrite, ParallelizationSpec, RangeReader, Recreate, Session,
 };
 use secrecy::SecretString;
+
+/// CPython `PyBUF_READ` flag for `PyMemoryView_FromMemory` (stable across Python 3.x).
+const PY_BUF_READ: std::ffi::c_int = 0x100;
+
+/// Cap upfront buffer pre-allocation on a single `read()` (16 MiB).
+const READ_PREALLOC_CAP: usize = 16 * 1024 * 1024;
+
+/// Bounded Rust-side streaming chunk size for `read_into` / `MemberHandle::readinto` (512 KiB).
+const READ_INTO_CHUNK: usize = 512 * 1024;
+
+/// Ensures a Python `memoryview` export is released even on early return.
+struct ViewGuard<'py>(Bound<'py, PyAny>);
+
+impl Drop for ViewGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.call_method0("release");
+    }
+}
+
+/// Validated 1D writable byte view over any C-contiguous Python buffer object.
+struct WritableByteView<'py> {
+    _parent: ViewGuard<'py>,
+    byte_view: ViewGuard<'py>,
+    len: usize,
+}
+
+impl<'py> WritableByteView<'py> {
+    fn new(buf: &Bound<'py, PyAny>) -> PyResult<Self> {
+        let parent = ViewGuard(PyMemoryView::from(buf)?.into_any());
+        if parent.0.getattr("readonly")?.extract::<bool>()? {
+            return Err(PyTypeError::new_err(
+                "read_into() requires a writable buffer",
+            ));
+        }
+        if !parent.0.getattr("c_contiguous")?.extract::<bool>()? {
+            return Err(PyValueError::new_err(
+                "read_into() requires a C-contiguous buffer",
+            ));
+        }
+        let byte_view = ViewGuard(parent.0.call_method1("cast", ("B",))?);
+        let len = byte_view.0.len()?;
+        Ok(Self {
+            _parent: parent,
+            byte_view,
+            len,
+        })
+    }
+
+    /// Copy `src` into `self[offset..offset + src.len()]` while holding the GIL,
+    /// without allocating an intermediate `PyBytes`.
+    fn copy_from_slice(&self, py: Python<'py>, offset: usize, src: &[u8]) -> PyResult<()> {
+        let n = src.len();
+        if n == 0 {
+            return Ok(());
+        }
+        // SAFETY: `src` stays alive and unmodified while `src_view` is live,
+        // `PY_BUF_READ` marks it read-only, and `src_view` is explicitly released
+        // before returning.
+        let src_ptr = unsafe {
+            ffi::PyMemoryView_FromMemory(
+                src.as_ptr().cast_mut().cast(),
+                n as ffi::Py_ssize_t,
+                PY_BUF_READ,
+            )
+        };
+        let src_view = if src_ptr.is_null() {
+            return Err(PyErr::fetch(py));
+        } else {
+            // SAFETY: non-null new reference returned by `PyMemoryView_FromMemory`.
+            ViewGuard(unsafe { Bound::from_owned_ptr(py, src_ptr) })
+        };
+        let slice = PySlice::new(py, offset as isize, (offset + n) as isize, 1);
+        let res = self.byte_view.0.set_item(slice, &src_view.0);
+        drop(src_view);
+        res
+    }
+}
 
 pyo3::create_exception!(
     ratarmount_rs,
@@ -76,14 +157,38 @@ fn to_py(err: Error) -> PyErr {
     }
 }
 
+fn parse_recreate(recreate: Option<&str>, read_only: bool) -> PyResult<Recreate> {
+    let parsed = match recreate {
+        None | Some("if_invalid") => Recreate::IfInvalid,
+        Some("never") => Recreate::Never,
+        Some("always") => Recreate::Always,
+        Some(_) => {
+            return Err(PyValueError::new_err(
+                "recreate must be 'if_invalid', 'never', or 'always'",
+            ));
+        }
+    };
+    if read_only {
+        if matches!(parsed, Recreate::Always) {
+            return Err(PyValueError::new_err(
+                "read_only=True conflicts with recreate='always'",
+            ));
+        }
+        return Ok(Recreate::Never);
+    }
+    Ok(parsed)
+}
+
 fn open_request(
     path: &str,
     password: Option<String>,
     index: Option<String>,
     recursive: bool,
     parallelization: u32,
+    recreate: Recreate,
 ) -> OpenRequest {
     let (policy, explicit_index) = match index.as_deref() {
+        None if matches!(recreate, Recreate::Never) => (IndexPolicy::Sibling, None),
         None | Some("temp") => (IndexPolicy::Temp, None),
         Some("sidecar") => (IndexPolicy::Sibling, None),
         Some(path) => (IndexPolicy::Explicit, Some(PathBuf::from(path))),
@@ -97,7 +202,7 @@ fn open_request(
         recursive,
         recursion_depth: None,
         parallelization: ParallelizationSpec::new(parallelization),
-        recreate: Recreate::IfInvalid,
+        recreate,
     }
 }
 
@@ -133,6 +238,7 @@ impl From<DirEnt> for Entry {
 struct Archive {
     // Only lifecycle changes are locked. I/O retains its own Session reference.
     session: Mutex<Option<Arc<Session>>>,
+    closed_flag: Arc<AtomicBool>,
 }
 
 impl Archive {
@@ -147,12 +253,295 @@ impl Archive {
 
 impl Drop for Archive {
     fn drop(&mut self) {
+        self.closed_flag.store(true, Ordering::Release);
         let session = self
             .session
             .get_mut()
             .unwrap_or_else(|e| e.into_inner())
             .take();
         Python::try_attach(move |py| py.detach(move || drop(session)));
+    }
+}
+
+struct MemberState {
+    /// Retains the parent `Session` while this handle is open so concurrent
+    /// `Archive::close()` cannot drop backing resources mid-read.
+    _session: Option<Arc<Session>>,
+    reader: Option<RangeReader>,
+    /// Logical stream position (may exceed `size` after seek past EOF).
+    pos: u64,
+    /// Known underlying reader offset, or `None` after an I/O error so the next
+    /// read always re-seeks cleanly.
+    reader_pos: Option<u64>,
+    size: u64,
+}
+
+/// Persistent seekable native member reader backing Python's `_MemberFile`.
+///
+/// Keeps the underlying `ArchiveRead` (such as `ZstdFrameReader`) open across
+/// sequential `read()` / `readinto()` calls instead of reopening per chunk.
+#[pyclass(frozen, module = "ratarmount_rs._native")]
+struct MemberHandle {
+    state: Mutex<MemberState>,
+    handle_closed: AtomicBool,
+    archive_closed: Arc<AtomicBool>,
+    size: u64,
+}
+
+impl MemberHandle {
+    fn check_closed_fast(&self) -> PyResult<()> {
+        if self.handle_closed.load(Ordering::Acquire) {
+            return Err(PyValueError::new_err("I/O operation on closed file"));
+        }
+        if self.archive_closed.load(Ordering::Acquire) {
+            return Err(PyValueError::new_err("archive is closed"));
+        }
+        Ok(())
+    }
+
+    fn check_open(&self, state: &MemberState) -> PyResult<()> {
+        if self.handle_closed.load(Ordering::Acquire) || state.reader.is_none() {
+            return Err(PyValueError::new_err("I/O operation on closed file"));
+        }
+        if self.archive_closed.load(Ordering::Acquire) {
+            return Err(PyValueError::new_err("archive is closed"));
+        }
+        Ok(())
+    }
+
+    /// Position `state.reader` at `state.pos` if needed, resetting `reader_pos`
+    /// to `None` on any error.
+    fn ensure_positioned(state: &mut MemberState, need_cap: u64) -> PyResult<()> {
+        let available = state.size.saturating_sub(state.pos);
+        let reader = state
+            .reader
+            .as_mut()
+            .ok_or_else(|| PyValueError::new_err("I/O operation on closed file"))?;
+        if state.reader_pos != Some(state.pos) || reader.remaining() < need_cap {
+            if let Err(e) = reader.seek_member(state.pos, available) {
+                state.reader_pos = None;
+                return Err(RatarmountError::new_err(e.to_string()));
+            }
+            state.reader_pos = Some(state.pos);
+        }
+        Ok(())
+    }
+
+    fn read_chunk_locked(&self, state: &mut MemberState, dst: &mut [u8]) -> PyResult<usize> {
+        self.check_open(state)?;
+        if dst.is_empty() || state.pos >= state.size {
+            return Ok(0);
+        }
+        let available = state.size - state.pos;
+        let to_read = usize::try_from(available)
+            .unwrap_or(usize::MAX)
+            .min(dst.len());
+        if to_read == 0 {
+            return Ok(0);
+        }
+        Self::ensure_positioned(state, to_read as u64)?;
+        let reader = state
+            .reader
+            .as_mut()
+            .ok_or_else(|| PyValueError::new_err("I/O operation on closed file"))?;
+        let mut filled = 0usize;
+        while filled < to_read {
+            match reader.read(&mut dst[filled..to_read]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) => {
+                    // Underlying stream position is unknown after an error; force
+                    // a re-seek on the next read without advancing `state.pos`.
+                    state.reader_pos = None;
+                    return Err(RatarmountError::new_err(e.to_string()));
+                }
+            }
+        }
+        state.pos += filled as u64;
+        state.reader_pos = Some(state.pos);
+        Ok(filled)
+    }
+}
+
+impl Drop for MemberHandle {
+    fn drop(&mut self) {
+        self.handle_closed.store(true, Ordering::Release);
+        let state = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
+        let dropped = (state.reader.take(), state._session.take());
+        Python::try_attach(move |py| py.detach(move || drop(dropped)));
+    }
+}
+
+#[pymethods]
+impl MemberHandle {
+    #[getter]
+    fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// Read up to `size` bytes (`size < 0` reads through EOF) with GIL released.
+    fn read<'py>(&self, py: Python<'py>, size: i64) -> PyResult<Bound<'py, PyBytes>> {
+        self.check_closed_fast()?;
+        let bytes = py.detach(move || -> PyResult<Vec<u8>> {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let state = &mut *guard;
+            self.check_open(state)?;
+            if size == 0 || state.pos >= state.size {
+                return Ok(Vec::new());
+            }
+            let available = state.size - state.pos;
+            let to_read = if size < 0 {
+                available
+            } else {
+                available.min(size as u64)
+            };
+            if to_read == 0 {
+                return Ok(Vec::new());
+            }
+            Self::ensure_positioned(state, to_read)?;
+            let reader = state
+                .reader
+                .as_mut()
+                .ok_or_else(|| PyValueError::new_err("I/O operation on closed file"))?;
+            let mut out = Vec::with_capacity(
+                usize::try_from(to_read)
+                    .unwrap_or(READ_PREALLOC_CAP)
+                    .min(READ_PREALLOC_CAP),
+            );
+            let mut total_filled: u64 = 0;
+            if to_read <= READ_PREALLOC_CAP as u64 {
+                let target = to_read as usize;
+                out.resize(target, 0);
+                let mut filled = 0usize;
+                while filled < target {
+                    match reader.read(&mut out[filled..]) {
+                        Ok(0) => break,
+                        Ok(n) => filled += n,
+                        Err(e) => {
+                            // Caller receives no bytes on error; keep `state.pos`
+                            // unchanged and force re-seek on the next read.
+                            state.reader_pos = None;
+                            return Err(RatarmountError::new_err(e.to_string()));
+                        }
+                    }
+                }
+                out.truncate(filled);
+                total_filled = filled as u64;
+            } else {
+                let mut remaining = to_read;
+                let mut chunk = [0u8; 64 * 1024];
+                while remaining > 0 {
+                    let step = usize::try_from(remaining)
+                        .unwrap_or(chunk.len())
+                        .min(chunk.len());
+                    match reader.read(&mut chunk[..step]) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            out.extend_from_slice(&chunk[..n]);
+                            remaining -= n as u64;
+                            total_filled += n as u64;
+                        }
+                        Err(e) => {
+                            state.reader_pos = None;
+                            return Err(RatarmountError::new_err(e.to_string()));
+                        }
+                    }
+                }
+            }
+            state.pos += total_filled;
+            state.reader_pos = Some(state.pos);
+            Ok(out)
+        })?;
+        Ok(PyBytes::new(py, &bytes))
+    }
+
+    /// Read directly into a writable Python buffer in bounded Rust-owned chunks
+    /// with the GIL released during blocking I/O.
+    fn readinto(&self, py: Python<'_>, buf: &Bound<'_, PyAny>) -> PyResult<usize> {
+        self.check_closed_fast()?;
+        let dst = WritableByteView::new(buf)?;
+        if dst.len == 0 {
+            py.detach(move || {
+                let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                self.check_open(&state)
+            })?;
+            return Ok(0);
+        }
+        let mut chunk_buf: Vec<u8> = Vec::new();
+        let mut written = 0usize;
+        while written < dst.len {
+            let want = (dst.len - written).min(READ_INTO_CHUNK);
+            let (n, returned_buf) = py.detach(move || -> PyResult<(usize, Vec<u8>)> {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let state = &mut *guard;
+                self.check_open(state)?;
+                let available = state.size.saturating_sub(state.pos);
+                let step = usize::try_from(available).unwrap_or(want).min(want);
+                if step == 0 {
+                    return Ok((0, chunk_buf));
+                }
+                if chunk_buf.len() < step {
+                    chunk_buf.resize(step, 0);
+                }
+                let n = self.read_chunk_locked(state, &mut chunk_buf[..step])?;
+                Ok((n, chunk_buf))
+            })?;
+            chunk_buf = returned_buf;
+            if n == 0 {
+                break;
+            }
+            dst.copy_from_slice(py, written, &chunk_buf[..n])?;
+            written += n;
+            if n < want {
+                break;
+            }
+        }
+        Ok(written)
+    }
+
+    /// Reposition the stream cursor (SEEK_SET=0, SEEK_CUR=1, SEEK_END=2).
+    fn seek(&self, py: Python<'_>, offset: i64, whence: i32) -> PyResult<u64> {
+        self.check_closed_fast()?;
+        py.detach(move || {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.check_open(&state)?;
+            let target: i128 = match whence {
+                0 => i128::from(offset),
+                1 => i128::from(state.pos) + i128::from(offset),
+                2 => i128::from(state.size) + i128::from(offset),
+                _ => return Err(PyValueError::new_err("invalid whence")),
+            };
+            if target < 0 {
+                return Err(PyValueError::new_err("negative seek position"));
+            }
+            let new_pos = u64::try_from(target)
+                .map_err(|_| PyValueError::new_err("seek position out of range"))?;
+            state.pos = new_pos;
+            Ok(new_pos)
+        })
+    }
+
+    /// Return the current logical stream position.
+    fn tell(&self, py: Python<'_>) -> PyResult<u64> {
+        self.check_closed_fast()?;
+        py.detach(move || {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.check_open(&state)?;
+            Ok(state.pos)
+        })
+    }
+
+    /// Close this member handle idempotently, releasing its reader and Session
+    /// reference detached so the GIL is never blocked on concurrent I/O.
+    fn close(&self, py: Python<'_>) {
+        self.handle_closed.store(true, Ordering::Release);
+        py.detach(move || {
+            let dropped = {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                (state.reader.take(), state._session.take())
+            };
+            drop(dropped);
+        });
     }
 }
 
@@ -204,33 +593,152 @@ impl Archive {
         }
         let session = self.session()?;
         let bytes = py.detach(move || -> PyResult<Vec<u8>> {
-            let info = session
-                .lookup(&path)
+            let fi = session
+                .lookup_file_info(&path)
                 .map_err(to_py)?
                 .ok_or_else(|| to_py(Error::NotFound))?;
-            if info.is_dir {
+            if is_dir_mode(fi.mode) {
                 return Err(PyIsADirectoryError::new_err(path));
             }
-            let remaining = info.size.saturating_sub(offset as u64);
+            let remaining = fi.size.saturating_sub(offset as u64);
             let max_len = if size == -1 {
                 remaining
             } else {
                 remaining.min(size as u64)
             };
-            let mut reader = session
-                .read_range(ReadRequest {
-                    path,
-                    offset: offset as u64,
-                    max_len,
-                })
+            let mut bytes = Vec::with_capacity(
+                usize::try_from(max_len)
+                    .unwrap_or(READ_PREALLOC_CAP)
+                    .min(READ_PREALLOC_CAP),
+            );
+            session
+                .read_range_from_info(&fi, offset as u64, max_len, &mut bytes)
                 .map_err(to_py)?;
-            let mut bytes = Vec::new();
-            reader
-                .read_to_end(&mut bytes)
-                .map_err(|e| RatarmountError::new_err(e.to_string()))?;
             Ok(bytes)
         })?;
         Ok(PyBytes::new(py, &bytes))
+    }
+
+    /// Read bytes starting at `offset` into a writable Python buffer in bounded
+    /// Rust-owned chunks with the GIL released during blocking I/O.
+    #[pyo3(signature = (path, buf, offset=0))]
+    fn read_into(
+        &self,
+        py: Python<'_>,
+        path: String,
+        buf: &Bound<'_, PyAny>,
+        offset: i64,
+    ) -> PyResult<usize> {
+        if offset < 0 {
+            return Err(PyValueError::new_err("offset must be >= 0"));
+        }
+        let session = self.session()?;
+        let dst = WritableByteView::new(buf)?;
+        let offset_u64 = offset as u64;
+        let max_len = dst.len;
+        let (mut reader, target) =
+            py.detach(move || -> PyResult<(Option<RangeReader>, usize)> {
+                let fi = session
+                    .lookup_file_info(&path)
+                    .map_err(to_py)?
+                    .ok_or_else(|| to_py(Error::NotFound))?;
+                if is_dir_mode(fi.mode) {
+                    return Err(PyIsADirectoryError::new_err(path));
+                }
+                let available = fi.size.saturating_sub(offset_u64);
+                let target = usize::try_from(available).unwrap_or(max_len).min(max_len);
+                if target == 0 {
+                    return Ok((None, 0));
+                }
+                let reader = session
+                    .open_range_from_info(&fi, offset_u64, target as u64)
+                    .map_err(to_py)?;
+                Ok((Some(reader), target))
+            })?;
+        let Some(mut active_reader) = reader.take() else {
+            return Ok(0);
+        };
+        let mut chunk_buf = vec![0u8; target.min(READ_INTO_CHUNK)];
+        let mut written = 0usize;
+        let mut result: PyResult<usize> = Ok(0);
+        while written < target {
+            let step = (target - written).min(chunk_buf.len());
+            let (read_res, returned_reader, returned_buf) = py.detach(move || {
+                let mut filled = 0usize;
+                let mut err: Option<PyErr> = None;
+                while filled < step {
+                    match active_reader.read(&mut chunk_buf[filled..step]) {
+                        Ok(0) => break,
+                        Ok(n) => filled += n,
+                        Err(e) => {
+                            err = Some(RatarmountError::new_err(e.to_string()));
+                            break;
+                        }
+                    }
+                }
+                let outcome = match err {
+                    Some(e) => Err(e),
+                    None => Ok(filled),
+                };
+                (outcome, active_reader, chunk_buf)
+            });
+            active_reader = returned_reader;
+            chunk_buf = returned_buf;
+            match read_res {
+                Ok(0) => {
+                    result = Ok(written);
+                    break;
+                }
+                Ok(n) => {
+                    if let Err(e) = dst.copy_from_slice(py, written, &chunk_buf[..n]) {
+                        result = Err(e);
+                        break;
+                    }
+                    written += n;
+                    result = Ok(written);
+                    if n < step {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            }
+        }
+        py.detach(move || drop(active_reader));
+        result
+    }
+
+    /// Open a persistent seekable native handle for one member.
+    fn open_member(&self, py: Python<'_>, path: String) -> PyResult<MemberHandle> {
+        let session = self.session()?;
+        let archive_closed = Arc::clone(&self.closed_flag);
+        let session_keep = Arc::clone(&session);
+        let (reader, size) = py.detach(move || -> PyResult<(RangeReader, u64)> {
+            let fi = session
+                .lookup_file_info(&path)
+                .map_err(to_py)?
+                .ok_or_else(|| to_py(Error::NotFound))?;
+            if is_dir_mode(fi.mode) {
+                return Err(PyIsADirectoryError::new_err(path));
+            }
+            let size = fi.size;
+            let reader = session.open_range_from_info(&fi, 0, size).map_err(to_py)?;
+            Ok((reader, size))
+        })?;
+        Ok(MemberHandle {
+            state: Mutex::new(MemberState {
+                _session: Some(session_keep),
+                reader: Some(reader),
+                pos: 0,
+                reader_pos: Some(0),
+                size,
+            }),
+            handle_closed: AtomicBool::new(false),
+            archive_closed,
+            size,
+        })
     }
 
     /// Return the local backing path, data offset and length, or NotMappable.
@@ -240,9 +748,7 @@ impl Archive {
             .detach(move || session.member_extent(&path))
             .map_err(to_py)?;
         extent.map(|e| (e.file, e.offset, e.len)).ok_or_else(|| {
-            NotMappable::new_err(
-                "member is not a contiguous local plain-TAR payload; use read() instead",
-            )
+            NotMappable::new_err("member is not a contiguous local payload; use read() instead")
         })
     }
 
@@ -297,6 +803,7 @@ impl Archive {
 
     /// Close the archive. In-flight operations may finish using their Session reference.
     fn close(&self, py: Python<'_>) {
+        self.closed_flag.store(true, Ordering::Release);
         let session = self
             .session
             .lock()
@@ -316,7 +823,8 @@ impl Archive {
 
 /// Open any local path or archive URL supported by Session.
 #[pyfunction]
-#[pyo3(signature = (path, *, password=None, index=None, recursive=false, parallelization=1))]
+#[pyo3(signature = (path, *, password=None, index=None, recursive=false, parallelization=1, recreate=None, read_only=false))]
+#[allow(clippy::too_many_arguments)]
 fn open(
     py: Python<'_>,
     path: &str,
@@ -324,7 +832,10 @@ fn open(
     index: Option<String>,
     recursive: bool,
     parallelization: u32,
+    recreate: Option<String>,
+    read_only: bool,
 ) -> PyResult<Archive> {
+    let recreate = parse_recreate(recreate.as_deref(), read_only)?;
     let path = path.to_string();
     let session = py
         .detach(move || {
@@ -334,11 +845,13 @@ fn open(
                 index,
                 recursive,
                 parallelization,
+                recreate,
             ))
         })
         .map_err(to_py)?;
     Ok(Archive {
         session: Mutex::new(Some(Arc::new(session))),
+        closed_flag: Arc::new(AtomicBool::new(false)),
     })
 }
 
@@ -496,6 +1009,7 @@ fn publish(
 ) -> PyResult<()> {
     publication_gate(installation).map_err(PyImportError::new_err)?;
     module.add_class::<Archive>()?;
+    module.add_class::<MemberHandle>()?;
     module.add_class::<Entry>()?;
     module.add("RatarmountError", py.get_type::<RatarmountError>())?;
     module.add("MemberNotFound", member_not_found_type(py)?)?;
@@ -516,6 +1030,7 @@ fn _native(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pyo3::types::PyByteArray;
     use ratarmount_formats_tar::{write_tar_eof, write_ustar_members, UstarMember, UstarPayload};
 
     /// Regression: (#151, design §4 "Publication behavior"): `_native` must not
@@ -721,6 +1236,7 @@ mod tests {
             Some("index.sqlite".into()),
             true,
             4,
+            Recreate::IfInvalid,
         );
         assert!(!format!("{request:?}").contains("secret-password"));
         assert!(request.password.is_some());
@@ -728,14 +1244,26 @@ mod tests {
         assert_eq!(request.index, IndexPolicy::Explicit);
         assert_eq!(request.explicit_index, Some("index.sqlite".into()));
         assert_eq!(request.parallelization, ParallelizationSpec::new(4));
+        assert_eq!(request.recreate, Recreate::IfInvalid);
         assert_eq!(
-            open_request("x", None, None, false, 1).index,
+            open_request("x", None, None, false, 1, Recreate::IfInvalid).index,
             IndexPolicy::Temp
         );
         assert_eq!(
-            open_request("x", None, Some("sidecar".into()), false, 0).index,
+            open_request(
+                "x",
+                None,
+                Some("sidecar".into()),
+                false,
+                0,
+                Recreate::IfInvalid
+            )
+            .index,
             IndexPolicy::Sibling
         );
+        let ro = open_request("x", None, None, false, 1, Recreate::Never);
+        assert_eq!(ro.index, IndexPolicy::Sibling);
+        assert_eq!(ro.recreate, Recreate::Never);
     }
 
     /// Regression: the in-process module still opens, pages, reads bytes and extracts.
@@ -778,5 +1306,432 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    /// Regression: `read_into`, persistent `MemberHandle` (`open_member` +
+    /// sequential `read`/`seek`/`tell`/`readinto`), and `recreate="never"` /
+    /// `read_only=True` prepared opens work end-to-end across the PyO3 boundary.
+    #[test]
+    fn regression_embedding_read_into_member_handle_and_recreate_never() {
+        let dir = tempfile::tempdir().unwrap();
+        let tar = dir.path().join("dl.tar");
+        let payload: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
+        let mut file = std::fs::File::create(&tar).unwrap();
+        write_ustar_members(
+            &mut file,
+            &[UstarMember {
+                xattrs: &[],
+                path: "sample.bin",
+                payload: UstarPayload::File { bytes: &payload },
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                mtime: 0,
+            }],
+        )
+        .unwrap();
+        write_tar_eof(&mut file).unwrap();
+        drop(file);
+
+        Python::initialize();
+        Python::attach(|py| -> PyResult<()> {
+            let module = pyo3::wrap_pymodule!(_native)(py);
+            let open_fn = module.getattr(py, "open")?;
+
+            // Build sidecar index first.
+            let kw_build = PyDict::new(py);
+            kw_build.set_item("index", "sidecar")?;
+            let build_arch = open_fn.call(py, (tar.to_str().unwrap(),), Some(&kw_build))?;
+            build_arch.call_method0(py, "close")?;
+            let sidecar = dir.path().join("dl.tar.index.sqlite");
+            ratarmount_index::SqliteIndex::finalize_prepared(&sidecar).unwrap();
+
+            // Open read-only with recreate="never" (immutable=1 prepared index).
+            let kw_ro = PyDict::new(py);
+            kw_ro.set_item("index", "sidecar")?;
+            kw_ro.set_item("recreate", "never")?;
+            let archive = open_fn.call(py, (tar.to_str().unwrap(),), Some(&kw_ro))?;
+
+            // read_into with bytearray (direct zero-copy path).
+            let ba = PyByteArray::new(py, &[0u8; 64]);
+            let n: usize = archive
+                .call_method1(py, "read_into", ("/sample.bin", &ba, 100i64))?
+                .extract(py)?;
+            assert_eq!(n, 64);
+            assert_eq!(ba.to_vec(), &payload[100..164]);
+
+            // read_into with sliced memoryview (general buffer path).
+            let backing = PyByteArray::new(py, &[0xAAu8; 128]);
+            let mv = PyMemoryView::from(backing.as_any())?;
+            let sliced = mv.get_item(PySlice::new(py, 16, 80, 1))?;
+            let n2: usize = archive
+                .call_method1(py, "read_into", ("/sample.bin", &sliced, 500i64))?
+                .extract(py)?;
+            assert_eq!(n2, 64);
+            let _ = sliced.call_method0("release");
+            let _ = mv.call_method0("release");
+            let got = backing.to_vec();
+            assert!(got[..16].iter().all(|&b| b == 0xAA));
+            assert_eq!(&got[16..80], &payload[500..564]);
+            assert!(got[80..].iter().all(|&b| b == 0xAA));
+
+            // read_into rejects read-only bytes buffer with TypeError.
+            let ro_bytes = PyBytes::new(py, b"readonly");
+            let err = archive
+                .call_method1(py, "read_into", ("/sample.bin", ro_bytes, 0i64))
+                .unwrap_err();
+            assert!(err.is_instance_of::<PyTypeError>(py));
+
+            // Persistent MemberHandle sequential reads, seek, tell, readinto.
+            let handle = archive.call_method1(py, "open_member", ("/sample.bin",))?;
+            assert_eq!(handle.getattr(py, "size")?.extract::<u64>(py)?, 4096);
+            assert_eq!(handle.call_method0(py, "tell")?.extract::<u64>(py)?, 0);
+            let c1: Vec<u8> = handle.call_method1(py, "read", (100i64,))?.extract(py)?;
+            let c2: Vec<u8> = handle.call_method1(py, "read", (150i64,))?.extract(py)?;
+            assert_eq!(c1, &payload[0..100]);
+            assert_eq!(c2, &payload[100..250]);
+            assert_eq!(handle.call_method0(py, "tell")?.extract::<u64>(py)?, 250);
+            let pos: u64 = handle
+                .call_method1(py, "seek", (1000i64, 0i32))?
+                .extract(py)?;
+            assert_eq!(pos, 1000);
+            let ba2 = PyByteArray::new(py, &[0u8; 32]);
+            let rn: usize = handle.call_method1(py, "readinto", (&ba2,))?.extract(py)?;
+            assert_eq!(rn, 32);
+            assert_eq!(ba2.to_vec(), &payload[1000..1032]);
+            // Seek relative to EOF.
+            let end_pos: u64 = handle
+                .call_method1(py, "seek", (-10i64, 2i32))?
+                .extract(py)?;
+            assert_eq!(end_pos, 4086);
+            let tail: Vec<u8> = handle.call_method1(py, "read", (-1i64,))?.extract(py)?;
+            assert_eq!(tail, &payload[4086..]);
+            // Closing archive invalidates open MemberHandle.
+            archive.call_method0(py, "close")?;
+            let closed_err = handle.call_method1(py, "read", (1i64,)).unwrap_err();
+            assert!(closed_err.is_instance_of::<PyValueError>(py));
+            handle.call_method0(py, "close")?;
+
+            // read_only=True with recreate="always" raises ValueError.
+            let kw_conflict = PyDict::new(py);
+            kw_conflict.set_item("read_only", true)?;
+            kw_conflict.set_item("recreate", "always")?;
+            let conflict_err = open_fn
+                .call(py, (tar.to_str().unwrap(),), Some(&kw_conflict))
+                .unwrap_err();
+            assert!(conflict_err.is_instance_of::<PyValueError>(py));
+
+            // read_only=True with index=None defaults to prepared sibling sidecar.
+            let kw_ro2 = PyDict::new(py);
+            kw_ro2.set_item("read_only", true)?;
+            let arch2 = open_fn.call(py, (tar.to_str().unwrap(),), Some(&kw_ro2))?;
+            let head: Vec<u8> = arch2
+                .call_method1(py, "read", ("/sample.bin", 0i64, 16i64))?
+                .extract(py)?;
+            assert_eq!(head, &payload[..16]);
+            arch2.call_method0(py, "close")?;
+
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// Regression: `read_into` streams payloads larger than `READ_INTO_CHUNK`
+    /// in bounded Rust-owned chunks without truncation or corruption.
+    #[test]
+    fn regression_embedding_read_into_streams_multichunk_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        let tar = dir.path().join("big.tar");
+        let len = READ_INTO_CHUNK + 123_457;
+        let payload: Vec<u8> = (0..len).map(|i| ((i * 31) % 251) as u8).collect();
+        let mut file = std::fs::File::create(&tar).unwrap();
+        write_ustar_members(
+            &mut file,
+            &[UstarMember {
+                xattrs: &[],
+                path: "big.bin",
+                payload: UstarPayload::File { bytes: &payload },
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                mtime: 0,
+            }],
+        )
+        .unwrap();
+        write_tar_eof(&mut file).unwrap();
+        drop(file);
+
+        Python::initialize();
+        Python::attach(|py| -> PyResult<()> {
+            let module = pyo3::wrap_pymodule!(_native)(py);
+            let archive = module
+                .getattr(py, "open")?
+                .call1(py, (tar.to_str().unwrap(),))?;
+
+            let ba = PyByteArray::new(py, &vec![0u8; len]);
+            let n: usize = archive
+                .call_method1(py, "read_into", ("/big.bin", &ba, 0i64))?
+                .extract(py)?;
+            assert_eq!(n, len);
+            assert_eq!(ba.to_vec(), payload);
+
+            // Also verify multi-chunk MemberHandle::readinto.
+            let handle = archive.call_method1(py, "open_member", ("/big.bin",))?;
+            let ba2 = PyByteArray::new(py, &vec![0u8; len]);
+            let n2: usize = handle.call_method1(py, "readinto", (&ba2,))?.extract(py)?;
+            assert_eq!(n2, len);
+            assert_eq!(ba2.to_vec(), payload);
+            assert_eq!(
+                handle.call_method0(py, "tell")?.extract::<u64>(py)?,
+                len as u64
+            );
+
+            handle.call_method0(py, "close")?;
+            archive.call_method0(py, "close")?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// Regression: mid-loop I/O errors in `MemberHandle::read` and `readinto`
+    /// invalidate `reader_pos` so the next call re-seeks cleanly with no desync.
+    #[test]
+    fn regression_member_handle_mid_read_error_recovers_without_cursor_desync() {
+        use std::io::{self, Read, Seek, SeekFrom};
+
+        struct FlakyReader {
+            data: Vec<u8>,
+            pos: usize,
+            calls: usize,
+            fail_on_call: usize,
+        }
+        impl Read for FlakyReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.calls += 1;
+                if self.calls == self.fail_on_call {
+                    // Advance underlying cursor slightly before failing to simulate
+                    // an unknown stream position after a mid-stream error.
+                    self.pos = (self.pos + 7).min(self.data.len());
+                    return Err(io::Error::other("injected transient read error"));
+                }
+                let rem = self.data.len().saturating_sub(self.pos);
+                let n = rem.min(buf.len()).min(16);
+                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+        impl Seek for FlakyReader {
+            fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+                let target = match from {
+                    SeekFrom::Start(o) => o as usize,
+                    SeekFrom::Current(d) => (self.pos as isize + d as isize).max(0) as usize,
+                    SeekFrom::End(d) => (self.data.len() as isize + d as isize).max(0) as usize,
+                };
+                self.pos = target.min(self.data.len());
+                Ok(self.pos as u64)
+            }
+        }
+
+        let payload: Vec<u8> = (0u8..128).collect();
+        Python::initialize();
+        Python::attach(|py| -> PyResult<()> {
+            // Case 1: failure inside MemberHandle::read().
+            let flaky = FlakyReader {
+                data: payload.clone(),
+                pos: 0,
+                calls: 0,
+                fail_on_call: 2,
+            };
+            let handle = Py::new(
+                py,
+                MemberHandle {
+                    state: Mutex::new(MemberState {
+                        _session: None,
+                        reader: Some(RangeReader::from_archive_read(Box::new(flaky), 128)),
+                        pos: 0,
+                        reader_pos: Some(0),
+                        size: 128,
+                    }),
+                    handle_closed: AtomicBool::new(false),
+                    archive_closed: Arc::new(AtomicBool::new(false)),
+                    size: 128,
+                },
+            )?;
+            let err = handle.call_method1(py, "read", (48i64,)).unwrap_err();
+            assert!(err.is_instance_of::<RatarmountError>(py));
+            // Position did not advance on failed read, and retry re-seeks to 0 cleanly.
+            assert_eq!(handle.call_method0(py, "tell")?.extract::<u64>(py)?, 0);
+            let recovered: Vec<u8> = handle.call_method1(py, "read", (48i64,))?.extract(py)?;
+            assert_eq!(recovered, &payload[0..48]);
+            assert_eq!(handle.call_method0(py, "tell")?.extract::<u64>(py)?, 48);
+
+            // Case 2: failure inside MemberHandle::readinto().
+            let flaky2 = FlakyReader {
+                data: payload.clone(),
+                pos: 0,
+                calls: 0,
+                fail_on_call: 2,
+            };
+            let handle2 = Py::new(
+                py,
+                MemberHandle {
+                    state: Mutex::new(MemberState {
+                        _session: None,
+                        reader: Some(RangeReader::from_archive_read(Box::new(flaky2), 128)),
+                        pos: 0,
+                        reader_pos: Some(0),
+                        size: 128,
+                    }),
+                    handle_closed: AtomicBool::new(false),
+                    archive_closed: Arc::new(AtomicBool::new(false)),
+                    size: 128,
+                },
+            )?;
+            let ba = PyByteArray::new(py, &[0u8; 48]);
+            let err2 = handle2.call_method1(py, "readinto", (&ba,)).unwrap_err();
+            assert!(err2.is_instance_of::<RatarmountError>(py));
+            assert_eq!(handle2.call_method0(py, "tell")?.extract::<u64>(py)?, 0);
+            let n: usize = handle2.call_method1(py, "readinto", (&ba,))?.extract(py)?;
+            assert_eq!(n, 48);
+            assert_eq!(ba.to_vec(), &payload[0..48]);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// Regression: concurrent `MemberHandle::tell`/`seek`/`close` must release
+    /// the GIL before waiting on `self.state.lock()`, so blocking I/O in `read()`
+    /// never stalls unrelated Python threads.
+    #[test]
+    fn regression_member_handle_concurrent_read_does_not_block_gil_for_tell_seek_close() {
+        use std::io::{self, Read, Seek, SeekFrom};
+        use std::sync::mpsc;
+
+        struct BlockingReader {
+            data: Vec<u8>,
+            pos: usize,
+            entered: Option<mpsc::Sender<()>>,
+            release: Option<mpsc::Receiver<()>>,
+        }
+        impl Read for BlockingReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if let Some(tx) = self.entered.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release.take() {
+                    let _ = rx.recv();
+                }
+                let rem = self.data.len().saturating_sub(self.pos);
+                let n = rem.min(buf.len());
+                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+        impl Seek for BlockingReader {
+            fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+                let target = match from {
+                    SeekFrom::Start(o) => o as usize,
+                    SeekFrom::Current(d) => (self.pos as isize + d as isize).max(0) as usize,
+                    SeekFrom::End(d) => (self.data.len() as isize + d as isize).max(0) as usize,
+                };
+                self.pos = target.min(self.data.len());
+                Ok(self.pos as u64)
+            }
+        }
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let reader = BlockingReader {
+            data: b"0123456789abcdef".to_vec(),
+            pos: 0,
+            entered: Some(entered_tx),
+            release: Some(release_rx),
+        };
+
+        Python::initialize();
+        let handle = Python::attach(|py| {
+            Py::new(
+                py,
+                MemberHandle {
+                    state: Mutex::new(MemberState {
+                        _session: None,
+                        reader: Some(RangeReader::from_archive_read(Box::new(reader), 16)),
+                        pos: 0,
+                        reader_pos: Some(0),
+                        size: 16,
+                    }),
+                    handle_closed: AtomicBool::new(false),
+                    archive_closed: Arc::new(AtomicBool::new(false)),
+                    size: 16,
+                },
+            )
+            .unwrap()
+        });
+
+        let h_read = Python::attach(|py| handle.clone_ref(py));
+        let t_read = std::thread::spawn(move || {
+            Python::attach(|py| {
+                let bytes: Vec<u8> = h_read
+                    .call_method1(py, "read", (8i64,))
+                    .unwrap()
+                    .extract(py)
+                    .unwrap();
+                assert_eq!(bytes, b"01234567");
+            });
+        });
+
+        // Wait until `t_read` holds `self.state.lock()` inside `read()`.
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("reader entered");
+
+        // Launch a thread calling `tell()` — if `tell()` locked while holding the
+        // GIL, acquiring the GIL below would deadlock until `release_tx` fires.
+        let h_tell = Python::attach(|py| handle.clone_ref(py));
+        let (tell_started_tx, tell_started_rx) = mpsc::channel();
+        let t_tell = std::thread::spawn(move || {
+            let _ = tell_started_tx.send(());
+            Python::attach(|py| {
+                h_tell
+                    .call_method0(py, "tell")
+                    .unwrap()
+                    .extract::<u64>(py)
+                    .unwrap()
+            })
+        });
+        tell_started_rx.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        // Main thread must still acquire the GIL immediately while `t_read` is
+        // blocked and `t_tell` is waiting on `self.state.lock()`.
+        Python::attach(|py| {
+            let dict = PyDict::new(py);
+            dict.set_item("ok", true).unwrap();
+            assert!(dict
+                .get_item("ok")
+                .unwrap()
+                .unwrap()
+                .extract::<bool>()
+                .unwrap());
+        });
+
+        // Unblock `t_read`; `t_tell` should observe post-read position 8.
+        release_tx.send(()).unwrap();
+        t_read.join().unwrap();
+        assert_eq!(t_tell.join().unwrap(), 8);
+
+        Python::attach(|py| {
+            assert_eq!(
+                handle
+                    .call_method1(py, "seek", (2i64, 0i32))
+                    .unwrap()
+                    .extract::<u64>(py)
+                    .unwrap(),
+                2
+            );
+            handle.call_method0(py, "close").unwrap();
+        });
     }
 }

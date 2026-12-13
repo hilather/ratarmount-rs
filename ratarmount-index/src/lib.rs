@@ -98,7 +98,7 @@ use ratarmount_core::{
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row};
 use thiserror::Error;
 
-use mem::{mem_index_from_sql_rows, MemIndex, MemIndexBuilder, SqlMemRow, StringPool};
+use mem::{MemIndex, MemIndexBuilder, StringPool};
 use ratarmount_core::OpenOptions;
 
 pub use mem::{CompactOpenCookie, IndexDirent, DIR_SHARD_COUNT, DIR_SHARD_THRESHOLD};
@@ -553,10 +553,20 @@ impl BudgetConnection {
         })
     }
     fn configure(conn: &Connection, bytes: u64) -> Result<()> {
-        conn.execute_batch(&format!(
-            "PRAGMA cache_size = {}; PRAGMA mmap_size = 0; PRAGMA shrink_memory;",
-            -(bytes as i64 / 1024)
-        ))?;
+        // Keep OS shared page-cache mmap active on read-only indexes while still
+        // bounding SQLite's private cache_size.
+        let is_read_only = conn.is_readonly(rusqlite::MAIN_DB).unwrap_or(false);
+        if is_read_only {
+            conn.execute_batch(&format!(
+                "PRAGMA cache_size = {}; PRAGMA shrink_memory;",
+                -(bytes as i64 / 1024)
+            ))?;
+        } else {
+            conn.execute_batch(&format!(
+                "PRAGMA cache_size = {}; PRAGMA mmap_size = 0; PRAGMA shrink_memory;",
+                -(bytes as i64 / 1024)
+            ))?;
+        }
         Ok(())
     }
     fn enforce(&self, conn: &Connection) -> Result<()> {
@@ -600,6 +610,8 @@ pub struct SqliteIndex {
     build_bytes_total_hint: Mutex<Option<u64>>,
     /// Lazy archive-order optimization, attempted at most once per catalog.
     offset_order_index: OnceLock<()>,
+    /// Cached `metadata` rows for read-only / prepared connections.
+    metadata_cache: OnceLock<BTreeMap<String, String>>,
 }
 
 /// Monotonic suffix so two [`SqliteIndex::create_writable`] calls in one process
@@ -1312,6 +1324,7 @@ impl SqliteIndex {
             build_bytes_scanned: AtomicU64::new(0),
             build_bytes_total_hint: Mutex::new(None),
             offset_order_index: OnceLock::new(),
+            metadata_cache: OnceLock::new(),
         };
         idx.validate_loaded()?;
         if load_mem {
@@ -1388,6 +1401,7 @@ impl SqliteIndex {
             build_bytes_scanned: AtomicU64::new(0),
             build_bytes_total_hint: Mutex::new(None),
             offset_order_index: OnceLock::new(),
+            metadata_cache: OnceLock::new(),
         })
     }
 
@@ -1413,6 +1427,7 @@ impl SqliteIndex {
             build_bytes_scanned: AtomicU64::new(0),
             build_bytes_total_hint: Mutex::new(None),
             offset_order_index: OnceLock::new(),
+            metadata_cache: OnceLock::new(),
         })
     }
 
@@ -1510,58 +1525,79 @@ impl SqliteIndex {
         })
     }
 
-    /// Load compact MemIndex from SQLite (warm open / path without builder).
+    /// Stream compact MemIndex directly from SQLite (warm open / path without builder).
     fn load_mem_index(&self) -> Result<MemIndex> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 r#"
-                SELECT path, name, offsetheader, offset, size, mtime, mode, type, linkname,
+                SELECT path, name, offsetheader, offset, size, mtime, mode, linkname,
                        uid, gid, istar, issparse, isgenerated, recursiondepth
                 FROM "files"
                 ORDER BY path, name, offsetheader
                 "#,
             )?;
-            let mut sql_rows = Vec::new();
+            let mut builder = MemIndexBuilder::new();
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
-                let path: String = row.get(0)?;
-                let name: String = row.get(1)?;
+                let name = row.get_ref(1)?.as_str().map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        1,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
+                })?;
                 if name.is_empty() {
                     continue;
                 }
+                let path = row.get_ref(0)?.as_str().map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
+                })?;
                 // NULL offsetheader (Python-written non-TAR rows) must not
                 // fail the whole warm open; -1 is the MemIndex "none" sentinel.
                 let offsetheader: Option<i64> = row.get(2)?;
                 let offsetheader = offsetheader.unwrap_or(-1);
                 let offset: i64 = row.get(3)?;
                 let size: i64 = row.get(4)?;
-                let mtime: f64 = row.get(5)?;
+                let mtime: f64 = row.get::<_, Option<f64>>(5)?.unwrap_or(0.0);
                 let mode: i64 = row.get(6)?;
-                let linkname: String = row.get(8).unwrap_or_default();
-                let uid: i64 = row.get(9).unwrap_or(0);
-                let gid: i64 = row.get(10).unwrap_or(0);
-                let istar: bool = row.get::<_, i64>(11).unwrap_or(0) != 0;
-                let issparse: bool = row.get::<_, i64>(12).unwrap_or(0) != 0;
-                let isgenerated: bool = row.get::<_, i64>(13).unwrap_or(0) != 0;
-                let recursiondepth: i64 = row.get(14).unwrap_or(0);
-                sql_rows.push(SqlMemRow {
+                let linkname = row
+                    .get_ref(7)
+                    .ok()
+                    .and_then(|v| v.as_str().ok())
+                    .unwrap_or("");
+                let uid: i64 = row.get(8).unwrap_or(0);
+                let gid: i64 = row.get(9).unwrap_or(0);
+                let istar: bool = row.get::<_, i64>(10).unwrap_or(0) != 0;
+                let issparse: bool = row.get::<_, i64>(11).unwrap_or(0) != 0;
+                let isgenerated: bool = row.get::<_, i64>(12).unwrap_or(0) != 0;
+                let recursiondepth: i64 = row.get(13).unwrap_or(0);
+                builder.push_raw_row(
                     path,
                     name,
                     offsetheader,
-                    offset: offset.max(0) as u64,
-                    size: size.max(0) as u64,
+                    offset.max(0) as u64,
+                    size.max(0) as u64,
                     mtime,
-                    mode: mode as u32,
+                    mode as u32,
                     linkname,
-                    uid: uid.max(0) as u32,
-                    gid: gid.max(0) as u32,
+                    uid.max(0) as u32,
+                    gid.max(0) as u32,
                     istar,
                     issparse,
                     isgenerated,
-                    recursiondepth: recursiondepth.max(0) as u32,
-                });
+                    recursiondepth.max(0) as u32,
+                );
             }
-            Ok(mem_index_from_sql_rows(sql_rows))
+            drop(rows);
+            drop(stmt);
+            // Release SQLite's read-only page cache now that MemIndex holds the
+            // hot working set, avoiding duplicate private RAM across sandboxes.
+            let _ = conn.execute_batch("PRAGMA shrink_memory;");
+            Ok(builder.finish())
         })
     }
 
@@ -1580,6 +1616,12 @@ impl SqliteIndex {
             // Compact-only has no SQLite fallback — always seal MemIndex when non-empty.
             if n > 0 && (self.compact_only || n <= MEM_INDEX_MAX_FILES) {
                 self.mem = Some(b.finish());
+                if self.read_only && !self.compact_only {
+                    let _ = self.with_conn(|conn| {
+                        let _ = conn.execute_batch("PRAGMA shrink_memory;");
+                        Ok(())
+                    });
+                }
             }
             return Ok(());
         }
@@ -1718,6 +1760,7 @@ impl SqliteIndex {
             build_bytes_scanned: AtomicU64::new(0),
             build_bytes_total_hint: Mutex::new(None),
             offset_order_index: OnceLock::new(),
+            metadata_cache: OnceLock::new(),
         })
     }
 
@@ -2222,7 +2265,7 @@ impl SqliteIndex {
         })
     }
 
-    pub fn metadata(&self) -> Result<BTreeMap<String, String>> {
+    fn load_metadata_db(&self) -> Result<BTreeMap<String, String>> {
         let tables = self.table_names()?;
         if !tables.iter().any(|t| t == "metadata") {
             return Ok(BTreeMap::new());
@@ -2241,8 +2284,30 @@ impl SqliteIndex {
         })
     }
 
+    fn with_metadata<T>(
+        &self,
+        f: impl FnOnce(&BTreeMap<String, String>) -> Result<T>,
+    ) -> Result<T> {
+        if self.read_only {
+            if let Some(cached) = self.metadata_cache.get() {
+                return f(cached);
+            }
+            let loaded = self.load_metadata_db()?;
+            let _ = self.metadata_cache.set(loaded);
+            if let Some(cached) = self.metadata_cache.get() {
+                return f(cached);
+            }
+        }
+        let loaded = self.load_metadata_db()?;
+        f(&loaded)
+    }
+
+    pub fn metadata(&self) -> Result<BTreeMap<String, String>> {
+        self.with_metadata(|m| Ok(m.clone()))
+    }
+
     pub fn backend_name(&self) -> Result<Option<String>> {
-        Ok(self.metadata()?.get("backendName").cloned())
+        self.with_metadata(|m| Ok(m.get("backendName").cloned()))
     }
 
     /// Require `backendName` when present (Python `check_metadata_backend`).
@@ -2259,10 +2324,10 @@ impl SqliteIndex {
 
     /// Read stored `tarstats` fingerprint, if present.
     pub fn tarstats(&self) -> Result<Option<TarStats>> {
-        match self.metadata()?.get("tarstats") {
+        self.with_metadata(|m| match m.get("tarstats") {
             Some(json) => Ok(Some(parse_tarstats_json(json)?)),
             None => Ok(None),
-        }
+        })
     }
 
     /// Write `tarstats` from live path metadata + edge hashes (no-op when not a real file).
@@ -2443,24 +2508,30 @@ impl SqliteIndex {
         }
 
         // file_version: 0 = most recent (DESC + offset 0), >0 = oldest-first occurrence
-        let (order, offset) = if file_version <= 0 {
-            ("DESC", (-file_version) as i64)
-        } else {
-            ("ASC", (file_version - 1) as i64)
-        };
-
-        let sql = format!(
-            r#"
+        const LOOKUP_DESC_SQL: &str = r#"
             SELECT path, name, offsetheader, offset, size, mtime, mode, type, linkname,
                    uid, gid, istar, issparse, isgenerated, recursiondepth
             FROM "files"
             WHERE "path" = ?1 AND "name" = ?2
-            ORDER BY "offsetheader" {order}
+            ORDER BY "offsetheader" DESC
             LIMIT 1 OFFSET ?3
-            "#
-        );
+        "#;
+        const LOOKUP_ASC_SQL: &str = r#"
+            SELECT path, name, offsetheader, offset, size, mtime, mode, type, linkname,
+                   uid, gid, istar, issparse, isgenerated, recursiondepth
+            FROM "files"
+            WHERE "path" = ?1 AND "name" = ?2
+            ORDER BY "offsetheader" ASC
+            LIMIT 1 OFFSET ?3
+        "#;
+        let (sql, offset) = if file_version <= 0 {
+            (LOOKUP_DESC_SQL, (-file_version) as i64)
+        } else {
+            (LOOKUP_ASC_SQL, (file_version - 1) as i64)
+        };
+
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare_cached(&sql)?;
+            let mut stmt = conn.prepare_cached(sql)?;
             let row = stmt
                 .query_row(params![dir, name, offset], row_to_file_info)
                 .optional()?;
@@ -2593,7 +2664,8 @@ impl SqliteIndex {
     ///
     /// Returns `(page, next_name, total_hint)` where `next_name` is the last name
     /// of a full page (pass as the next `after_name`) and `total_hint` is a cheap
-    /// COUNT of newest-wins names in this directory excluding dumpdir rows.
+    /// COUNT of newest-wins names in this directory excluding dumpdir rows on the
+    /// first page (`after_name.is_none()`), and `None` on subsequent cursor pages.
     pub fn list_dirents_page(
         &self,
         path: &str,
@@ -2606,7 +2678,9 @@ impl SqliteIndex {
         let after = after_name.unwrap_or("");
         let dumpdir = crate::search::DUMPDIR_DELETE_LINKNAME;
 
-        let total_hint = if self.compact_only {
+        // Compute total_hint only on the first page (after_name == None) so
+        // subsequent keyset pages do not rescan the entire directory.
+        let total_hint = if self.compact_only || after_name.is_some() {
             None
         } else {
             self.with_conn(|conn| {
@@ -2654,12 +2728,12 @@ impl SqliteIndex {
                   FROM "files"
                   WHERE "path" = ?1
                     AND "name" != ''
+                    AND "name" > ?3
                 )
                 SELECT name, size, mode, mtime, offsetheader, linkname
                 FROM newest
                 WHERE rn = 1
                   AND COALESCE(linkname, '') != ?2
-                  AND name > ?3
                 ORDER BY name
                 LIMIT ?4
                 "#,
@@ -3042,6 +3116,7 @@ impl SqliteIndex {
             build_bytes_scanned: AtomicU64::new(0),
             build_bytes_total_hint: Mutex::new(None),
             offset_order_index: OnceLock::new(),
+            metadata_cache: OnceLock::new(),
         };
         idx.validate_loaded()?;
         Ok(idx)
@@ -5681,6 +5756,148 @@ mod tests {
         );
     }
 
+    /// Regression: `list_dirents_page` pushes `name > ?3` into the CTE and skips
+    /// `total_hint` on subsequent cursor pages without losing parity.
+    #[test]
+    fn regression_list_dirents_page_cursor_pushdown_and_total_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cursor-pushdown.index.sqlite");
+        write_page_fixture(&path);
+        let idx = SqliteIndex::open_catalog_read_only(&path).unwrap();
+
+        let (p1, next1, total1) = idx.list_dirents_page("/", None, 7).unwrap();
+        assert_eq!(total1, Some(32));
+        let next1 = next1.expect("first page has next cursor");
+        let (p2, next2, total2) = idx.list_dirents_page("/", Some(&next1), 7).unwrap();
+        assert_eq!(
+            total2, None,
+            "subsequent pages must skip full-directory total_hint recount"
+        );
+        assert!(next2.is_some());
+
+        let mut all = p1;
+        all.extend(p2);
+        let mut cursor = next2;
+        while let Some(after) = cursor {
+            let (page, next, hint) = idx.list_dirents_page("/", Some(&after), 7).unwrap();
+            assert_eq!(hint, None);
+            all.extend(page);
+            cursor = next;
+        }
+        let (full, full_next, full_total) = idx.list_dirents_page("/", None, 100).unwrap();
+        assert!(full_next.is_none());
+        assert_eq!(full_total, Some(32));
+        assert_eq!(all, full);
+    }
+
+    /// Regression: read-only `SqliteIndex` caches `metadata()` while writable
+    /// connections reflect new metadata writes immediately.
+    #[test]
+    fn regression_metadata_cache_readonly_vs_writable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("meta-cache.sqlite");
+        let mut idx = SqliteIndex::create_writable(Some(&path)).unwrap();
+        idx.insert_file(
+            "", "a.txt", 0, 512, 4, 1.0, 0o100644, 0, "", 0, 0, true, false, false, 0,
+        )
+        .unwrap();
+        idx.store_metadata_key_value("backendName", "SQLiteIndexedTar")
+            .unwrap();
+        assert_eq!(
+            idx.backend_name().unwrap().as_deref(),
+            Some("SQLiteIndexedTar")
+        );
+        idx.store_metadata_key_value("customKey", "v1").unwrap();
+        assert_eq!(
+            idx.metadata().unwrap().get("customKey").map(String::as_str),
+            Some("v1")
+        );
+        idx.store_metadata_key_value("customKey", "v2").unwrap();
+        assert_eq!(
+            idx.metadata().unwrap().get("customKey").map(String::as_str),
+            Some("v2")
+        );
+        idx.publish_tmp().unwrap();
+        drop(idx);
+
+        let ro = SqliteIndex::open_read_only(&path).unwrap();
+        assert_eq!(
+            ro.backend_name().unwrap().as_deref(),
+            Some("SQLiteIndexedTar")
+        );
+        assert_eq!(
+            ro.metadata().unwrap().get("customKey").map(String::as_str),
+            Some("v2")
+        );
+        assert!(
+            ro.metadata_cache.get().is_some(),
+            "read-only open should populate metadata cache"
+        );
+    }
+
+    /// Regression: streaming `load_mem_index` matches lookup/versions/cookies
+    /// without intermediate owned-row buffers.
+    #[test]
+    fn regression_load_mem_index_streaming_parity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stream-load.sqlite");
+        let mut idx = SqliteIndex::create_writable(Some(&path)).unwrap();
+        idx.insert_file(
+            "", "a.txt", 0, 512, 10, 1.0, 0o100644, 0, "", 1, 2, true, false, false, 0,
+        )
+        .unwrap();
+        idx.insert_file(
+            "", "a.txt", 1024, 1536, 20, 2.0, 0o100644, 0, "", 1, 2, true, false, false, 0,
+        )
+        .unwrap();
+        idx.insert_file(
+            "/dir", "sym", 2048, 2560, 0, 3.0, 0o120777, 0, "../a.txt", 0, 0, true, false, false, 0,
+        )
+        .unwrap();
+        idx.with_conn(|conn| {
+            conn.execute(
+                r#"INSERT INTO files (path, name, offsetheader, offset, size, mtime, mode, linkname)
+                   VALUES ('/dir', 'nulloh', NULL, 0, 7, 4.0, 33188, NULL)"#,
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        idx.publish_tmp().unwrap();
+        drop(idx);
+
+        let mem = SqliteIndex::open_read_only(&path).unwrap();
+        let sql = SqliteIndex::open_catalog_read_only(&path).unwrap();
+        assert!(mem.has_mem_index());
+        assert!(!sql.has_mem_index());
+        let fi_eq = |a: Option<FileInfo>, b: Option<FileInfo>| {
+            let (a, b) = (a.unwrap(), b.unwrap());
+            assert_eq!(a.size, b.size);
+            assert_eq!(a.mode, b.mode);
+            assert_eq!(a.mtime, b.mtime);
+            assert_eq!(a.linkname, b.linkname);
+            assert_eq!(a.uid, b.uid);
+            assert_eq!(a.gid, b.gid);
+        };
+        assert_eq!(mem.version_count("/a.txt").unwrap(), 2);
+        fi_eq(
+            mem.lookup("/a.txt", 0).unwrap(),
+            sql.lookup("/a.txt", 0).unwrap(),
+        );
+        fi_eq(
+            mem.lookup("/a.txt", 1).unwrap(),
+            sql.lookup("/a.txt", 1).unwrap(),
+        );
+        fi_eq(
+            mem.lookup("/dir/sym", 0).unwrap(),
+            sql.lookup("/dir/sym", 0).unwrap(),
+        );
+        fi_eq(
+            mem.lookup("/dir/nulloh", 0).unwrap(),
+            sql.lookup("/dir/nulloh", 0).unwrap(),
+        );
+    }
+
     /// Extract-all keyset skips dumpdir/generated; newest-wins `fullpath > ?`.
     #[test]
     fn list_extract_payload_page() {
@@ -6110,6 +6327,53 @@ mod memory_budget_tests {
                 .snapshot()
                 .reserved,
             1024 * 1024
+        );
+    }
+
+    /// Regression: read-only shared SQLite indexes keep OS mmap active under a
+    /// memory budget while still bounding SQLite's private cache_size.
+    #[test]
+    fn regression_memory_budget_readonly_keeps_mmap() {
+        let name = std::thread::current().name().unwrap().to_string();
+        if std::env::var("RATARMOUNT_BUDGET_TEST").ok().as_deref() != Some(&name) {
+            assert!(std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--nocapture"])
+                .env("RATARMOUNT_BUDGET_TEST", &name)
+                .status()
+                .unwrap()
+                .success());
+            return;
+        }
+        ratarmount_core::budget::MemoryBudget::install(536870912).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ro-mmap.sqlite");
+        {
+            let w = Connection::open(&path).unwrap();
+            w.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (1);")
+                .unwrap();
+        }
+        let raw = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .unwrap();
+        raw.execute_batch("PRAGMA cache_size=-1024; PRAGMA mmap_size=268435456;")
+            .unwrap();
+        let conn = BudgetConnection::new(raw).unwrap();
+        let guard = conn.lock().unwrap();
+        assert_eq!(
+            guard
+                .query_row("PRAGMA cache_size", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            -1024
+        );
+        assert!(
+            guard
+                .query_row("PRAGMA mmap_size", [], |r| r.get::<_, i64>(0))
+                .unwrap()
+                > 0,
+            "read-only BudgetConnection must preserve shared mmap_size"
         );
     }
 }

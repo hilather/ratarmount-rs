@@ -7,6 +7,7 @@ while in-flight work finishes.
 from __future__ import annotations
 
 import builtins
+import collections
 import heapq
 import io
 import mmap as _mmap
@@ -42,10 +43,16 @@ class Archive:
     stat() requests complete metadata.
     """
 
+    _MMAP_CACHE_MAX = 64
+
     def __init__(self, native: _native.Archive, source=None, process_options=None) -> None:
         self._native = native
         self._source = source
         self._process_options = process_options or {}
+        self._mmaps: collections.OrderedDict[str, _mmap.mmap] = collections.OrderedDict()
+        self._mmap_lock = threading.Lock()
+        self._closed = False
+        self._mmap_cache_max = self._MMAP_CACHE_MAX
 
     @property
     def index(self) -> ArchiveIndex:
@@ -63,7 +70,7 @@ class Archive:
     @property
     def closed(self) -> bool:
         """Whether close() has released this archive's Session reference."""
-        return self._native.closed
+        return self._closed or self._native.closed
 
     def _check_open(self) -> None:
         if self.closed:
@@ -85,34 +92,69 @@ class Archive:
         """
         return self._native.read(path, offset, size)
 
+    def read_into(self, path: str, buffer: object, offset: int = 0) -> int:
+        """Read bytes from offset directly into a writable buffer object.
+
+        Accepts any C-contiguous writable buffer (bytearray, memoryview, numpy
+        array, torch tensor, etc.) and releases the GIL during I/O. Returns the
+        number of bytes written.
+        """
+        return self._native.read_into(path, buffer, offset)
+
     def open(self, path: str) -> BinaryIO:
         """Open a readable, seekable binary stream with its own file position.
 
-        The parent Archive must remain open. Closing this file leaves the
-        Archive open. Blocking reads release the GIL.
+        The stream keeps a persistent native reader handle across sequential
+        reads so compressed archives keep decode-ahead state hot. The parent
+        Archive must remain open. Closing this file leaves the Archive open.
+        Blocking reads release the GIL.
         """
-        entry = self.stat(path)
-        if entry.is_dir:
-            raise IsADirectoryError(path)
-        return cast(BinaryIO, _MemberFile(self, path, entry.size))
+        handle = self._native.open_member(path)
+        return cast(BinaryIO, _MemberFile(self, path, handle))
 
     def mmap(self, path: str) -> memoryview:
-        """Map a local plain-TAR payload read-only without copying.
+        """Map a local contiguous payload read-only without copying.
 
-        Returns a memoryview over an mmap, sliced to the exact member range.
-        Unsupported members raise NotMappable; use read() for those members.
-        Keep the archive file unchanged for the entire mapping lifetime.
+        Reuses a bounded LRU cache of read-only whole-file mmaps per backing
+        file path on this Archive and returns a memoryview sliced to the exact
+        member range. Unsupported members raise NotMappable; use read() for
+        those members. Keep the backing file unchanged for the entire mapping
+        lifetime.
         """
         file, offset, length = self._native.extent(path)
-        anchor = offset if length else max(offset - 1, 0)
-        aligned = anchor - anchor % _mmap.ALLOCATIONGRANULARITY
-        start = offset - aligned
-        with builtins.open(file, "rb") as backing:
-            mapping = _mmap.mmap(
-                backing.fileno(), max(start + length, 1),
-                access=_mmap.ACCESS_READ, offset=aligned,
-            )
-        return memoryview(mapping)[start:start + length]
+        key = os.fspath(file)
+        evicted: list[_mmap.mmap] = []
+        with self._mmap_lock:
+            if self._closed or self._native.closed:
+                raise ValueError("archive is closed")
+            mapping = self._mmaps.get(key)
+            if mapping is not None and not mapping.closed:
+                self._mmaps.move_to_end(key)
+            else:
+                with builtins.open(key, "rb") as backing:
+                    size = os.fstat(backing.fileno()).st_size
+                    if size == 0:
+                        if length == 0 and offset == 0:
+                            return memoryview(b"")
+                        raise NotMappable("backing file is empty; use read() instead")
+                    mapping = _mmap.mmap(backing.fileno(), 0, access=_mmap.ACCESS_READ)
+                self._mmaps[key] = mapping
+                self._mmaps.move_to_end(key)
+                while len(self._mmaps) > self._mmap_cache_max:
+                    _, old = self._mmaps.popitem(last=False)
+                    evicted.append(old)
+            if offset + length > len(mapping):
+                raise NotMappable(
+                    "backing file is shorter than the member extent; use read() instead"
+                )
+            view = memoryview(mapping)[offset:offset + length]
+        for old in evicted:
+            if not old.closed:
+                try:
+                    old.close()
+                except BufferError:
+                    pass
+        return view
 
     def iter(
         self, prefix: str = "/", order: Literal["archive", "name"] = "archive"
@@ -168,11 +210,23 @@ class Archive:
         self._native.extract(list(members), os.fspath(dest), existing)
 
     def close(self) -> None:
-        """Release the Session, idempotently; new operations raise ValueError.
+        """Release the Session and cached mmaps, idempotently; new operations raise ValueError.
 
         Existing mmap views remain valid while their backing file is unchanged.
         """
+        with self._mmap_lock:
+            self._closed = True
+            mmaps = list(self._mmaps.values())
+            self._mmaps.clear()
         self._native.close()
+        for mapping in mmaps:
+            if not mapping.closed:
+                try:
+                    mapping.close()
+                except BufferError:
+                    # Caller still holds an exported memoryview; Python will
+                    # unmap the backing mmap once all views are released.
+                    pass
         self._process_options.pop("password", None)
 
     def __enter__(self) -> Archive:
@@ -184,16 +238,14 @@ class Archive:
 
 
 class _MemberFile(io.RawIOBase):
-    """Binary archive stream; a lock protects the independent file position."""
+    """Binary archive stream backed by a persistent native MemberHandle."""
 
-    def __init__(self, archive: Archive, path: str, size: int) -> None:
+    def __init__(self, archive: Archive, path: str, handle: _native.MemberHandle) -> None:
         super().__init__()
         self._archive = archive
+        self._handle = handle
         self.name = path
         self.mode = "rb"
-        self._size = size
-        self._position = 0
-        self._lock = threading.RLock()
 
     def _check(self) -> None:
         self._checkClosed()
@@ -212,64 +264,45 @@ class _MemberFile(io.RawIOBase):
         return False
 
     def read(self, size: int = -1) -> bytes:
-        with self._lock:
-            self._check()
-            size = -1 if size is None else operator.index(size)
-            if size < 0:
-                size = -1
-            data = self._archive.read(self.name, self._position, size)
-            self._position += len(data)
-            return data
+        self._check()
+        size = -1 if size is None else operator.index(size)
+        if size < 0:
+            size = -1
+        return self._handle.read(size)
 
     def readinto(self, buffer: object) -> int:
-        with self._lock:
-            self._check()
-            with memoryview(buffer) as view:
-                if view.readonly:
-                    raise TypeError("readinto() requires a writable buffer")
-                with view.cast("B") as bytes_view:
-                    data = self.read(len(bytes_view))
-                    bytes_view[:len(data)] = data
-                    return len(data)
+        self._check()
+        return self._handle.readinto(buffer)
 
     def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
-        with self._lock:
-            self._check()
-            offset, whence = operator.index(offset), operator.index(whence)
-            if whence == os.SEEK_SET:
-                position = offset
-            elif whence == os.SEEK_CUR:
-                position = self._position + offset
-            elif whence == os.SEEK_END:
-                position = self._size + offset
-            else:
-                raise ValueError("invalid whence")
-            if position < 0:
-                raise ValueError("negative seek position")
-            self._position = position
-            return position
+        self._check()
+        return self._handle.seek(operator.index(offset), operator.index(whence))
 
     def tell(self) -> int:
-        with self._lock:
-            self._check()
-            return self._position
+        self._check()
+        return self._handle.tell()
 
     def close(self) -> None:
-        with self._lock:
-            super().close()
+        self._handle.close()
+        super().close()
 
 
 def open(
     path_or_url: Path, *, password: Optional[str] = None,
     index: Optional[Path] = None, recursive: bool = False, parallelization: int = 1,
+    recreate: Optional[Literal["if_invalid", "never", "always"]] = None,
+    read_only: bool = False,
 ) -> Archive:
     """Open a local archive or any URL scheme supported by Session.
 
-    index=None or 'temp' uses a temporary disk index, deleted on close();
+    index=None or 'temp' uses a temporary disk index, deleted on close() (when
+    recreate='never' or read_only=True, index=None defaults to 'sidecar');
     'sidecar' uses the sibling index; any other path selects an explicit index.
-    recursive enables nested archives. parallelization=0 uses available CPUs;
-    the default is one codec thread. Remote credentials follow Session's usual
-    environment and configuration, with password for encrypted archives.
+    recreate='never' or read_only=True opens a prepared index lock-free
+    (immutable=1) without rebuilding. recursive enables nested archives.
+    parallelization=0 uses available CPUs; the default is one codec thread.
+    Remote credentials follow Session's usual environment and configuration,
+    with password for encrypted archives.
     """
     parallelization = operator.index(parallelization)
     if parallelization < 0 or parallelization > 2**32 - 1:
@@ -281,4 +314,5 @@ def open(
         source, password=password,
         index=None if index is None else _path(index),
         recursive=recursive, parallelization=parallelization,
+        recreate=recreate, read_only=read_only,
     ), source, {"password": password, "recursive": recursive, "parallelization": parallelization})

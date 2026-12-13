@@ -618,3 +618,163 @@ fn regression_parallelization_one_and_four_reads_multiframe_zstd_tar() {
         }
     }
 }
+
+/// Regression: `Session::member_extent` generalizes to local folders, plain
+/// single files, and `.safetensors` tensor payloads while rejecting inline JSON
+/// sidecars, directories, and symlinks.
+#[test]
+fn regression_member_extent_folder_single_file_and_tensors() {
+    // 1. Local folder
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("folder");
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    let fpath = root.join("sub/data.bin");
+    std::fs::write(&fpath, b"folder-payload-1234").unwrap();
+    let session = Session::open(OpenRequest {
+        source: SourceSpec::Path(root.clone()),
+        index: IndexPolicy::Memory,
+        explicit_index: None,
+        extra_dirs: Vec::new(),
+        password: None,
+        recursive: false,
+        recursion_depth: None,
+        parallelization: Default::default(),
+        recreate: Recreate::IfInvalid,
+    })
+    .unwrap();
+    let ext = session
+        .member_extent("/sub/data.bin")
+        .unwrap()
+        .expect("folder regular file extent");
+    assert_eq!(ext.file, fpath.canonicalize().unwrap());
+    assert_eq!(ext.offset, 0);
+    assert_eq!(ext.len, b"folder-payload-1234".len() as u64);
+    assert_eq!(session.member_extent("/sub").unwrap(), None);
+
+    // 2. Local plain single file
+    let single = dir.path().join("plain.bin");
+    std::fs::write(&single, b"single-file-bytes").unwrap();
+    let session = Session::open(OpenRequest {
+        source: SourceSpec::Path(single.clone()),
+        index: IndexPolicy::Memory,
+        explicit_index: None,
+        extra_dirs: Vec::new(),
+        password: None,
+        recursive: false,
+        recursion_depth: None,
+        parallelization: Default::default(),
+        recreate: Recreate::IfInvalid,
+    })
+    .unwrap();
+    let ext = session
+        .member_extent("/plain.bin")
+        .unwrap()
+        .expect("single-file extent");
+    assert_eq!(ext.file, single.canonicalize().unwrap());
+    assert_eq!(ext.offset, 0);
+    assert_eq!(ext.len, b"single-file-bytes".len() as u64);
+
+    // 3. Local .safetensors container (when `tensors` feature is enabled)
+    #[cfg(feature = "tensors")]
+    {
+        let st = dir.path().join("model.safetensors");
+        let tensor_bytes: Vec<u8> = (0u8..16).collect();
+        let header = format!(
+            r#"{{"layer.weight":{{"dtype":"U8","shape":[16],"data_offsets":[0,{}]}}}}"#,
+            tensor_bytes.len()
+        );
+        let mut blob = Vec::new();
+        blob.extend_from_slice(&(header.len() as u64).to_le_bytes());
+        blob.extend_from_slice(header.as_bytes());
+        let data_start = blob.len() as u64;
+        blob.extend_from_slice(&tensor_bytes);
+        std::fs::write(&st, &blob).unwrap();
+
+        let session = Session::open(request(&st)).unwrap();
+        let ext = session
+            .member_extent("/layer/weight")
+            .unwrap()
+            .expect("safetensors payload extent");
+        assert_eq!(ext.file, st.canonicalize().unwrap());
+        assert_eq!(ext.offset, data_start);
+        assert_eq!(ext.len, tensor_bytes.len() as u64);
+        assert_eq!(read_member(&session, "/layer/weight", 16), tensor_bytes);
+        // Inline JSON sidecars and generated directories are not contiguous file extents.
+        assert_eq!(session.member_extent("/layer/weight.json").unwrap(), None);
+        assert_eq!(session.member_extent("/__metadata__.json").unwrap(), None);
+        assert_eq!(session.member_extent("/layer").unwrap(), None);
+    }
+}
+
+/// Regression: `Recreate::Never` validates tarstats via catalog-only prepared
+/// open without loading MemIndex twice, and fails closed on missing/mismatched
+/// indexes.
+#[test]
+fn regression_recreate_never_prepared_index_opens_and_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("prep.tar");
+    std::fs::write(&archive, tar_bytes(&[member("a.txt", b"prepared-ok")])).unwrap();
+    let idx = dir.path().join("prep.tar.index.sqlite");
+
+    // Missing index with Recreate::Never -> NotFound.
+    let missing_err = Session::open(OpenRequest {
+        source: SourceSpec::Path(archive.clone()),
+        index: IndexPolicy::Explicit,
+        explicit_index: Some(idx.clone()),
+        extra_dirs: Vec::new(),
+        password: None,
+        recursive: false,
+        recursion_depth: None,
+        parallelization: Default::default(),
+        recreate: Recreate::Never,
+    });
+    assert!(matches!(missing_err, Err(Error::NotFound)));
+
+    // Build and finalize prepared index.
+    let s1 = Session::open(OpenRequest {
+        source: SourceSpec::Path(archive.clone()),
+        index: IndexPolicy::Explicit,
+        explicit_index: Some(idx.clone()),
+        extra_dirs: Vec::new(),
+        password: None,
+        recursive: false,
+        recursion_depth: None,
+        parallelization: Default::default(),
+        recreate: Recreate::IfInvalid,
+    })
+    .unwrap();
+    drop(s1);
+    ratarmount_index::SqliteIndex::finalize_prepared(&idx).unwrap();
+
+    // Open with Recreate::Never succeeds and reads member bytes.
+    let s2 = Session::open(OpenRequest {
+        source: SourceSpec::Path(archive.clone()),
+        index: IndexPolicy::Explicit,
+        explicit_index: Some(idx.clone()),
+        extra_dirs: Vec::new(),
+        password: None,
+        recursive: false,
+        recursion_depth: None,
+        parallelization: Default::default(),
+        recreate: Recreate::Never,
+    })
+    .unwrap();
+    assert_eq!(s2.catalog_has_mem_index(), Some(false));
+    assert_eq!(read_member(&s2, "/a.txt", 32), b"prepared-ok");
+    drop(s2);
+
+    // Mutate archive size -> Recreate::Never rejects with CorruptIndex.
+    std::fs::write(&archive, tar_bytes(&[member("a.txt", b"changed-length!!")])).unwrap();
+    let bad = Session::open(OpenRequest {
+        source: SourceSpec::Path(archive),
+        index: IndexPolicy::Explicit,
+        explicit_index: Some(idx),
+        extra_dirs: Vec::new(),
+        password: None,
+        recursive: false,
+        recursion_depth: None,
+        parallelization: Default::default(),
+        recreate: Recreate::Never,
+    });
+    assert!(matches!(bad, Err(Error::CorruptIndex(_))));
+}

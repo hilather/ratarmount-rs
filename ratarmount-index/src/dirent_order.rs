@@ -51,7 +51,7 @@ pub fn cmp_offset_then_name(
     }
 }
 
-fn offset_sort_key(oh: Option<i64>) -> Option<i64> {
+pub(crate) fn offset_sort_key(oh: Option<i64>) -> Option<i64> {
     match oh {
         Some(v) if v >= 0 => Some(v),
         _ => None,
@@ -92,7 +92,7 @@ fn is_dumpdir_tombstone(linkname: &str) -> bool {
 /// Payload members for sequential open: newest-wins regular files, not dirs,
 /// not dumpdir tombstones, not generated, not TAR hardlinks (`S_IFREG` +
 /// nonempty `linkname`).
-fn is_payload_regular(mode: u32, linkname: &str, isgenerated: bool) -> bool {
+pub(crate) fn is_payload_regular(mode: u32, linkname: &str, isgenerated: bool) -> bool {
     if isgenerated || is_dumpdir_tombstone(linkname) {
         return false;
     }
@@ -104,6 +104,60 @@ fn is_payload_regular(mode: u32, linkname: &str, isgenerated: bool) -> bool {
     }
     true
 }
+
+const OFFSET_PAGE_REAL_SQL: &str = r#"
+WITH candidates AS (
+  SELECT f.*, f.rowid AS version_rowid,
+    CASE WHEN path = '' OR path = '/' THEN '/' || name
+         ELSE path || '/' || name END AS fullpath
+  FROM "files" AS f
+)
+SELECT path, name, offsetheader, offset, size, mode,
+       istar, issparse, isgenerated, recursiondepth
+FROM candidates AS f
+WHERE offsetheader >= ?3 AND (offsetheader > ?3 OR fullpath > ?4)
+  AND name != ''
+  AND (mode & ?1) = ?2
+  AND COALESCE(linkname, '') = ''
+  AND COALESCE(isgenerated, 0) = 0
+  AND NOT EXISTS (
+    SELECT 1 FROM "files" AS newer
+    WHERE newer.path = f.path AND newer.name = f.name
+      AND (newer.offsetheader > f.offsetheader
+           OR (f.offsetheader IS NULL AND newer.offsetheader IS NOT NULL)
+           OR (newer.offsetheader IS f.offsetheader
+               AND newer.rowid > f.version_rowid))
+  )
+ORDER BY offsetheader, fullpath
+LIMIT ?5
+"#;
+
+const OFFSET_PAGE_UNKNOWN_SQL: &str = r#"
+WITH candidates AS (
+  SELECT f.*, f.rowid AS version_rowid,
+    CASE WHEN path = '' OR path = '/' THEN '/' || name
+         ELSE path || '/' || name END AS fullpath
+  FROM "files" AS f
+)
+SELECT path, name, offsetheader, offset, size, mode,
+       istar, issparse, isgenerated, recursiondepth
+FROM candidates AS f
+WHERE (offsetheader IS NULL OR offsetheader < 0) AND fullpath > ?4
+  AND name != ''
+  AND (mode & ?1) = ?2
+  AND COALESCE(linkname, '') = ''
+  AND COALESCE(isgenerated, 0) = 0
+  AND NOT EXISTS (
+    SELECT 1 FROM "files" AS newer
+    WHERE newer.path = f.path AND newer.name = f.name
+      AND (newer.offsetheader > f.offsetheader
+           OR (f.offsetheader IS NULL AND newer.offsetheader IS NOT NULL)
+           OR (newer.offsetheader IS f.offsetheader
+               AND newer.rowid > f.version_rowid))
+  )
+ORDER BY fullpath
+LIMIT ?5
+"#;
 
 impl SqliteIndex {
     /// Prepare the optional archive-order index once, without changing paging
@@ -195,24 +249,10 @@ impl SqliteIndex {
     /// Not a concatenation of per-directory offset lists. Dumpdir is newest-wins
     /// including tombstones, then omit. Hardlinks and generated rows are dropped.
     pub fn list_visible_files_by_offset(&self) -> Result<Vec<VisibleMember>> {
-        let mut members = if let Some(mem) = &self.mem {
-            mem.newest_dirents()
-                .into_iter()
-                .filter_map(|(path, d)| {
-                    if is_payload_regular(d.mode, &d.linkname, d.cookie.isgenerated) {
-                        Some(VisibleMember {
-                            path,
-                            name: d.name,
-                            cookie: d.cookie,
-                        })
-                    } else {
-                        None
-                    }
-                })
-                .collect()
-        } else {
-            self.sql_visible_newest_payloads()?
-        };
+        if let Some(mem) = &self.mem {
+            return Ok(mem.visible_files_by_offset());
+        }
+        let mut members = self.sql_visible_newest_payloads()?;
         members.sort_by(|a, b| {
             cmp_offset_then_name(
                 cookie_offset_key(&a.cookie),
@@ -224,7 +264,7 @@ impl SqliteIndex {
         Ok(members)
     }
 
-    /// Bounded SQL keyset page of the same newest-wins payload set as
+    /// Bounded keyset page of the same newest-wins payload set as
     /// [`Self::list_visible_files_by_offset`]. `after` is exclusive
     /// `(offsetheader, fullpath)`; unknown/negative offsets sort last as `None`.
     ///
@@ -245,8 +285,11 @@ impl SqliteIndex {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        self.prepare_offset_order_index(false);
         let limit = limit.min(MAX_DIR_PAGE + 1);
+        if let Some(mem) = &self.mem {
+            return Ok(mem.visible_files_by_offset_page(after, limit));
+        }
+        self.prepare_offset_order_index(false);
         let (after_offset, after_path) = after.unwrap_or((None, ""));
         let after_offset = offset_sort_key(after_offset);
         let unknown_only = after.is_some() && after_offset.is_none();
@@ -259,46 +302,12 @@ impl SqliteIndex {
                 if (!unknown && unknown_only) || out.len() == limit as usize {
                     continue;
                 }
-                let (keyset, order) = if unknown {
-                    (
-                        "(offsetheader IS NULL OR offsetheader < 0) AND fullpath > ?4",
-                        "fullpath",
-                    )
+                let sql = if unknown {
+                    OFFSET_PAGE_UNKNOWN_SQL
                 } else {
-                    (
-                        "offsetheader >= ?3 AND (offsetheader > ?3 OR fullpath > ?4)",
-                        "offsetheader, fullpath",
-                    )
+                    OFFSET_PAGE_REAL_SQL
                 };
-                let sql = format!(
-                    r#"
-                    WITH candidates AS (
-                      SELECT f.*, f.rowid AS version_rowid,
-                        CASE WHEN path = '' OR path = '/' THEN '/' || name
-                             ELSE path || '/' || name END AS fullpath
-                      FROM "files" AS f
-                    )
-                    SELECT path, name, offsetheader, offset, size, mode,
-                           istar, issparse, isgenerated, recursiondepth
-                    FROM candidates AS f
-                    WHERE {keyset}
-                      AND name != ''
-                      AND (mode & ?1) = ?2
-                      AND COALESCE(linkname, '') = ''
-                      AND COALESCE(isgenerated, 0) = 0
-                      AND NOT EXISTS (
-                        SELECT 1 FROM "files" AS newer
-                        WHERE newer.path = f.path AND newer.name = f.name
-                          AND (newer.offsetheader > f.offsetheader
-                               OR (f.offsetheader IS NULL AND newer.offsetheader IS NOT NULL)
-                               OR (newer.offsetheader IS f.offsetheader
-                                   AND newer.rowid > f.version_rowid))
-                      )
-                    ORDER BY {order}
-                    LIMIT ?5
-                    "#,
-                );
-                let mut stmt = conn.prepare_cached(&sql)?;
+                let mut stmt = conn.prepare_cached(sql)?;
                 let rows = stmt.query_map(
                     rusqlite::params![
                         i64::from(S_IFMT),
@@ -1064,5 +1073,83 @@ mod tests {
         for d in &ordered[1..] {
             assert!(d.cookie.offsetheader < 0);
         }
+    }
+
+    /// Regression: MemIndex-backed `list_visible_files_by_offset_page` must match
+    /// SQLite pagination across shadowed/multi-version entries, tombstones,
+    /// fullpath byte tie-breaking (`a-` vs `a/`), and unknown offsets.
+    #[test]
+    fn regression_offset_page_mem_index_matches_sql_and_paginates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mem-vs-sql.sqlite");
+        let mut idx = SqliteIndex::create_writable(Some(&path)).unwrap();
+        idx.insert_files_batch(&[
+            // Equal offsetheader with slash-vs-dash fullpath tie-break: "/a-/b" < "/a/z".
+            file_row("/a", "z", 100, false),
+            file_row("/a-", "b", 100, false),
+            // Multi-version file: newest offset wins.
+            file_row("", "ver.txt", 10, false),
+            file_row("", "ver.txt", 500, false),
+            // Shadowed by tombstone / directory / hardlink / generated.
+            file_row("", "tomb", 20, false),
+            file_row_link("", "tomb", 200, DUMPDIR_DELETE_LINKNAME, REG),
+            file_row("", "became-dir", 30, false),
+            file_row_link("", "became-dir", 300, "", DIR),
+            file_row("", "became-link", 40, false),
+            file_row_link("", "became-link", 400, "ver.txt", REG),
+            file_row("", "became-gen", 50, false),
+            file_row("", "became-gen", 450, true),
+            // Regular files across depths.
+            file_row("", "zero.txt", 0, false),
+            file_row("/sub/deep", "tail.bin", 900, false),
+        ])
+        .unwrap();
+        // Also insert NULL offsetheader rows.
+        idx.with_conn(|conn| {
+            conn.execute(
+                r#"INSERT INTO files (path, name, offsetheader, offset, size, mode)
+                   VALUES ('', 'null-b', NULL, 0, 1, ?1)"#,
+                [REG],
+            )?;
+            conn.execute(
+                r#"INSERT INTO files (path, name, offsetheader, offset, size, mode)
+                   VALUES ('', 'null-a', NULL, 0, 1, ?1)"#,
+                [REG],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        idx.publish_tmp().unwrap();
+        drop(idx);
+
+        let sql_idx = SqliteIndex::open_catalog_read_only(&path).unwrap();
+        let mem_idx = SqliteIndex::open_read_only(&path).unwrap();
+        assert!(!sql_idx.has_mem_index());
+        assert!(mem_idx.has_mem_index());
+
+        let sql_all = sql_idx.list_visible_files_by_offset().unwrap();
+        let mem_all = mem_idx.list_visible_files_by_offset().unwrap();
+        assert_eq!(mem_all, sql_all);
+        assert_eq!(
+            visible_names(&mem_all),
+            [
+                "/zero.txt",
+                "/a-/b",
+                "/a/z",
+                "/ver.txt",
+                "/sub/deep/tail.bin",
+                "/null-a",
+                "/null-b",
+            ]
+        );
+        for page_size in [1, 2, 3, 5, 16] {
+            let sql_pages = collect_offset_pages(&sql_idx, page_size);
+            let mem_pages = collect_offset_pages(&mem_idx, page_size);
+            assert_eq!(mem_pages, sql_pages, "page_size={page_size}");
+        }
+        assert!(mem_idx
+            .list_visible_files_by_offset_page(None, 0)
+            .unwrap()
+            .is_empty());
     }
 }

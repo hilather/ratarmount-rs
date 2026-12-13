@@ -4,8 +4,9 @@
 //! [`CompactOpenCookie`] (offsets/flags) without retaining a pre-cloned `FileInfo`
 //! per entry.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 #[cfg(test)]
 use std::cell::Cell;
@@ -19,6 +20,7 @@ thread_local! {
 
 use ratarmount_core::{CheapSearchHit, FileInfo, SQLiteIndexedTarUserData, UserData};
 
+use crate::dirent_order::{is_payload_regular, offset_sort_key, VisibleMember};
 use crate::search::{locate_pattern_matches, DEFAULT_SEARCH_LIMIT, DUMPDIR_DELETE_LINKNAME};
 use crate::FileRow;
 
@@ -472,15 +474,137 @@ impl EntrySoa {
 }
 
 // ---------------------------------------------------------------------------
-// Directory directory: name_id → version entry indices (oldest→newest)
+// Directory entries: name_id → version entry indices (oldest→newest)
 // ---------------------------------------------------------------------------
 
-type NameMap = BTreeMap<u32, Vec<u32>>;
+/// Inline single-version slot; avoids a heap `Vec` allocation per archive file.
+#[derive(Debug, Clone)]
+enum VersionSlots {
+    One(u32),
+    Many(Box<[u32]>),
+}
+
+impl VersionSlots {
+    #[inline]
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::One(idx) => std::slice::from_ref(idx),
+            Self::Many(slice) => slice,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::One(_) => 1,
+            Self::Many(slice) => slice.len(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::One(_) => false,
+            Self::Many(slice) => slice.is_empty(),
+        }
+    }
+
+    #[inline]
+    fn last(&self) -> Option<&u32> {
+        match self {
+            Self::One(idx) => Some(idx),
+            Self::Many(slice) => slice.last(),
+        }
+    }
+
+    #[inline]
+    fn get(&self, index: usize) -> Option<&u32> {
+        self.as_slice().get(index)
+    }
+
+    fn push_sorted(&mut self, idx: u32, offsetheader: &[i64]) {
+        match self {
+            Self::One(existing) => {
+                let first = *existing;
+                let mut pair = [first, idx];
+                if offsetheader[idx as usize] < offsetheader[first as usize] {
+                    pair.swap(0, 1);
+                }
+                *self = Self::Many(Box::new(pair));
+            }
+            Self::Many(existing) => {
+                let mut v = Vec::with_capacity(existing.len() + 1);
+                v.extend_from_slice(existing);
+                v.push(idx);
+                // Stable sort preserves insertion/rowid order for equal offsetheaders.
+                v.sort_by_key(|&i| offsetheader[i as usize]);
+                *self = Self::Many(v.into_boxed_slice());
+            }
+        }
+    }
+}
+
+type NameMap = BTreeMap<u32, VersionSlots>;
 
 /// One directory's name → version indices.
 #[derive(Debug, Default, Clone)]
 struct DirEntries {
     names: NameMap,
+}
+
+/// Zero-allocation byte iterator over `catalog_fullpath(path, name)`.
+struct FullpathBytes<'a> {
+    pool: &'a StringPool,
+    segs: &'a [u32],
+    seg_idx: usize,
+    name: &'a [u8],
+    cur: &'a [u8],
+    pos: usize,
+    emit_slash: bool,
+    done_segs: bool,
+}
+
+impl<'a> FullpathBytes<'a> {
+    fn new(pool: &'a StringPool, segs: &'a [u32], name: &'a str) -> Self {
+        Self {
+            pool,
+            segs,
+            seg_idx: 0,
+            name: name.as_bytes(),
+            cur: &[],
+            pos: 0,
+            emit_slash: true,
+            done_segs: false,
+        }
+    }
+}
+
+impl Iterator for FullpathBytes<'_> {
+    type Item = u8;
+
+    #[inline]
+    fn next(&mut self) -> Option<u8> {
+        if self.pos < self.cur.len() {
+            let b = self.cur[self.pos];
+            self.pos += 1;
+            return Some(b);
+        }
+        if self.emit_slash {
+            self.emit_slash = false;
+            if self.seg_idx < self.segs.len() {
+                self.cur = self.pool.get(self.segs[self.seg_idx]).as_bytes();
+                self.seg_idx += 1;
+                self.pos = 0;
+                self.emit_slash = true;
+            } else if !self.done_segs {
+                self.done_segs = true;
+                self.cur = self.name;
+                self.pos = 0;
+            }
+            return Some(b'/');
+        }
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -499,6 +623,9 @@ pub struct MemIndex {
     count: u64,
     /// Layout contracts for tests.
     sharded: bool,
+    /// Lazily populated visible payload rows `(soa_idx, path_id, name_id)` sorted
+    /// by `(offset_sort_key(offsetheader), fullpath)` for O(log N + P) paging.
+    offset_order_cache: OnceLock<Arc<[(u32, u32, u32)]>>,
 }
 
 impl MemIndex {
@@ -701,7 +828,7 @@ impl MemIndex {
                 if name.is_empty() {
                     continue;
                 }
-                for &soa_idx in versions {
+                for &soa_idx in versions.as_slice() {
                     if hits.len() >= DEFAULT_SEARCH_LIMIT {
                         break;
                     }
@@ -793,39 +920,119 @@ impl MemIndex {
         }
     }
 
-    /// Newest-wins row per `(path, name)` across every directory (`versions.last()`).
-    ///
-    /// Includes dumpdir tombstones and generated rows so callers can apply the
-    /// same newest-then-filter rules as mount APIs. Empty names are skipped.
-    pub(crate) fn newest_dirents(&self) -> Vec<(String, IndexDirent)> {
-        let mut out = Vec::new();
-        for pid in self.all_path_ids() {
-            let path_str = self.paths.flat_string_for_export(&self.pool, pid);
-            let Some(de) = self.dir_entries(pid) else {
-                continue;
-            };
-            for (&nid, versions) in &de.names {
-                let Some(&idx) = versions.last() else {
+    /// Lazily built sorted index of visible payload entries `(soa_idx, path_id, name_id)`.
+    fn offset_ordered_visible(&self) -> &Arc<[(u32, u32, u32)]> {
+        self.offset_order_cache.get_or_init(|| {
+            let mut entries: Vec<(u32, u32, u32)> = Vec::new();
+            for pid in self.all_path_ids() {
+                let Some(de) = self.dir_entries(pid) else {
                     continue;
                 };
-                let i = idx as usize;
-                let name = self.pool.get(nid).to_string();
-                if name.is_empty() {
-                    continue;
+                for (&nid, versions) in &de.names {
+                    let Some(&soa_idx) = versions.last() else {
+                        continue;
+                    };
+                    let name = self.pool.get(nid);
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let i = soa_idx as usize;
+                    if is_payload_regular(
+                        self.soa.mode[i],
+                        self.pool.get(self.soa.linkname_id[i]),
+                        self.soa.flags[i] & 4 != 0,
+                    ) {
+                        entries.push((soa_idx, pid, nid));
+                    }
                 }
-                out.push((
-                    path_str.clone(),
-                    IndexDirent {
-                        name,
-                        mode: self.soa.mode[i],
-                        size: self.soa.size[i],
-                        linkname: self.pool.get(self.soa.linkname_id[i]).to_string(),
-                        cookie: self.soa.open_cookie(idx),
-                    },
-                ));
+            }
+            entries.sort_by(|&(a_idx, a_pid, a_nid), &(b_idx, b_pid, b_nid)| {
+                let a_oh = offset_sort_key(Some(self.soa.offsetheader[a_idx as usize]));
+                let b_oh = offset_sort_key(Some(self.soa.offsetheader[b_idx as usize]));
+                match (a_oh, b_oh) {
+                    (Some(a), Some(b)) => a
+                        .cmp(&b)
+                        .then_with(|| self.cmp_entry_fullpaths(a_pid, a_nid, b_pid, b_nid)),
+                    (Some(_), None) => Ordering::Less,
+                    (None, Some(_)) => Ordering::Greater,
+                    (None, None) => self.cmp_entry_fullpaths(a_pid, a_nid, b_pid, b_nid),
+                }
+            });
+            Arc::from(entries.into_boxed_slice())
+        })
+    }
+
+    fn cmp_entry_fullpaths(&self, a_pid: u32, a_nid: u32, b_pid: u32, b_nid: u32) -> Ordering {
+        let a = FullpathBytes::new(&self.pool, self.paths.segs(a_pid), self.pool.get(a_nid));
+        let b = FullpathBytes::new(&self.pool, self.paths.segs(b_pid), self.pool.get(b_nid));
+        a.cmp(b)
+    }
+
+    fn cmp_entry_to_offset_key(
+        &self,
+        soa_idx: u32,
+        pid: u32,
+        nid: u32,
+        after_oh: Option<i64>,
+        after_path: &str,
+    ) -> Ordering {
+        let entry_oh = offset_sort_key(Some(self.soa.offsetheader[soa_idx as usize]));
+        match (entry_oh, after_oh) {
+            (Some(a), Some(b)) => a.cmp(&b).then_with(|| {
+                FullpathBytes::new(&self.pool, self.paths.segs(pid), self.pool.get(nid))
+                    .cmp(after_path.bytes())
+            }),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => {
+                FullpathBytes::new(&self.pool, self.paths.segs(pid), self.pool.get(nid))
+                    .cmp(after_path.bytes())
             }
         }
-        out
+    }
+
+    fn visible_member_at(&self, soa_idx: u32, pid: u32, nid: u32) -> VisibleMember {
+        VisibleMember {
+            path: self.paths.flat_string_for_export(&self.pool, pid),
+            name: self.pool.get(nid).to_string(),
+            cookie: self.soa.open_cookie(soa_idx),
+        }
+    }
+
+    /// Global newest-wins visible payload members in offset order (cached).
+    pub(crate) fn visible_files_by_offset(&self) -> Vec<VisibleMember> {
+        let ordered = self.offset_ordered_visible();
+        ordered
+            .iter()
+            .map(|&(soa_idx, pid, nid)| self.visible_member_at(soa_idx, pid, nid))
+            .collect()
+    }
+
+    /// O(log N + P) keyset page over cached offset-ordered visible payload entries.
+    pub(crate) fn visible_files_by_offset_page(
+        &self,
+        after: Option<(Option<i64>, &str)>,
+        limit: u32,
+    ) -> Vec<VisibleMember> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let ordered = self.offset_ordered_visible();
+        let start = match after {
+            None => 0,
+            Some((after_oh, after_path)) => {
+                let after_key = offset_sort_key(after_oh);
+                ordered.partition_point(|&(soa_idx, pid, nid)| {
+                    self.cmp_entry_to_offset_key(soa_idx, pid, nid, after_key, after_path)
+                        != Ordering::Greater
+                })
+            }
+        };
+        let end = ordered.len().min(start.saturating_add(limit as usize));
+        ordered[start..end]
+            .iter()
+            .map(|&(soa_idx, pid, nid)| self.visible_member_at(soa_idx, pid, nid))
+            .collect()
     }
 
     fn all_path_ids(&self) -> Vec<u32> {
@@ -865,7 +1072,7 @@ impl MemIndex {
             };
             for (&nid, versions) in &de.names {
                 let name = self.pool.get(nid).to_string();
-                for &idx in versions {
+                for &idx in versions.as_slice() {
                     let i = idx as usize;
                     let f = self.soa.flags[i];
                     rows.push(FileRow::new(
@@ -933,41 +1140,15 @@ impl MemIndexBuilder {
     }
 
     pub fn push_row(&mut self, row: &FileRow) {
-        if row.name.is_empty() {
-            return;
-        }
-        let path_id = self.paths.intern_dir(&mut self.pool, &row.path);
-        let name_id = self.pool.intern_id(&row.name);
-        let link_id = self.pool.intern_id(&row.linkname);
-        let oh = row.offsetheader;
-        let key = (path_id, name_id, oh);
-
-        if let Some(&idx) = self.by_key_oh.get(&key) {
-            self.soa.replace(
-                idx,
-                oh,
-                row.offset.max(0) as u64,
-                row.size.max(0) as u64,
-                row.mtime,
-                row.mode as u32,
-                link_id,
-                row.uid.max(0) as u32,
-                row.gid.max(0) as u32,
-                row.istar,
-                row.issparse,
-                row.isgenerated,
-                row.recursiondepth.max(0) as u32,
-            );
-            return;
-        }
-
-        let idx = self.soa.push(
-            oh,
+        self.push_raw_row(
+            &row.path,
+            &row.name,
+            row.offsetheader,
             row.offset.max(0) as u64,
             row.size.max(0) as u64,
             row.mtime,
             row.mode as u32,
-            link_id,
+            &row.linkname,
             row.uid.max(0) as u32,
             row.gid.max(0) as u32,
             row.istar,
@@ -975,17 +1156,79 @@ impl MemIndexBuilder {
             row.isgenerated,
             row.recursiondepth.max(0) as u32,
         );
+    }
+
+    /// Stream one row directly from borrowed slices (avoids intermediate `FileRow` / `String`s).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn push_raw_row(
+        &mut self,
+        path: &str,
+        name: &str,
+        offsetheader: i64,
+        offset: u64,
+        size: u64,
+        mtime: f64,
+        mode: u32,
+        linkname: &str,
+        uid: u32,
+        gid: u32,
+        istar: bool,
+        issparse: bool,
+        isgenerated: bool,
+        recursiondepth: u32,
+    ) {
+        if name.is_empty() {
+            return;
+        }
+        let path_id = self.paths.intern_dir(&mut self.pool, path);
+        let name_id = self.pool.intern_id(name);
+        let link_id = self.pool.intern_id(linkname);
+        let oh = offsetheader;
+        let key = (path_id, name_id, oh);
+
+        if let Some(&idx) = self.by_key_oh.get(&key) {
+            self.soa.replace(
+                idx,
+                oh,
+                offset,
+                size,
+                mtime,
+                mode,
+                link_id,
+                uid,
+                gid,
+                istar,
+                issparse,
+                isgenerated,
+                recursiondepth,
+            );
+            return;
+        }
+
+        let idx = self.soa.push(
+            oh,
+            offset,
+            size,
+            mtime,
+            mode,
+            link_id,
+            uid,
+            gid,
+            istar,
+            issparse,
+            isgenerated,
+            recursiondepth,
+        );
         self.by_key_oh.insert(key, idx);
-        let versions = self
-            .dirs
-            .entry(path_id)
-            .or_default()
-            .names
-            .entry(name_id)
-            .or_default();
-        versions.push(idx);
-        // keep versions sorted by offsetheader
-        versions.sort_by_key(|&i| self.soa.offsetheader[i as usize]);
+        let names = &mut self.dirs.entry(path_id).or_default().names;
+        match names.entry(name_id) {
+            std::collections::btree_map::Entry::Vacant(e) => {
+                e.insert(VersionSlots::One(idx));
+            }
+            std::collections::btree_map::Entry::Occupied(mut e) => {
+                e.get_mut().push_sorted(idx, &self.soa.offsetheader);
+            }
+        }
         self.count += 1;
     }
 
@@ -1019,37 +1262,35 @@ impl MemIndexBuilder {
             shards,
             count: self.count,
             sharded,
+            offset_order_cache: OnceLock::new(),
         }
     }
 }
 
 /// Build from ordered SQL rows (warm open).
+#[allow(dead_code)]
 pub fn mem_index_from_sql_rows<I>(rows: I) -> MemIndex
 where
     I: IntoIterator<Item = SqlMemRow>,
 {
     let mut b = MemIndexBuilder::new();
     for r in rows {
-        if r.name.is_empty() {
-            continue;
-        }
-        b.push_row(&FileRow::new(
-            r.path,
-            r.name,
+        b.push_raw_row(
+            &r.path,
+            &r.name,
             r.offsetheader,
-            r.offset as i64,
-            r.size as i64,
+            r.offset,
+            r.size,
             r.mtime,
-            r.mode as i64,
-            0,
-            r.linkname,
-            r.uid as i64,
-            r.gid as i64,
+            r.mode,
+            &r.linkname,
+            r.uid,
+            r.gid,
             r.istar,
             r.issparse,
             r.isgenerated,
-            r.recursiondepth as i64,
-        ));
+            r.recursiondepth,
+        );
     }
     b.finish()
 }
@@ -1481,5 +1722,254 @@ mod tests {
             "fat list() FileInfo count == N"
         );
         assert_eq!(listed.len(), n as usize);
+    }
+
+    /// Regression: inline `VersionSlots::One` and `VersionSlots::Many` keep
+    /// single-version files allocation-free while matching multi-version lookup,
+    /// version ordering, replace, and streaming load semantics.
+    #[test]
+    fn regression_version_slots_inline_single_and_multi_version_parity() {
+        assert!(
+            std::mem::size_of::<VersionSlots>() <= 16,
+            "VersionSlots should stay niche-packed at 16 bytes, got {}",
+            std::mem::size_of::<VersionSlots>()
+        );
+        let mut b = MemIndexBuilder::new();
+        b.push_raw_row(
+            "",
+            "single.txt",
+            100,
+            612,
+            5,
+            1.0,
+            0o100644,
+            "",
+            0,
+            0,
+            true,
+            false,
+            false,
+            0,
+        );
+        // Out-of-order multi-version + replace of middle version.
+        b.push_raw_row(
+            "/d",
+            "multi.txt",
+            300,
+            812,
+            30,
+            3.0,
+            0o100644,
+            "",
+            0,
+            0,
+            true,
+            false,
+            false,
+            0,
+        );
+        b.push_raw_row(
+            "/d",
+            "multi.txt",
+            100,
+            612,
+            10,
+            1.0,
+            0o100644,
+            "",
+            0,
+            0,
+            true,
+            false,
+            false,
+            0,
+        );
+        b.push_raw_row(
+            "/d",
+            "multi.txt",
+            200,
+            712,
+            20,
+            2.0,
+            0o100644,
+            "",
+            0,
+            0,
+            true,
+            false,
+            false,
+            0,
+        );
+        b.push_raw_row(
+            "/d",
+            "multi.txt",
+            200,
+            712,
+            22,
+            2.5,
+            0o100644,
+            "",
+            0,
+            0,
+            true,
+            false,
+            false,
+            0,
+        );
+        let mem = b.finish();
+        assert_eq!(mem.count(), 4);
+        assert_eq!(mem.version_count("", "single.txt"), 1);
+        assert_eq!(mem.version_count("/d", "multi.txt"), 3);
+        assert_eq!(mem.lookup("", "single.txt", 0).unwrap().size, 5);
+        assert_eq!(mem.lookup("", "single.txt", 1).unwrap().size, 5);
+        // Newest-first (<=0) and oldest-first (>0) version selection.
+        assert_eq!(mem.lookup("/d", "multi.txt", 0).unwrap().size, 30);
+        assert_eq!(mem.lookup("/d", "multi.txt", -1).unwrap().size, 22);
+        assert_eq!(mem.lookup("/d", "multi.txt", -2).unwrap().size, 10);
+        assert_eq!(mem.lookup("/d", "multi.txt", 1).unwrap().size, 10);
+        assert_eq!(mem.lookup("/d", "multi.txt", 2).unwrap().size, 22);
+        assert_eq!(mem.lookup("/d", "multi.txt", 3).unwrap().size, 30);
+        assert!(mem.lookup("/d", "multi.txt", 4).is_none());
+        // Export preserves all versions.
+        let exported = mem.export_file_rows();
+        assert_eq!(exported.len(), 4);
+        // Direct SQL-row streaming builder matches FileRow builder.
+        let mem_from_sql = mem_index_from_sql_rows(vec![
+            SqlMemRow {
+                path: "".into(),
+                name: "single.txt".into(),
+                offsetheader: 100,
+                offset: 612,
+                size: 5,
+                mtime: 1.0,
+                mode: 0o100644,
+                linkname: "".into(),
+                uid: 0,
+                gid: 0,
+                istar: true,
+                issparse: false,
+                isgenerated: false,
+                recursiondepth: 0,
+            },
+            SqlMemRow {
+                path: "/d".into(),
+                name: "multi.txt".into(),
+                offsetheader: 100,
+                offset: 612,
+                size: 10,
+                mtime: 1.0,
+                mode: 0o100644,
+                linkname: "".into(),
+                uid: 0,
+                gid: 0,
+                istar: true,
+                issparse: false,
+                isgenerated: false,
+                recursiondepth: 0,
+            },
+            SqlMemRow {
+                path: "/d".into(),
+                name: "multi.txt".into(),
+                offsetheader: 200,
+                offset: 712,
+                size: 22,
+                mtime: 2.5,
+                mode: 0o100644,
+                linkname: "".into(),
+                uid: 0,
+                gid: 0,
+                istar: true,
+                issparse: false,
+                isgenerated: false,
+                recursiondepth: 0,
+            },
+            SqlMemRow {
+                path: "/d".into(),
+                name: "multi.txt".into(),
+                offsetheader: 300,
+                offset: 812,
+                size: 30,
+                mtime: 3.0,
+                mode: 0o100644,
+                linkname: "".into(),
+                uid: 0,
+                gid: 0,
+                istar: true,
+                issparse: false,
+                isgenerated: false,
+                recursiondepth: 0,
+            },
+        ]);
+        assert_eq!(mem.list_dirents("/d"), mem_from_sql.list_dirents("/d"));
+        assert_eq!(mem.list_dirents(""), mem_from_sql.list_dirents(""));
+        assert_eq!(
+            mem.visible_files_by_offset(),
+            mem_from_sql.visible_files_by_offset()
+        );
+    }
+
+    /// Regression: a file with both a NULL (`-1`) and non-NULL (`>= 0`)
+    /// `offsetheader` row must sort `-1` before `>= 0` so the real offset wins
+    /// regardless of insertion order.
+    #[test]
+    fn regression_version_slots_null_and_nonnull_offsetheader_ordering() {
+        for insert_null_first in [true, false] {
+            let mut b = MemIndexBuilder::new();
+            let null_row = (
+                "/d",
+                "mixed.txt",
+                -1i64,
+                0u64,
+                11u64,
+                1.0,
+                0o100644u32,
+                "",
+                0u32,
+                0u32,
+                false,
+                false,
+                false,
+                0u32,
+            );
+            let real_row = (
+                "/d",
+                "mixed.txt",
+                0i64,
+                512u64,
+                99u64,
+                2.0,
+                0o100644u32,
+                "",
+                0u32,
+                0u32,
+                true,
+                false,
+                false,
+                0u32,
+            );
+            let pair = if insert_null_first {
+                [null_row, real_row]
+            } else {
+                [real_row, null_row]
+            };
+            for r in pair {
+                b.push_raw_row(
+                    r.0, r.1, r.2, r.3, r.4, r.5, r.6, r.7, r.8, r.9, r.10, r.11, r.12, r.13,
+                );
+            }
+            let mem = b.finish();
+            assert_eq!(mem.version_count("/d", "mixed.txt"), 2);
+            // Newest version (0) is the real offsetheader=0 (size=99); oldest (1) is -1 (size=11).
+            let newest = mem.lookup_open_cookie("/d", "mixed.txt", 0).unwrap();
+            assert_eq!(newest.offsetheader, 0);
+            assert_eq!(newest.size, 99);
+            let oldest = mem.lookup_open_cookie("/d", "mixed.txt", 1).unwrap();
+            assert_eq!(oldest.offsetheader, -1);
+            assert_eq!(oldest.size, 11);
+            let visible = mem.visible_files_by_offset();
+            assert_eq!(visible.len(), 1);
+            assert_eq!(visible[0].cookie.offsetheader, 0);
+            assert_eq!(visible[0].cookie.size, 99);
+        }
     }
 }

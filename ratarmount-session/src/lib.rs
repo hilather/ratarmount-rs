@@ -41,7 +41,9 @@ pub use error::Error;
 pub use http::{HttpHandle, DEFAULT_HTTP_BIND};
 pub use index_job::IndexJob;
 pub use locate::{query_index, split_fts_pattern, DEFAULT_FIND_PAGE};
-pub use ratarmount_core::{IndexBuildHooks, IndexBuildTick, ParallelizationSpec};
+pub use ratarmount_core::{
+    is_dir_mode, FileInfo, IndexBuildHooks, IndexBuildTick, ParallelizationSpec,
+};
 pub use ratarmount_index::IndexLocation;
 pub use read::RangeReader;
 pub use resolve::resolve_index;
