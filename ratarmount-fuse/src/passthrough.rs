@@ -429,14 +429,59 @@ pub(super) mod linux {
 
     fn copy_range(extent: &BackingExtent, file: &File, start: u64) -> io::Result<()> {
         let mut offset = start;
-        let mut buf = vec![0; 128 * 1024];
+        // Prefer in-kernel copy_file_range to avoid userspace bounce buffers;
+        // fall back to 128 KiB pread/pwrite on unsupported filesystems/errnos.
         while offset < extent.len {
-            let n = (extent.len - offset).min(buf.len() as u64) as usize;
-            extent
-                .file
-                .read_exact_at(&mut buf[..n], extent.offset + offset)?;
-            file.write_all_at(&buf[..n], offset)?;
-            offset += n as u64;
+            let (Some(mut src_off), Some(mut dst_off)) = (
+                extent
+                    .offset
+                    .checked_add(offset)
+                    .and_then(|o| libc::loff_t::try_from(o).ok()),
+                libc::loff_t::try_from(offset).ok(),
+            ) else {
+                break;
+            };
+            let remaining = (extent.len - offset).min(usize::MAX as u64) as usize;
+            let rc = unsafe {
+                libc::copy_file_range(
+                    extent.file.as_raw_fd(),
+                    &mut src_off,
+                    file.as_raw_fd(),
+                    &mut dst_off,
+                    remaining,
+                    0,
+                )
+            };
+            if rc > 0 {
+                offset += rc as u64;
+                continue;
+            }
+            if rc == 0 {
+                // Unexpected short copy before extent.len; let fallback surface UnexpectedEof.
+                break;
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if matches!(
+                err.raw_os_error(),
+                Some(libc::EXDEV | libc::ENOSYS | libc::EOPNOTSUPP | libc::EINVAL | libc::EPERM)
+            ) {
+                break;
+            }
+            return Err(err);
+        }
+        if offset < extent.len {
+            let mut buf = vec![0; 128 * 1024];
+            while offset < extent.len {
+                let n = (extent.len - offset).min(buf.len() as u64) as usize;
+                extent
+                    .file
+                    .read_exact_at(&mut buf[..n], extent.offset + offset)?;
+                file.write_all_at(&buf[..n], offset)?;
+                offset += n as u64;
+            }
         }
         file.set_len(extent.len)
     }
@@ -852,6 +897,38 @@ pub(super) mod linux {
             .unwrap()
             .is_some());
             assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        }
+
+        /// Regression: `copy_range` uses `copy_file_range` (with fallback) across
+        /// multi-block extents from non-zero offsets without leaking adjacent bytes.
+        #[test]
+        fn regression_passthrough_copy_range_multiblock_copy_file_range() {
+            let dir = tempfile::tempdir().unwrap();
+            let archive = tempfile::tempfile_in(dir.path()).unwrap();
+            let offset = 1536u64;
+            let len = 300_000u64; // > 2 * 128 KiB
+            let mut payload = vec![0u8; len as usize];
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b = ((i * 31 + 7) & 0xff) as u8;
+            }
+            archive
+                .write_all_at(&vec![0x11; offset as usize], 0)
+                .unwrap();
+            archive.write_all_at(&payload, offset).unwrap();
+            archive
+                .write_all_at(&vec![0xee; 4096], offset + len)
+                .unwrap();
+            let src = BackingExtent {
+                file: archive,
+                offset,
+                len,
+            };
+            let dst = tempfile::tempfile_in(dir.path()).unwrap();
+            copy_range(&src, &dst, 0).unwrap();
+            assert_eq!(dst.metadata().unwrap().len(), len);
+            let mut got = vec![0u8; len as usize];
+            dst.read_exact_at(&mut got, 0).unwrap();
+            assert_eq!(got, payload);
         }
 
         /// Regression: unsupported reflinks fall back to daemon reads or a bounded copy.

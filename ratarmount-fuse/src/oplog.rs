@@ -1,16 +1,17 @@
 //! Buffered filesystem operation journal. This is separate from the archive commit journal.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 #[expect(
     clippy::disallowed_types,
     reason = r###"internal-read:v1 {"id":"IR-E0049-T01","item":"ratarmount_fuse::oplog","disposition":"support","category":"builder-type-support","reason":"Builder type support: Import OpenOptions for append-only filesystem operation logging.","creation":{"policy":"none","basis":"This is a type/import reference; it acquires no file or directory."}}"###
 )]
 use std::fs::{File, OpenOptions};
+use std::hash::{Hash, Hasher};
 use std::io::{self, BufWriter, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -128,13 +129,137 @@ struct Handle {
     write: Ranges,
 }
 
+/// Cap distinct-path tracking when journaling is off so million-file scans
+/// keep memory bounded while preserving `files_touched` for typical workloads.
+const MAX_UNJOURNALED_TRACKED_PATHS: usize = 65_536;
+
+fn path_hash(path: &str) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    path.hash(&mut hasher);
+    hasher.finish()
+}
+
 #[derive(Default)]
-struct Stats {
-    bytes_read: u64,
-    bytes_written: u64,
-    paths: BTreeSet<String>,
-    ops: BTreeMap<String, u64>,
-    erofs_denied: u64,
+struct OpCounters {
+    open: AtomicU64,
+    read: AtomicU64,
+    write: AtomicU64,
+    readdir: AtomicU64,
+    mkdir: AtomicU64,
+    create: AtomicU64,
+    unlink: AtomicU64,
+    rmdir: AtomicU64,
+    symlink: AtomicU64,
+    rename: AtomicU64,
+    truncate: AtomicU64,
+    chmod: AtomicU64,
+    denied: AtomicU64,
+    mark: AtomicU64,
+    other: Mutex<BTreeMap<String, u64>>,
+}
+
+impl OpCounters {
+    fn bump(&self, op: &str) {
+        match op {
+            "open" => {
+                self.open.fetch_add(1, Ordering::Relaxed);
+            }
+            "read" => {
+                self.read.fetch_add(1, Ordering::Relaxed);
+            }
+            "write" => {
+                self.write.fetch_add(1, Ordering::Relaxed);
+            }
+            "readdir" => {
+                self.readdir.fetch_add(1, Ordering::Relaxed);
+            }
+            "mkdir" => {
+                self.mkdir.fetch_add(1, Ordering::Relaxed);
+            }
+            "create" => {
+                self.create.fetch_add(1, Ordering::Relaxed);
+            }
+            "unlink" => {
+                self.unlink.fetch_add(1, Ordering::Relaxed);
+            }
+            "rmdir" => {
+                self.rmdir.fetch_add(1, Ordering::Relaxed);
+            }
+            "symlink" => {
+                self.symlink.fetch_add(1, Ordering::Relaxed);
+            }
+            "rename" => {
+                self.rename.fetch_add(1, Ordering::Relaxed);
+            }
+            "truncate" => {
+                self.truncate.fetch_add(1, Ordering::Relaxed);
+            }
+            "chmod" => {
+                self.chmod.fetch_add(1, Ordering::Relaxed);
+            }
+            "denied" => {
+                self.denied.fetch_add(1, Ordering::Relaxed);
+            }
+            "mark" => {
+                self.mark.fetch_add(1, Ordering::Relaxed);
+            }
+            other => {
+                *self.other.lock().unwrap().entry(other.into()).or_default() += 1;
+            }
+        }
+    }
+
+    fn snapshot(&self) -> BTreeMap<String, u64> {
+        let mut map = self.other.lock().unwrap().clone();
+        for (name, counter) in [
+            ("chmod", &self.chmod),
+            ("create", &self.create),
+            ("denied", &self.denied),
+            ("mark", &self.mark),
+            ("mkdir", &self.mkdir),
+            ("open", &self.open),
+            ("read", &self.read),
+            ("readdir", &self.readdir),
+            ("rename", &self.rename),
+            ("rmdir", &self.rmdir),
+            ("symlink", &self.symlink),
+            ("truncate", &self.truncate),
+            ("unlink", &self.unlink),
+            ("write", &self.write),
+        ] {
+            let count = counter.load(Ordering::Relaxed);
+            if count > 0 {
+                map.insert(name.into(), count);
+            }
+        }
+        map
+    }
+}
+
+#[derive(Default)]
+struct AtomicStats {
+    bytes_read: AtomicU64,
+    bytes_written: AtomicU64,
+    erofs_denied: AtomicU64,
+    ops: OpCounters,
+    paths_count: AtomicUsize,
+    paths: Mutex<HashSet<u64>>,
+}
+
+impl AtomicStats {
+    fn touch_path(&self, path: &str, bounded: bool) {
+        if bounded && self.paths_count.load(Ordering::Relaxed) >= MAX_UNJOURNALED_TRACKED_PATHS {
+            return;
+        }
+        let h = path_hash(path);
+        let mut paths = self.paths.lock().unwrap();
+        if bounded && paths.len() >= MAX_UNJOURNALED_TRACKED_PATHS {
+            return;
+        }
+        if paths.insert(h) {
+            self.paths_count.store(paths.len(), Ordering::Relaxed);
+        }
+    }
 }
 
 struct Writer {
@@ -160,7 +285,7 @@ pub struct OpLog {
     handles: Mutex<HashMap<u64, Handle>>,
     dirs: Mutex<HashMap<u64, bool>>,
     comms: Mutex<HashMap<u32, Option<String>>>,
-    stats: Mutex<Stats>,
+    stats: AtomicStats,
 }
 
 impl Default for OpLog {
@@ -176,7 +301,7 @@ impl Default for OpLog {
             handles: Mutex::new(HashMap::new()),
             dirs: Mutex::new(HashMap::new()),
             comms: Mutex::new(HashMap::new()),
-            stats: Mutex::new(Stats::default()),
+            stats: AtomicStats::default(),
         }
     }
 }
@@ -279,7 +404,7 @@ impl OpLog {
             handles: Mutex::new(HashMap::new()),
             dirs: Mutex::new(HashMap::new()),
             comms: Mutex::new(HashMap::new()),
-            stats: Mutex::new(Stats::default()),
+            stats: AtomicStats::default(),
         }))
     }
 
@@ -287,8 +412,29 @@ impl OpLog {
         self.path.as_deref()
     }
 
+    pub fn is_journaling(&self) -> bool {
+        self.path.is_some()
+    }
+
+    /// True when recording another path could still update `files_touched` or
+    /// emit a journal record. Callers may skip path resolution on unjournaled
+    /// opens once the bounded unjournaled path set is saturated.
+    pub fn tracks_more_paths(&self) -> bool {
+        self.is_journaling()
+            || self.stats.paths_count.load(Ordering::Relaxed) < MAX_UNJOURNALED_TRACKED_PATHS
+    }
+
     fn ts(&self) -> u64 {
         self.start.elapsed().as_nanos().min(u64::MAX as u128) as u64
+    }
+
+    fn record_stats(&self, op: &str, normalized_path: &str, erofs: bool) {
+        self.stats.ops.bump(op);
+        if erofs {
+            self.stats.erofs_denied.fetch_add(1, Ordering::Relaxed);
+        }
+        self.stats
+            .touch_path(normalized_path, !self.is_journaling());
     }
 
     fn comm(&self, pid: u32) -> Option<String> {
@@ -342,14 +488,7 @@ impl OpLog {
     fn emit(&self, event: Value) {
         let path = event["path"].as_str().unwrap_or("");
         let op = event["op"].as_str().unwrap_or("");
-        {
-            let mut stats = self.stats.lock().unwrap();
-            *stats.ops.entry(op.into()).or_default() += 1;
-            stats.paths.insert(path.into());
-            if op == "denied" && event["errno"] == libc::EROFS {
-                stats.erofs_denied += 1;
-            }
-        }
+        self.record_stats(op, path, op == "denied" && event["errno"] == libc::EROFS);
         if self.path.is_none() {
             return;
         }
@@ -367,6 +506,11 @@ impl OpLog {
     }
 
     pub fn record(&self, op: &str, path: &str, caller: Caller, to: Option<&str>) {
+        if !self.is_journaling() {
+            let norm = path.strip_prefix('/').unwrap_or(path);
+            self.record_stats(op, norm, false);
+            return;
+        }
         let mut event = self.event(op, path, caller);
         if let Some(to) = to {
             event["to"] = to.trim_start_matches('/').into();
@@ -383,6 +527,17 @@ impl OpLog {
         path: &str,
         call: impl FnOnce() -> Result<T, i32>,
     ) -> Result<T, i32> {
+        self.observe_with(caller, what, || path.to_owned(), call)
+    }
+
+    /// Like [`Self::observe`], computing the fallback path lazily only on denial.
+    pub fn observe_with<T>(
+        &self,
+        caller: Caller,
+        what: &str,
+        path: impl FnOnce() -> String,
+        call: impl FnOnce() -> Result<T, i32>,
+    ) -> Result<T, i32> {
         DENIAL.with(|slot| *slot.borrow_mut() = Some(None));
         struct Reset;
         impl Drop for Reset {
@@ -394,7 +549,15 @@ impl OpLog {
         let result = call();
         let denied_path = DENIAL.with(|s| s.borrow_mut().take().flatten());
         if let Err(errno @ (libc::EROFS | libc::EDQUOT | libc::ENOSPC)) = &result {
-            self.denied(denied_path.as_deref().unwrap_or(path), what, *errno, caller);
+            let fallback;
+            let denied = match denied_path.as_deref() {
+                Some(p) => p,
+                None => {
+                    fallback = path();
+                    fallback.as_str()
+                }
+            };
+            self.denied(denied, what, *errno, caller);
         }
         result
     }
@@ -420,6 +583,11 @@ impl OpLog {
     }
 
     fn denied(&self, path: &str, what: &str, errno: i32, caller: Caller) {
+        if !self.is_journaling() {
+            let norm = path.strip_prefix('/').unwrap_or(path);
+            self.record_stats("denied", norm, errno == libc::EROFS);
+            return;
+        }
         let mut event = self.event("denied", path, caller);
         event["what"] = what.into();
         event["errno"] = errno.into();
@@ -427,6 +595,11 @@ impl OpLog {
     }
 
     pub fn opened(&self, fh: u64, path: &str, flags: i32, caller: Caller, layer: String) {
+        if !self.is_journaling() {
+            let norm = path.strip_prefix('/').unwrap_or(path);
+            self.record_stats("open", norm, false);
+            return;
+        }
         self.handles.lock().unwrap().insert(
             fh,
             Handle {
@@ -449,6 +622,16 @@ impl OpLog {
     }
 
     pub fn io(&self, fh: u64, offset: u64, bytes: u64, write: bool) {
+        if !self.is_journaling() {
+            if write {
+                self.stats.bytes_written.fetch_add(bytes, Ordering::Relaxed);
+                self.stats.ops.bump("write");
+            } else {
+                self.stats.bytes_read.fetch_add(bytes, Ordering::Relaxed);
+                self.stats.ops.bump("read");
+            }
+            return;
+        }
         let mut handles = self.handles.lock().unwrap();
         if let Some(handle) = handles.get_mut(&fh) {
             let ranges = if write {
@@ -462,16 +645,18 @@ impl OpLog {
                 self.ts(),
                 !write && self.reads == Reads::First,
             );
-            let mut stats = self.stats.lock().unwrap();
             if write {
-                stats.bytes_written = stats.bytes_written.saturating_add(bytes);
+                self.stats.bytes_written.fetch_add(bytes, Ordering::Relaxed);
             } else {
-                stats.bytes_read = stats.bytes_read.saturating_add(bytes);
+                self.stats.bytes_read.fetch_add(bytes, Ordering::Relaxed);
             }
         }
     }
 
     pub fn released(&self, fh: u64) {
+        if !self.is_journaling() {
+            return;
+        }
         let handle = self.handles.lock().unwrap().remove(&fh);
         if let Some(handle) = handle {
             self.release_handle(handle);
@@ -499,12 +684,24 @@ impl OpLog {
     }
 
     pub fn opendir(&self, fh: u64) {
+        if !self.is_journaling() {
+            return;
+        }
         self.dirs.lock().unwrap().insert(fh, false);
     }
+
     pub fn releasedir(&self, fh: u64) {
+        if !self.is_journaling() {
+            return;
+        }
         self.dirs.lock().unwrap().remove(&fh);
     }
+
     pub fn readdir(&self, fh: u64, path: &str, entries: usize) {
+        if !self.is_journaling() {
+            self.record_stats("readdir", path.trim_start_matches('/'), false);
+            return;
+        }
         let first = {
             let mut dirs = self.dirs.lock().unwrap();
             dirs.get_mut(&fh)
@@ -517,6 +714,19 @@ impl OpLog {
         }
     }
 
+    /// Record a `readdir`/`readdirplus` chunk: deduplicates by `fh` when
+    /// journaling, and counts only `offset == 0` without locks when unjournaled.
+    pub fn readdir_at(&self, fh: u64, offset: u64, path: &str, entries: usize) {
+        if !self.is_journaling() {
+            if offset == 0 {
+                let norm = path.strip_prefix('/').unwrap_or(path);
+                self.record_stats("readdir", norm, false);
+            }
+            return;
+        }
+        self.readdir(fh, path, entries);
+    }
+
     pub fn mark(&self, value: &[u8]) -> Result<(), i32> {
         if self.path.is_none() {
             return Err(libc::ENOTSUP);
@@ -527,27 +737,28 @@ impl OpLog {
         let label = std::str::from_utf8(value).map_err(|_| libc::EINVAL)?;
         self.send(json!({"op": "mark", "ts": self.ts(), "label": label}))
             .map_err(|_| libc::EIO)?;
-        *self
-            .stats
-            .lock()
-            .unwrap()
-            .ops
-            .entry("mark".into())
-            .or_default() += 1;
+        self.stats.ops.bump("mark");
         Ok(())
     }
 
     pub fn stats(&self, quota: Option<&OverlayQuota>) -> Value {
         let usage = quota.map(OverlayQuota::usage);
-        let stats = self.stats.lock().unwrap();
-        json!({"bytes_read": stats.bytes_read, "bytes_written": stats.bytes_written,
-            "files_touched": stats.paths.len(), "overlay_bytes": usage.as_ref().map(|u| u.bytes),
-            "ops": stats.ops, "erofs_denied": usage.map_or(stats.erofs_denied, |u| u.erofs_denied.max(stats.erofs_denied)),
+        let bytes_read = self.stats.bytes_read.load(Ordering::Relaxed);
+        let bytes_written = self.stats.bytes_written.load(Ordering::Relaxed);
+        let erofs_denied = self.stats.erofs_denied.load(Ordering::Relaxed);
+        let files_touched = self.stats.paths_count.load(Ordering::Relaxed);
+        let ops = self.stats.ops.snapshot();
+        json!({"bytes_read": bytes_read, "bytes_written": bytes_written,
+            "files_touched": files_touched, "overlay_bytes": usage.as_ref().map(|u| u.bytes),
+            "ops": ops, "erofs_denied": usage.map_or(erofs_denied, |u| u.erofs_denied.max(erofs_denied)),
             "journal_error": *self.failure.lock().unwrap()})
     }
 
     /// Drain outstanding handles and join the writer before returning from unmount.
     pub fn finish(&self) -> io::Result<()> {
+        if !self.is_journaling() {
+            return Ok(());
+        }
         let handles = std::mem::take(&mut *self.handles.lock().unwrap());
         for (_, handle) in handles {
             self.release_handle(handle);
@@ -1289,5 +1500,83 @@ mod tests {
             assert_eq!(ends, 0, "failed at byte {limit}, but left a valid end");
         }
         assert!(succeeded);
+    }
+
+    /// Regression: when `--journal` is OFF, `OpLog` skips handle/range/dir maps
+    /// and JSON record construction while preserving stats parity and bounding
+    /// tracked paths.
+    #[test]
+    fn regression_oplog_unjournaled_fast_path_stats_parity_and_bounded_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let unjournaled = OpLog::default();
+        assert!(!unjournaled.is_journaling());
+        let journaled = OpLog::open(
+            &options(dir.path().join("trace")),
+            &dir.path().join("mnt"),
+            None,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(journaled.is_journaling());
+
+        for log in [&unjournaled, journaled.as_ref()] {
+            log.opened(
+                1,
+                "/a.txt",
+                libc::O_RDONLY,
+                Caller::default(),
+                "base".into(),
+            );
+            log.io(1, 0, 20, false);
+            log.released(1);
+            log.opened(
+                2,
+                "/b.txt",
+                libc::O_RDWR,
+                Caller::default(),
+                "overlay".into(),
+            );
+            log.io(2, 0, 5, true);
+            log.released(2);
+            log.opendir(10);
+            log.readdir_at(10, 0, "/", 3);
+            log.readdir_at(10, 3, "/", 0);
+            log.releasedir(10);
+            log.record("unlink", "/c.txt", Caller::default(), None);
+            log.denied("/ro.txt", "open", libc::EROFS, Caller::default());
+        }
+
+        // Unjournaled mode never populates per-fh handle or dir maps.
+        assert!(unjournaled.handles.lock().unwrap().is_empty());
+        assert!(unjournaled.dirs.lock().unwrap().is_empty());
+
+        let u = unjournaled.stats(None);
+        let j = journaled.stats(None);
+        assert_eq!(u["bytes_read"], 20);
+        assert_eq!(u["bytes_written"], 5);
+        assert_eq!(u["erofs_denied"], 1);
+        assert_eq!(u["files_touched"], 5);
+        assert_eq!(u["ops"]["open"], 2);
+        assert_eq!(u["ops"]["read"], 1);
+        assert_eq!(u["ops"]["write"], 1);
+        assert_eq!(u["ops"]["readdir"], 1);
+        assert_eq!(u["ops"]["unlink"], 1);
+        assert_eq!(u["ops"]["denied"], 1);
+        assert_eq!(u["bytes_read"], j["bytes_read"]);
+        assert_eq!(u["bytes_written"], j["bytes_written"]);
+        assert_eq!(u["erofs_denied"], j["erofs_denied"]);
+        assert_eq!(u["files_touched"], j["files_touched"]);
+        for op in ["open", "read", "write", "readdir", "unlink", "denied"] {
+            assert_eq!(u["ops"][op], j["ops"][op], "op {op}");
+        }
+
+        // Bounded path tracking: inserting beyond MAX_UNJOURNALED_TRACKED_PATHS caps memory.
+        let bounded = OpLog::default();
+        for i in 0..(MAX_UNJOURNALED_TRACKED_PATHS + 128) {
+            bounded.record("unlink", &format!("/p/{i}"), Caller::default(), None);
+        }
+        let b = bounded.stats(None);
+        assert_eq!(b["files_touched"], MAX_UNJOURNALED_TRACKED_PATHS);
+        assert_eq!(b["ops"]["unlink"], MAX_UNJOURNALED_TRACKED_PATHS + 128);
     }
 }
