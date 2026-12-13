@@ -108,10 +108,30 @@ def cargo_lock_path(env=None, *, root=None):
     return raw
 
 
-def cargo(arguments, *, cwd=ROOT, env=None, **kwargs):
+def resolve_cargo_settings(env=None, *, root=None):
+    source = os.environ if env is None else env
+    raw_jobs = source.get("RATARMOUNT_POLICY_JOBS")
+    raw_lock = source.get("RATARMOUNT_CARGO_LOCK")
+    jobs = policy_jobs(source)
+    lock = cargo_lock_path(source, root=root)
+    if not raw_jobs and not raw_lock:
+        return jobs, lock, None
+    if lock is None:
+        lock_desc = "none"
+    elif raw_lock == "worktree":
+        lock_desc = f"worktree ({lock})"
+    else:
+        lock_desc = lock
+    notice = f"policy.py: non-default override active (jobs={jobs}, cargo_lock={lock_desc})"
+    return jobs, lock, notice
+
+
+def cargo(arguments, *, cwd=ROOT, env=None, _emit_notice=True, **kwargs):
     effective = os.environ.copy() if env is None else env.copy()
-    effective["CARGO_BUILD_JOBS"] = policy_jobs(effective)
-    lock = cargo_lock_path(effective)
+    jobs, lock, notice = resolve_cargo_settings(effective)
+    if _emit_notice and notice is not None:
+        print(notice, file=sys.stderr, flush=True)
+    effective["CARGO_BUILD_JOBS"] = jobs
     command = ["cargo", *arguments] if lock is None else ["flock", lock, "cargo", *arguments]
     return subprocess.run(
         command,
@@ -442,9 +462,12 @@ def check_diff(candidate, approved):
 
 def run(args):
     started = time.monotonic()
+    _, _, notice = resolve_cargo_settings()
+    if notice is not None:
+        print(notice, file=sys.stderr, flush=True)
     profiles = json.loads((HERE / "profiles.json").read_text())
     output = cargo([f"+{TOOLCHAIN}", "metadata", "--no-deps", "--format-version=1"],
-                   capture_output=True, text=True)
+                   capture_output=True, text=True, _emit_notice=False)
     metadata = json.loads(output.stdout)
     validate_config(metadata)
     driver = Path(args.driver).resolve()
@@ -488,7 +511,7 @@ def run(args):
             before = time.monotonic()
             with (directory / "cargo.jsonl").open("w") as stdout, (directory / "cargo.stderr").open("w") as stderr:
                 result = cargo([f"+{TOOLCHAIN}", "clippy", *arguments, "--message-format=json"],
-                               env=env, stdout=stdout, stderr=stderr)
+                               env=env, stdout=stdout, stderr=stderr, _emit_notice=False)
             messages = json_lines(directory / "cargo.jsonl")
             if not messages or messages[-1].get("reason") != "build-finished" or not messages[-1].get("success"):
                 raise PolicyError(f"missing Cargo build-finished success: {mode}/{label}")

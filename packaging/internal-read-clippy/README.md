@@ -40,7 +40,10 @@ closed):
   `none` runs `cargo` without `flock`, and any other non-empty absolute lock
   file path is passed to `flock`.
 
-The normal stable fmt, all-targets Clippy and tests
+When either variable is set, `policy.py` prints one notice line to `stderr`
+naming the effective jobs and lock (leaving `stdout` unchanged, and emitting
+nothing when both are unset). CI workflows leave both unset. The normal stable
+fmt, all-targets Clippy and tests
 remain separate required gates in the existing CI check job.
 
 `policy.py` dispatches by Cargo metadata's exact source/crate/crate-types tuple;
