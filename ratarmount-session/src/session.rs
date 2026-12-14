@@ -741,7 +741,7 @@ impl MountSource for StubMount {
         Err(std::io::Error::other("stub"))
     }
     fn is_immutable(&self) -> bool {
-        true
+        false
     }
 }
 

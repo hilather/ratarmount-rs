@@ -21,8 +21,47 @@ use crate::parse::{
     METHOD_LZMA, METHOD_LZMA2,
 };
 
-/// Shared seekable archive body (path-backed `File` or nested `Read+Seek` without temp spool).
-pub type SharedArchiveIo = Arc<Mutex<Box<dyn SeekRead>>>;
+/// Shared seekable archive body (path-backed `File` or nested/remote `Read+Seek` without temp spool).
+#[derive(Clone)]
+pub struct SharedArchiveIo {
+    inner: Arc<Mutex<Box<dyn SeekRead>>>,
+    fd_pinned: bool,
+}
+
+impl SharedArchiveIo {
+    /// Wrap a local open [`File`] (pinned to an inode across path replacement).
+    pub fn from_file(file: File) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(Box::new(file))),
+            fd_pinned: true,
+        }
+    }
+
+    /// Wrap an arbitrary `Read + Seek` stream (nested/remote/in-memory; not fd-pinned).
+    pub fn from_reader<R: SeekRead + 'static>(reader: R) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(Box::new(reader))),
+            fd_pinned: false,
+        }
+    }
+
+    /// Wrap a seekable stream with an explicit `fd_pinned` provenance flag.
+    pub fn new<R: SeekRead + 'static>(reader: R, fd_pinned: bool) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(Box::new(reader))),
+            fd_pinned,
+        }
+    }
+
+    /// True only when backed by an open local file descriptor.
+    pub fn is_fd_pinned(&self) -> bool {
+        self.fd_pinned
+    }
+
+    pub fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, Box<dyn SeekRead>>> {
+        self.inner.lock()
+    }
+}
 
 type Aes256CbcDec = cbc::Decryptor<Aes256>;
 

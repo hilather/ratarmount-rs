@@ -2,9 +2,10 @@
 
 use super::*;
 
-/// Regression: upgrading fuser must not change ACLs, RO defaults, or request concurrency.
+/// Regression: mount_config preserves ACLs, RO defaults, and restricts Linux
+/// multi-threaded dispatch to immutable, read-only, unjournaled mounts.
 #[test]
-fn fuser_mount_config_preserves_access_and_serial_requests() {
+fn fuser_mount_config_preserves_access_and_concurrency() {
     for (options, acl) in [
         ("", SessionACL::Owner),
         ("auto_unmount", SessionACL::Owner),
@@ -13,20 +14,39 @@ fn fuser_mount_config_preserves_access_and_serial_requests() {
         ("allow_other,allow_root", SessionACL::RootAndOwner),
         ("allow_root,allow_other", SessionACL::RootAndOwner),
     ] {
-        let config = mount_config(false, options);
+        let config = mount_config(false, options, true);
         assert_eq!(config.acl, acl, "{options}");
-        assert_eq!(config.n_threads, Some(1));
-        assert!(!config.clone_fd);
+        #[cfg(target_os = "linux")]
+        {
+            let threads = config.n_threads.expect("linux n_threads");
+            assert!((2..=4).contains(&threads), "n_threads={threads}");
+            assert!(config.clone_fd);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert_eq!(config.n_threads, Some(1));
+            assert!(!config.clone_fd);
+        }
         assert!(config.mount_options.contains(&MountOption::RO));
+
+        // Mutable or journaled RO mounts stay single-threaded with clone_fd = false.
+        let serial = mount_config(false, options, false);
+        assert_eq!(serial.acl, acl, "{options}");
+        assert_eq!(serial.n_threads, Some(1));
+        assert!(!serial.clone_fd);
     }
-    let config = mount_config(false, "auto_unmount");
+    let writable_cfg = mount_config(true, "", true);
+    assert_eq!(writable_cfg.n_threads, Some(1));
+    assert!(!writable_cfg.clone_fd);
+
+    let config = mount_config(false, "auto_unmount", true);
     assert!(!config.mount_options.contains(&MountOption::AutoUnmount));
     for option in ["auto_unmount", "allow_other"] {
         assert!(config
             .mount_options
             .contains(&MountOption::CUSTOM(option.into())));
     }
-    let config = mount_config(false, "auto_unmount,allow_root");
+    let config = mount_config(false, "auto_unmount,allow_root", true);
     assert_eq!(config.acl, SessionACL::RootAndOwner);
     assert!(config.mount_options.contains(&MountOption::AutoUnmount));
 }
@@ -37,6 +57,7 @@ fn fuser_mount_config_preserves_option_precedence() {
     let config = mount_config(
         true,
         " ro,rw,dev,nodev,suid,nosuid,exec,noexec,atime,noatime,sync,async,fsname=custom,subtype=tar,max_read=65536, ",
+        false,
     );
     assert_eq!(
         config.mount_options,
@@ -61,15 +82,15 @@ fn fuser_mount_config_preserves_option_precedence() {
         ("sync", "async"),
     ] {
         for (first, last) in [(first, last), (last, first)] {
-            let config = mount_config(true, &format!("{first},{last}"));
+            let config = mount_config(true, &format!("{first},{last}"), false);
             assert!(!config.mount_options.contains(&mount_option_from_str(first)));
             assert!(config.mount_options.contains(&mount_option_from_str(last)));
         }
     }
-    assert!(!mount_config(false, "rw")
+    assert!(!mount_config(false, "rw", true)
         .mount_options
         .contains(&MountOption::RW));
-    assert!(!mount_config(true, "")
+    assert!(!mount_config(true, "", false)
         .mount_options
         .contains(&MountOption::RO));
 }
@@ -188,11 +209,15 @@ mod protocol {
         }
 
         fn with_capabilities(
-            config: Config,
+            mut config: Config,
             readahead: u32,
             fs: RatarmountFs,
             capabilities: InitFlags,
         ) -> Self {
+            // Unix SOCK_SEQPACKET cannot accept FUSE_DEV_IOC_CLONE; drive
+            // deterministic single-threaded wire tests on the socketpair.
+            config.clone_fd = false;
+            config.n_threads = Some(1);
             // SOCK_SEQPACKET preserves the one-request-per-read /dev/fuse contract.
             let mut fds = [-1; 2];
             assert_eq!(
@@ -252,7 +277,7 @@ mod protocol {
         let dir = tempfile::tempdir().unwrap();
         let ov = Arc::new(crate::test_overlay::new_overlay(Arc::new(Source), dir.path()).unwrap());
         let fs = RatarmountFs::new(ov.clone(), Some(ov.clone()));
-        let mut h = Harness::with_fs(mount_config(true, ""), 1024, fs);
+        let mut h = Harness::with_fs(mount_config(true, "", false), 1024, fs);
         let invalid = b"caf\xe9\0";
         let body = |mut prefix: Vec<u8>, suffix: &[u8]| {
             prefix.extend(suffix);
@@ -314,7 +339,7 @@ mod protocol {
         let ov = Arc::new(crate::test_overlay::new_overlay(Arc::new(Source), dir.path()).unwrap());
         let fs = RatarmountFs::new(ov.clone(), Some(ov));
         let mut h = Harness::with_capabilities(
-            mount_config(true, ""),
+            mount_config(true, "", false),
             1024,
             fs,
             InitFlags::all() & !InitFlags::FUSE_SETXATTR_EXT,
@@ -377,7 +402,7 @@ mod protocol {
             )
             .unwrap();
         let mut h = Harness::with_capabilities(
-            activity_mount_config(false, "", true),
+            activity_mount_config(false, "", true, false),
             4096,
             fs,
             InitFlags::all() & !InitFlags::FUSE_SETXATTR_EXT,
@@ -458,7 +483,7 @@ mod protocol {
             )
             .unwrap();
         let mut h = Harness::with_capabilities(
-            activity_mount_config(false, "", true),
+            activity_mount_config(false, "", true, false),
             4096,
             fs,
             InitFlags::all() & !InitFlags::FUSE_SETXATTR_EXT,
@@ -467,10 +492,15 @@ mod protocol {
         let release = |fh: u64| [fh.to_ne_bytes().to_vec(), words(&[0, 0, 0, 0])].concat();
         // LOOKUP success
         let ino = u64_at(&h.call(1, 1, b"f\0"), 0);
-        // LOOKUP ENOENT
+        // LOOKUP miss returns a negative dentry (nodeid=0, positive entry_valid)
+        // and still increments fuse_req.lookup_enoent.
         let miss = h.call_as(1, 1, uid, b"missing\0");
-        assert_eq!(u32_at(&miss, 4) as i32, -libc::ENOENT);
-        // GETATTR (getattr_in is 16 bytes)
+        assert_eq!(u32_at(&miss, 4) as i32, 0);
+        let miss_body = &miss[16..];
+        assert_eq!(u64_at(miss_body, 0), 0); // nodeid == 0 (negative dentry)
+        assert_eq!(u64_at(miss_body, 16), 86_400); // IMMUTABLE_RO_TTL
+        assert_eq!(u64_at(miss_body, 24), 0); // attr_valid == 0
+                                              // GETATTR (getattr_in is 16 bytes)
         h.call(3, ino, &[0; 16]);
         // OPENDIR + READDIRPLUS once
         let dir_fh = u64_at(&h.call(27, 1, &words(&[0, 0])), 0);
@@ -530,7 +560,7 @@ mod protocol {
             mode: PassthroughMode::On,
             ..Default::default()
         });
-        let config = mount_config(false, "");
+        let config = mount_config(false, "", true);
         let error = Session::from_fd(fs, fd, config.acl, config)
             .err()
             .expect("INIT must fail");
@@ -566,7 +596,8 @@ mod protocol {
             } else {
                 InitFlags::all() & !InitFlags::FUSE_PASSTHROUGH
             };
-            let mut harness = Harness::with_capabilities(mount_config(false, ""), 4096, fs, caps);
+            let mut harness =
+                Harness::with_capabilities(mount_config(false, "", true), 4096, fs, caps);
             let init = &harness.init[16..];
             let flags = u32_at(init, 12) as u64 | ((u32_at(init, 32) as u64) << 32);
             assert_eq!(
@@ -577,10 +608,13 @@ mod protocol {
             let lookup = harness.call(1, 1, b"file\0");
             let ino = u64_at(&lookup, 0);
             // A socket cannot register a backing fd (ENOTTY). The real open
-            // handler must preserve KEEP_CACHE and serve identical daemon bytes.
+            // handler must preserve KEEP_CACHE | NOFLUSH and serve identical daemon bytes.
             let opened = harness.call(14, ino, &words(&[0, 0]));
             let fh = u64_at(&opened, 0);
-            assert_eq!(u32_at(&opened, 8), FopenFlags::FOPEN_KEEP_CACHE.bits());
+            assert_eq!(
+                u32_at(&opened, 8),
+                (FopenFlags::FOPEN_KEEP_CACHE | FopenFlags::FOPEN_NOFLUSH).bits()
+            );
             assert_eq!(harness.call(15, ino, &read_args(fh, 0, 7)), b"payload");
             let mut release = fh.to_ne_bytes().to_vec();
             release.extend(words(&[0, 0, 0, 0]));
@@ -594,7 +628,7 @@ mod protocol {
     fn fuser_passthrough_auto_without_backing_sources_keeps_stack_depth_zero() {
         let mut fs = RatarmountFs::new(Arc::new(Source), None);
         fs.passthrough_auto_privilege = Some(true);
-        let harness = Harness::with_fs(mount_config(false, ""), 4096, fs);
+        let harness = Harness::with_fs(mount_config(false, "", true), 4096, fs);
         let init = &harness.init[16..];
         let flags = u32_at(init, 12) as u64 | ((u32_at(init, 32) as u64) << 32);
         assert!(!InitFlags::from_bits_retain(flags).contains(InitFlags::FUSE_PASSTHROUGH));
@@ -617,7 +651,7 @@ mod protocol {
                     InitFlags::all() & !InitFlags::FUSE_MAX_PAGES
                 };
                 let harness = Harness::with_capabilities(
-                    mount_config(false, ""),
+                    mount_config(false, "", true),
                     readahead,
                     RatarmountFs::new(Arc::new(Source), None),
                     caps,
@@ -629,12 +663,19 @@ mod protocol {
                 let flags = u32_at(init, 12) as u64 | ((u32_at(init, 32) as u64) << 32);
                 let mut expected = InitFlags::FUSE_ASYNC_READ
                     | InitFlags::FUSE_BIG_WRITES
-                    | InitFlags::FUSE_INIT_EXT;
+                    | InitFlags::FUSE_INIT_EXT
+                    | InitFlags::FUSE_PARALLEL_DIROPS
+                    | InitFlags::FUSE_CACHE_SYMLINKS
+                    | InitFlags::FUSE_ATOMIC_O_TRUNC
+                    | InitFlags::FUSE_HANDLE_KILLPRIV_V2
+                    | InitFlags::FUSE_EXPLICIT_INVAL_DATA
+                    | InitFlags::FUSE_NO_OPEN_SUPPORT
+                    | InitFlags::FUSE_NO_OPENDIR_SUPPORT;
                 if supported {
                     expected |= InitFlags::FUSE_MAX_PAGES;
                 }
                 assert_eq!(InitFlags::from_bits_retain(flags), expected);
-                assert_eq!(u32_at(init, 16), 12 | (9 << 16));
+                assert_eq!(u32_at(init, 16), 64 | (48 << 16));
                 assert_eq!(u32_at(init, 20), max_io);
                 assert_eq!(u32_at(init, 28) & 0xffff, pages);
                 assert_eq!(u32_at(init, 36), 0); // max_stack_depth
@@ -653,7 +694,7 @@ mod protocol {
             ("allow_root", true),
             ("allow_other", false),
         ] {
-            let mut harness = Harness::new(mount_config(false, options), 4096);
+            let mut harness = Harness::new(mount_config(false, options, true), 4096);
             let reply = harness.call_as(1, 1, stranger, b"f\0");
             assert_eq!(u32_at(&reply, 4) as i32, if denied { -EACCES } else { 0 });
             assert!(!harness.call(1, 1, b"f\0").is_empty());
@@ -664,16 +705,31 @@ mod protocol {
     /// Regression: typed inode/handle/offset/errno replies must retain bytes, KEEP_CACHE, and xattrs.
     #[test]
     fn fuser_read_and_xattr_replies_keep_bytes_and_errno() {
-        let mut harness = Harness::new(mount_config(false, ""), 4096);
+        let fs = RatarmountFs::with_readahead(Arc::new(Source), None, 1024).with_passthrough(
+            PassthroughOptions {
+                mode: PassthroughMode::Off,
+                ..Default::default()
+            },
+        );
+        // Simulate a kernel without FUSE_NO_OPEN_SUPPORT so the stateful OPEN/READ/RELEASE path runs.
+        let mut harness = Harness::with_capabilities(
+            mount_config(false, "", true),
+            4096,
+            fs,
+            InitFlags::all() & !InitFlags::FUSE_NO_OPEN_SUPPORT,
+        );
         let entry = harness.call(1, 1, b"f\0");
         let ino = u64_at(&entry, 0);
         assert!(ino > 1);
-        assert_eq!(u64_at(&entry, 16), 60); // entry_valid
+        assert_eq!(u64_at(&entry, 16), 86_400); // entry_valid (IMMUTABLE_RO_TTL)
         assert_eq!(u64_at(&entry, 48), 7); // attr.size
         let open = harness.call(14, ino, &words(&[0, 0]));
         let fh = u64_at(&open, 0);
         assert_ne!(fh, 0);
-        assert_eq!(u32_at(&open, 8), 2); // FOPEN_KEEP_CACHE
+        assert_eq!(
+            u32_at(&open, 8),
+            (FopenFlags::FOPEN_KEEP_CACHE | FopenFlags::FOPEN_NOFLUSH).bits()
+        );
         assert_eq!(harness.call(15, ino, &read_args(fh, 2, 3)), b"ylo");
         assert_eq!(harness.call(15, ino, &read_args(fh, 5, 8)), b"ad");
         let xattr = |size, name: &[u8]| [words(&[size, 0]), name.to_vec()].concat();
@@ -696,19 +752,26 @@ mod protocol {
         harness.finish();
     }
 
-    /// Regression: readdirplus resumes at its unsigned cookie with the same sizes and TTLs.
+    /// Regression: readdirplus resumes at its unsigned cookie with accurate sizes,
+    /// never caching fabricated parent metadata (TTL 0 until real FileInfo is cached).
     #[test]
     fn fuser_readdirplus_preserves_cookies_and_attrs() {
-        let mut harness = Harness::new(mount_config(false, ""), 4096);
+        let mut harness = Harness::new(mount_config(false, "", true), 4096);
         let dir = harness.call(44, 1, &read_args(0, 2, 4096));
         let ino = u64_at(&dir, 0);
         assert!(ino > 1);
-        assert_eq!(u64_at(&dir, 16), 60);
+        assert_eq!(u64_at(&dir, 16), 0); // uncached child: never cache fabricated parent mtime/uid/gid
         assert_eq!(u64_at(&dir, 48), 7);
         assert_eq!(u64_at(&dir, 128), ino); // dirent.ino
         assert_eq!(u64_at(&dir, 136), 3); // dirent.off
         assert_eq!(dir[152], b'f');
         assert!(harness.call(44, 1, &read_args(0, 3, 4096)).is_empty());
+        // Once LOOKUP caches the real child FileInfo, readdirplus serves real metadata with IMMUTABLE_RO_TTL.
+        assert_eq!(u64_at(&harness.call(1, 1, b"f\0"), 0), ino);
+        let dir_cached = harness.call(44, 1, &read_args(0, 2, 4096));
+        assert_eq!(u64_at(&dir_cached, 0), ino);
+        assert_eq!(u64_at(&dir_cached, 16), 86_400);
+        assert_eq!(u64_at(&dir_cached, 48), 7);
         let dir = harness.call(28, 1, &read_args(0, 2, 4096));
         assert_eq!(u64_at(&dir, 0), ino);
         assert_eq!(u64_at(&dir, 8), 3);
@@ -719,7 +782,7 @@ mod protocol {
     /// Regression: typed notifier inode numbers must still invalidate the whole inode and name.
     #[test]
     fn fuser_notifier_preserves_invalidation_packets() {
-        let mut harness = Harness::new(mount_config(false, ""), 4096);
+        let mut harness = Harness::new(mount_config(false, "", true), 4096);
         InvalSink::inval_inode(&harness.notifier, 123).unwrap();
         let packet = receive(&mut harness.peer);
         assert_eq!(u32_at(&packet, 4), 2); // FUSE_NOTIFY_INVAL_INODE
@@ -738,7 +801,7 @@ mod protocol {
     /// Regression: malformed protocol input must not be mistaken for a clean unmount.
     #[test]
     fn fuser_malformed_request_is_not_clean_unmount() {
-        let mut harness = Harness::new(mount_config(false, ""), 4096);
+        let mut harness = Harness::new(mount_config(false, "", true), 4096);
         harness.peer.write_all(&[0]).unwrap();
         let error = harness.worker.join().unwrap().unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidData);
@@ -750,7 +813,7 @@ mod protocol {
         let dir = tempfile::tempdir().unwrap();
         let ov = Arc::new(crate::test_overlay::new_overlay(Arc::new(Source), dir.path()).unwrap());
         let fs = RatarmountFs::new(ov.clone(), Some(ov));
-        let mut harness = Harness::with_fs(mount_config(true, ""), 4096, fs);
+        let mut harness = Harness::with_fs(mount_config(true, "", false), 4096, fs);
         let create = [
             words(&[libc::O_RDWR as u32, 0o644, 0, 0]),
             b"new\0".to_vec(),
@@ -759,8 +822,8 @@ mod protocol {
         let entry = harness.call(35, 1, &create);
         let ino = u64_at(&entry, 0);
         let fh = u64_at(&entry, 128);
-        assert_eq!(u64_at(&entry, 16), 0); // zero entry TTL
-        assert_eq!(u32_at(&entry, 136), 0); // no create cache flags
+        assert_eq!(u64_at(&entry, 16), 0); // zero entry TTL on create (ReplyCreate carries one TTL)
+        assert_eq!(u32_at(&entry, 136), FopenFlags::FOPEN_NOFLUSH.bits());
         assert_eq!(u64_at(&harness.call(1, 1, b"new\0"), 0), ino);
         let write = [read_args(fh, 0, 4), b"body".to_vec()].concat();
         assert_eq!(u32_at(&harness.call(16, ino, &write), 0), 4);
@@ -797,5 +860,655 @@ mod protocol {
         let release = [fh.to_ne_bytes().to_vec(), words(&[0, 0, 0, 0])].concat();
         assert!(harness.call(18, ino, &release).is_empty());
         harness.finish();
+    }
+
+    /// Regression: INIT capability negotiation must tolerate older kernels without
+    /// modern flags and fall back from FUSE_HANDLE_KILLPRIV_V2 to FUSE_HANDLE_KILLPRIV.
+    #[test]
+    fn regression_init_capabilities_fallback_and_killpriv_v1() {
+        // Older kernel offering only baseline flags must still mount cleanly.
+        let legacy = InitFlags::FUSE_ASYNC_READ | InitFlags::FUSE_BIG_WRITES;
+        let harness = Harness::with_capabilities(
+            mount_config(false, "", true),
+            4096,
+            RatarmountFs::new(Arc::new(Source), None),
+            legacy,
+        );
+        let init = &harness.init[16..];
+        let flags = u32_at(init, 12) as u64 | ((u32_at(init, 32) as u64) << 32);
+        let negotiated = InitFlags::from_bits_retain(flags);
+        assert!(negotiated.contains(InitFlags::FUSE_ASYNC_READ));
+        assert!(!negotiated.contains(InitFlags::FUSE_PARALLEL_DIROPS));
+        assert!(!negotiated.contains(InitFlags::FUSE_HANDLE_KILLPRIV_V2));
+        assert!(!negotiated.contains(InitFlags::FUSE_HANDLE_KILLPRIV));
+        assert_eq!(u32_at(init, 16), 64 | (48 << 16));
+        harness.finish();
+
+        // Kernel offering KILLPRIV v1 but not v2 negotiates v1 fallback.
+        let v1_caps = InitFlags::all() & !InitFlags::FUSE_HANDLE_KILLPRIV_V2;
+        let harness = Harness::with_capabilities(
+            mount_config(false, "", true),
+            4096,
+            RatarmountFs::new(Arc::new(Source), None),
+            v1_caps,
+        );
+        let init = &harness.init[16..];
+        let flags = u32_at(init, 12) as u64 | ((u32_at(init, 32) as u64) << 32);
+        let negotiated = InitFlags::from_bits_retain(flags);
+        assert!(!negotiated.contains(InitFlags::FUSE_HANDLE_KILLPRIV_V2));
+        assert!(negotiated.contains(InitFlags::FUSE_HANDLE_KILLPRIV));
+        harness.finish();
+    }
+
+    /// Regression: negative dentry caching, decoupled overlay entry/attr TTLs,
+    /// FOPEN_CACHE_DIR on opendir, and FOPEN_KEEP_CACHE vs O_TRUNC on overlay opens.
+    #[test]
+    fn regression_negative_dentry_and_decoupled_overlay_entry_ttl_wire() {
+        let dir = tempfile::tempdir().unwrap();
+        let ov = Arc::new(crate::test_overlay::new_overlay(Arc::new(Source), dir.path()).unwrap());
+        let fs = RatarmountFs::new(ov.clone(), Some(ov));
+        let mut h = Harness::with_fs(mount_config(true, "", false), 4096, fs);
+        let uid = unsafe { libc::geteuid() };
+
+        // Overlay miss returns a negative dentry (nodeid=0, entry_valid=5s, attr_valid=0).
+        let miss = h.call_as(1, 1, uid, b"absent\0");
+        assert_eq!(u32_at(&miss, 4) as i32, 0);
+        let miss_body = &miss[16..];
+        assert_eq!(u64_at(miss_body, 0), 0);
+        assert_eq!(u64_at(miss_body, 16), 5); // OVERLAY_ENTRY_TTL
+        assert_eq!(u64_at(miss_body, 24), 0); // attr_valid
+
+        // Invalid UTF-8 still returns plain ENOENT (never cached as negative dentry).
+        let invalid = h.call_as(1, 1, uid, b"bad\xff\0");
+        assert_eq!(u32_at(&invalid, 4) as i32, -libc::ENOENT);
+
+        // Overlay mkdir and symlink reply with decoupled entry_valid=5s, attr_valid=0.
+        let mk = h.call(9, 1, &[words(&[0o755, 0]), b"sub\0".to_vec()].concat());
+        let sub_ino = u64_at(&mk, 0);
+        assert!(sub_ino > 1);
+        assert_eq!(u64_at(&mk, 16), 5); // entry_valid
+        assert_eq!(u64_at(&mk, 24), 0); // attr_valid
+
+        let sym = h.call(6, 1, b"lnk\0target\0");
+        assert_eq!(u64_at(&sym, 16), 5); // entry_valid
+        assert_eq!(u64_at(&sym, 24), 0); // attr_valid
+
+        // Lookup of overlay directory also carries decoupled entry_valid=5s, attr_valid=0.
+        let looked = h.call(1, 1, b"sub\0");
+        assert_eq!(u64_at(&looked, 0), sub_ino);
+        assert_eq!(u64_at(&looked, 16), 5);
+        assert_eq!(u64_at(&looked, 24), 0);
+
+        // OPENDIR returns FOPEN_CACHE_DIR | FOPEN_KEEP_CACHE.
+        let opened_dir = h.call(27, sub_ino, &words(&[0, 0]));
+        let dir_fh = u64_at(&opened_dir, 0);
+        assert_eq!(
+            u32_at(&opened_dir, 8),
+            (FopenFlags::FOPEN_CACHE_DIR | FopenFlags::FOPEN_KEEP_CACHE).bits()
+        );
+        let release = |fh: u64| [fh.to_ne_bytes().to_vec(), words(&[0, 0, 0, 0])].concat();
+        h.call(29, sub_ino, &release(dir_fh));
+
+        // Overlay open without O_TRUNC sets KEEP_CACHE | NOFLUSH; O_TRUNC omits KEEP_CACHE.
+        let created = h.call(
+            35,
+            1,
+            &[words(&[libc::O_RDWR as u32, 0o644, 0, 0]), b"ov\0".to_vec()].concat(),
+        );
+        let ov_ino = u64_at(&created, 0);
+        let create_fh = u64_at(&created, 128);
+        h.call(18, ov_ino, &release(create_fh));
+
+        let ro_open = h.call(14, ov_ino, &words(&[libc::O_RDONLY as u32, 0]));
+        assert_eq!(
+            u32_at(&ro_open, 8),
+            (FopenFlags::FOPEN_KEEP_CACHE | FopenFlags::FOPEN_NOFLUSH).bits()
+        );
+        h.call(18, ov_ino, &release(u64_at(&ro_open, 0)));
+
+        let trunc_open = h.call(
+            14,
+            ov_ino,
+            &words(&[(libc::O_WRONLY | libc::O_TRUNC) as u32, 0]),
+        );
+        assert_eq!(u32_at(&trunc_open, 8), FopenFlags::FOPEN_NOFLUSH.bits());
+        h.call(18, ov_ino, &release(u64_at(&trunc_open, 0)));
+
+        h.finish();
+    }
+
+    /// Regression: immutable unjournaled RO mounts negotiate `FUSE_NO_OPEN_SUPPORT`
+    /// and `FUSE_NO_OPENDIR_SUPPORT`, serve stateless `FUSE_READ(fh=0)`, and reply
+    /// `-ENOTTY` to `FUSE_IOCTL` (e.g. `TCGETS`) without `warn!` overhead.
+    /// Journaled, overlay, and `direct_io` mounts opt out where required.
+    #[test]
+    fn regression_no_open_support_and_ioctl_enotty_wire() {
+        let uid = unsafe { libc::geteuid() };
+        let init_flags = |h: &Harness| {
+            let init = &h.init[16..];
+            let bits = u32_at(init, 12) as u64 | ((u32_at(init, 32) as u64) << 32);
+            InitFlags::from_bits_retain(bits)
+        };
+
+        // 1. Immutable unjournaled RO mount: negotiates NO_OPEN + NO_OPENDIR,
+        //    replies -ENOSYS to OPEN and OPENDIR (so Linux latches fc->no_open /
+        //    fc->no_opendir), serves stateless read/readdir with fh == 0, and
+        //    returns -ENOTTY on ioctl.
+        let mut h = Harness::new(mount_config(false, "", true), 4096);
+        let flags = init_flags(&h);
+        assert!(flags.contains(InitFlags::FUSE_NO_OPEN_SUPPORT));
+        assert!(flags.contains(InitFlags::FUSE_NO_OPENDIR_SUPPORT));
+        let ino = u64_at(&h.call(1, 1, b"f\0"), 0);
+        let open_reply = h.call_as(14, ino, uid, &words(&[0, 0]));
+        assert_eq!(u32_at(&open_reply, 4) as i32, -libc::ENOSYS);
+        let opendir_reply = h.call_as(27, 1, uid, &words(&[0, 0]));
+        assert_eq!(u32_at(&opendir_reply, 4) as i32, -libc::ENOSYS);
+        assert_eq!(h.call(15, ino, &read_args(0, 0, 4)), b"payl");
+        assert_eq!(h.call(15, ino, &read_args(0, 4, 4)), b"oad");
+        let dir = h.call(28, 1, &read_args(0, 2, 4096));
+        assert_eq!(dir[24], b'f');
+        // FUSE_IOCTL (opcode 39): fuse_ioctl_in is 32 bytes (fh, flags, cmd, arg, in_size, out_size)
+        let mut ioctl_in = 0u64.to_ne_bytes().to_vec(); // fh = 0
+        ioctl_in.extend(words(&[0, 0x5401])); // flags = 0, cmd = TCGETS
+        ioctl_in.extend(0u64.to_ne_bytes()); // arg = 0
+        ioctl_in.extend(words(&[0, 36])); // in_size = 0, out_size = 36
+        let ioctl_reply = h.call_as(39, ino, uid, &ioctl_in);
+        assert_eq!(u32_at(&ioctl_reply, 4) as i32, -libc::ENOTTY);
+        h.finish();
+
+        // 2. Direct-IO RO mount: omits FUSE_NO_OPEN_SUPPORT (needs FOPEN_DIRECT_IO),
+        //    keeps FUSE_NO_OPENDIR_SUPPORT.
+        let fs_dio = RatarmountFs::new(Arc::new(Source), None).with_direct_io(true);
+        let h_dio = Harness::with_fs(mount_config(false, "", true), 4096, fs_dio);
+        let flags_dio = init_flags(&h_dio);
+        assert!(!flags_dio.contains(InitFlags::FUSE_NO_OPEN_SUPPORT));
+        assert!(flags_dio.contains(InitFlags::FUSE_NO_OPENDIR_SUPPORT));
+        h_dio.finish();
+
+        // 3. Journaled RO mount: omits both NO_OPEN and NO_OPENDIR so every open/dir is logged.
+        let dir = tempfile::tempdir().unwrap();
+        let fs_j = RatarmountFs::new(Arc::new(Source), None)
+            .with_activity(
+                &dir.path().join("mnt"),
+                oplog::MountActivity {
+                    journal: Some(oplog::JournalOptions {
+                        path: dir.path().join("trace"),
+                        exclude: vec![],
+                        reads: oplog::Reads::All,
+                        sync: false,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let h_j = Harness::with_fs(activity_mount_config(false, "", true, false), 4096, fs_j);
+        let flags_j = init_flags(&h_j);
+        assert!(!flags_j.contains(InitFlags::FUSE_NO_OPEN_SUPPORT));
+        assert!(!flags_j.contains(InitFlags::FUSE_NO_OPENDIR_SUPPORT));
+        h_j.finish();
+
+        // 4. Write-overlay mount: omits NO_OPEN, NO_OPENDIR, and KILLPRIV.
+        let ov_dir = tempfile::tempdir().unwrap();
+        let ov =
+            Arc::new(crate::test_overlay::new_overlay(Arc::new(Source), ov_dir.path()).unwrap());
+        let fs_ov = RatarmountFs::new(ov.clone(), Some(ov));
+        let mut h_ov = Harness::with_fs(mount_config(true, "", false), 4096, fs_ov);
+        let flags_ov = init_flags(&h_ov);
+        assert!(!flags_ov.contains(InitFlags::FUSE_NO_OPEN_SUPPORT));
+        assert!(!flags_ov.contains(InitFlags::FUSE_NO_OPENDIR_SUPPORT));
+        assert!(!flags_ov.contains(InitFlags::FUSE_HANDLE_KILLPRIV_V2));
+        assert!(!flags_ov.contains(InitFlags::FUSE_HANDLE_KILLPRIV));
+        // When NO_OPEN is disabled, FUSE_READ with fh == 0 returns -ENOENT.
+        let ov_ino = u64_at(&h_ov.call(1, 1, b"f\0"), 0);
+        let bad_read = h_ov.call_as(15, ov_ino, uid, &read_args(0, 0, 4));
+        assert_eq!(u32_at(&bad_read, 4) as i32, -libc::ENOENT);
+        h_ov.finish();
+
+        // 5. Immutable RO mount with passthrough negotiated: omits FUSE_NO_OPEN_SUPPORT
+        //    so `open()` still registers backing fds.
+        struct BackingImmutableSource;
+        impl MountSource for BackingImmutableSource {
+            fn list(&self, path: &str) -> Option<ListResult> {
+                Source.list(path)
+            }
+            fn lookup(&self, path: &str, v: i32) -> Option<FileInfo> {
+                Source.lookup(path, v)
+            }
+            fn open(&self, fi: &FileInfo, b: i32) -> io::Result<Box<dyn ArchiveRead>> {
+                Source.open(fi, b)
+            }
+            fn is_immutable(&self) -> bool {
+                true
+            }
+            fn supports_backing_extents(&self) -> bool {
+                true
+            }
+        }
+        let mut fs_pt = RatarmountFs::new(Arc::new(BackingImmutableSource), None).with_passthrough(
+            PassthroughOptions {
+                mode: PassthroughMode::On,
+                ..Default::default()
+            },
+        );
+        fs_pt.passthrough_readonly_mount = true;
+        let h_pt = Harness::with_fs(mount_config(false, "", true), 4096, fs_pt);
+        let flags_pt = init_flags(&h_pt);
+        assert!(flags_pt.contains(InitFlags::FUSE_PASSTHROUGH));
+        assert!(!flags_pt.contains(InitFlags::FUSE_NO_OPEN_SUPPORT));
+        assert!(flags_pt.contains(InitFlags::FUSE_NO_OPENDIR_SUPPORT));
+        h_pt.finish();
+    }
+
+    /// Regression (B4): mutable RO `FolderMountSource` must NOT negotiate
+    /// `FUSE_EXPLICIT_INVAL_DATA`, `FUSE_NO_OPEN_SUPPORT`, or `FUSE_NO_OPENDIR_SUPPORT`,
+    /// and `OPENDIR` must NOT return `FOPEN_CACHE_DIR | FOPEN_KEEP_CACHE`.
+    #[test]
+    fn regression_mutable_ro_folder_skips_explicit_inval_and_cache_dir() {
+        use ratarmount_compositing::FolderMountSource;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("file"), b"v1").unwrap();
+        let source = Arc::new(FolderMountSource::new(dir.path()).unwrap());
+        assert!(!source.is_immutable());
+        let fs = RatarmountFs::new(source, None).with_passthrough(PassthroughOptions {
+            mode: PassthroughMode::Off,
+            ..Default::default()
+        });
+        let mut h = Harness::with_fs(mount_config(false, "", false), 4096, fs);
+        let init = &h.init[16..];
+        let flags = InitFlags::from_bits_retain(
+            u32_at(init, 12) as u64 | ((u32_at(init, 32) as u64) << 32),
+        );
+        assert!(!flags.contains(InitFlags::FUSE_EXPLICIT_INVAL_DATA));
+        assert!(!flags.contains(InitFlags::FUSE_NO_OPEN_SUPPORT));
+        assert!(!flags.contains(InitFlags::FUSE_NO_OPENDIR_SUPPORT));
+        assert!(!flags.contains(InitFlags::FUSE_DO_READDIRPLUS));
+        let opened_dir = h.call(27, 1, &words(&[0, 0]));
+        assert_eq!(u32_at(&opened_dir, 8), 0); // no FOPEN_CACHE_DIR | FOPEN_KEEP_CACHE
+        let dir_fh = u64_at(&opened_dir, 0);
+        let release = [dir_fh.to_ne_bytes().to_vec(), words(&[0, 0, 0, 0])].concat();
+        h.call(29, 1, &release);
+        h.finish();
+    }
+
+    /// Regression (Keystone #4): mutable RO sources (`is_immutable() == false`, e.g.
+    /// `FolderMountSource`) must use the short `TTL` (60s, never 24h `IMMUTABLE_RO_TTL`),
+    /// must NOT negotiate `FUSE_NO_OPEN_SUPPORT`, `FUSE_NO_OPENDIR_SUPPORT`, or
+    /// `FUSE_EXPLICIT_INVAL_DATA`, and must keep stateful `OPEN`/`OPENDIR` working.
+    #[test]
+    fn regression_fuse_mutable_source_uses_short_ttl_and_no_no_open() {
+        use ratarmount_compositing::FolderMountSource;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("file"), b"hello").unwrap();
+        let source = Arc::new(FolderMountSource::new(dir.path()).unwrap());
+        assert!(!source.is_immutable());
+        let fs = RatarmountFs::new(source, None).with_passthrough(PassthroughOptions {
+            mode: PassthroughMode::Off,
+            ..Default::default()
+        });
+        let mut h = Harness::with_fs(mount_config(false, "", false), 4096, fs);
+        let init = &h.init[16..];
+        let flags = InitFlags::from_bits_retain(
+            u32_at(init, 12) as u64 | ((u32_at(init, 32) as u64) << 32),
+        );
+        assert!(!flags.contains(InitFlags::FUSE_NO_OPEN_SUPPORT));
+        assert!(!flags.contains(InitFlags::FUSE_NO_OPENDIR_SUPPORT));
+        assert!(!flags.contains(InitFlags::FUSE_EXPLICIT_INVAL_DATA));
+
+        // Positive LOOKUP gets short TTL (60s), NOT IMMUTABLE_RO_TTL (86400s).
+        let pos = h.call(1, 1, b"file\0");
+        let ino = u64_at(&pos, 0);
+        assert!(ino > 1);
+        assert_eq!(u64_at(&pos, 16), TTL.as_secs());
+        assert_eq!(u64_at(&pos, 24), TTL.as_secs());
+        assert!(u64_at(&pos, 16) < IMMUTABLE_RO_TTL.as_secs());
+
+        // Negative LOOKUP gets short negative entry TTL (60s), attr_valid == 0.
+        let neg = h.call(1, 1, b"missing\0");
+        assert_eq!(u64_at(&neg, 0), 0);
+        assert_eq!(u64_at(&neg, 16), TTL.as_secs());
+        assert_eq!(u64_at(&neg, 24), 0);
+
+        // Stateful OPEN returns a non-zero handle (not -ENOSYS) and serves data.
+        let opened = h.call(14, ino, &words(&[0, 0]));
+        let fh = u64_at(&opened, 0);
+        assert!(fh > 0);
+        assert_eq!(h.call(15, ino, &read_args(fh, 0, 16)), b"hello");
+        let rel = [fh.to_ne_bytes().to_vec(), words(&[0, 0, 0, 0])].concat();
+        h.call(18, ino, &rel);
+
+        // Stateful OPENDIR succeeds (not -ENOSYS) with no FOPEN_CACHE_DIR.
+        let opened_dir = h.call(27, 1, &words(&[0, 0]));
+        let dir_fh = u64_at(&opened_dir, 0);
+        assert!(dir_fh > 0);
+        assert_eq!(u32_at(&opened_dir, 8), 0);
+        let rel_dir = [dir_fh.to_ne_bytes().to_vec(), words(&[0, 0, 0, 0])].concat();
+        h.call(29, 1, &rel_dir);
+        h.finish();
+    }
+
+    /// Regression (B5): `MKNOD` on an overlay returns decoupled `entry_valid=5s,
+    /// attr_valid=0` and must NOT record the overlay entry in `entry_advertised`
+    /// (preventing async `FUSE_NOTIFY_INVAL_ENTRY` AB-BA deadlocks on unlink/SIGKILL).
+    #[test]
+    fn regression_overlay_mknod_does_not_advertise_overlay_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let ov = Arc::new(crate::test_overlay::new_overlay(Arc::new(Source), dir.path()).unwrap());
+        let fs = RatarmountFs::new(ov.clone(), Some(ov));
+        let mut h = Harness::with_fs(mount_config(true, "", false), 4096, fs);
+        let mknod_body = [words(&[S_IFREG | 0o644, 0, 0, 0]), b"nod\0".to_vec()].concat();
+        let entry = h.call(8, 1, &mknod_body);
+        assert!(u64_at(&entry, 0) > 1);
+        assert_eq!(u64_at(&entry, 16), 5); // OVERLAY_ENTRY_TTL
+        assert_eq!(u64_at(&entry, 24), 0); // OVERLAY_ATTR_TTL
+                                           // Subsequent unlink must succeed cleanly without emitting INVAL_ENTRY.
+        assert!(h.call(10, 1, b"nod\0").is_empty());
+        h.finish();
+    }
+
+    /// Regression (Keystone follow-up): a `SqliteIndexedTar::open_from_reader`
+    /// (remote/streaming `ContentBackend::Shared`) mounted in FUSE must receive
+    /// the short 60s `TTL` (never 24h `IMMUTABLE_RO_TTL`) and must NOT negotiate
+    /// `FUSE_NO_OPEN_SUPPORT`, `FUSE_NO_OPENDIR_SUPPORT`, or `FUSE_EXPLICIT_INVAL_DATA`;
+    /// a local file-backed `SqliteIndexedTar` keeps the full immutable fast path.
+    #[test]
+    fn regression_fuse_tar_shared_reader_uses_short_ttl_and_no_no_open() {
+        use ratarmount_core::OpenOptions;
+        use ratarmount_formats_tar::SqliteIndexedTar;
+
+        // Build a minimal valid ustar TAR containing `hello.txt` -> `b"remote-tar\n"`.
+        let payload = b"remote-tar\n";
+        let mut hdr = [0u8; 512];
+        hdr[..9].copy_from_slice(b"hello.txt");
+        hdr[100..108].copy_from_slice(b"0000644\0");
+        hdr[108..116].copy_from_slice(b"0000000\0");
+        hdr[116..124].copy_from_slice(b"0000000\0");
+        let size_oct = format!("{:011o}\0", payload.len());
+        hdr[124..136].copy_from_slice(size_oct.as_bytes());
+        hdr[136..148].copy_from_slice(b"00000000001\0");
+        hdr[148..156].fill(b' ');
+        hdr[156] = b'0';
+        hdr[257..263].copy_from_slice(b"ustar\0");
+        hdr[263..265].copy_from_slice(b"00");
+        let cksum: u32 = hdr.iter().map(|&b| b as u32).sum();
+        hdr[148..156].copy_from_slice(format!("{cksum:06o}\0 ").as_bytes());
+        let mut tar_bytes = Vec::with_capacity(2048);
+        tar_bytes.extend_from_slice(&hdr);
+        tar_bytes.extend_from_slice(payload);
+        tar_bytes.resize(1024, 0);
+        tar_bytes.extend_from_slice(&[0u8; 1024]);
+
+        let opts = OpenOptions {
+            index_in_memory: true,
+            ..OpenOptions::default()
+        };
+        let shared_tar = Arc::new(
+            SqliteIndexedTar::open_from_reader(
+                std::io::Cursor::new(tar_bytes.clone()),
+                std::path::Path::new("https://example.invalid/remote.tar"),
+                None,
+                &opts,
+                "test",
+            )
+            .expect("open_from_reader"),
+        );
+        assert!(!shared_tar.is_immutable());
+
+        let fs = RatarmountFs::new(shared_tar, None).with_passthrough(PassthroughOptions {
+            mode: PassthroughMode::Off,
+            ..Default::default()
+        });
+        let mut h = Harness::with_fs(mount_config(false, "", false), 4096, fs);
+        let init = &h.init[16..];
+        let flags = InitFlags::from_bits_retain(
+            u32_at(init, 12) as u64 | ((u32_at(init, 32) as u64) << 32),
+        );
+        assert!(!flags.contains(InitFlags::FUSE_NO_OPEN_SUPPORT));
+        assert!(!flags.contains(InitFlags::FUSE_NO_OPENDIR_SUPPORT));
+        assert!(!flags.contains(InitFlags::FUSE_EXPLICIT_INVAL_DATA));
+
+        let pos = h.call(1, 1, b"hello.txt\0");
+        let ino = u64_at(&pos, 0);
+        assert!(ino > 1);
+        assert_eq!(u64_at(&pos, 16), TTL.as_secs());
+        assert_eq!(u64_at(&pos, 24), TTL.as_secs());
+        assert!(u64_at(&pos, 16) < IMMUTABLE_RO_TTL.as_secs());
+
+        let neg = h.call(1, 1, b"absent.txt\0");
+        assert_eq!(u64_at(&neg, 0), 0);
+        assert_eq!(u64_at(&neg, 16), TTL.as_secs());
+        assert_eq!(u64_at(&neg, 24), 0);
+
+        let opened = h.call(14, ino, &words(&[0, 0]));
+        let fh = u64_at(&opened, 0);
+        assert!(fh > 0);
+        assert_eq!(h.call(15, ino, &read_args(fh, 0, 32)), payload);
+        let rel = [fh.to_ne_bytes().to_vec(), words(&[0, 0, 0, 0])].concat();
+        h.call(18, ino, &rel);
+
+        let opened_dir = h.call(27, 1, &words(&[0, 0]));
+        let dir_fh = u64_at(&opened_dir, 0);
+        assert!(dir_fh > 0);
+        assert_eq!(u32_at(&opened_dir, 8), 0);
+        let rel_dir = [dir_fh.to_ne_bytes().to_vec(), words(&[0, 0, 0, 0])].concat();
+        h.call(29, 1, &rel_dir);
+        h.finish();
+
+        // Contrast: local file-backed SqliteIndexedTar keeps IMMUTABLE_RO_TTL + NO_OPEN.
+        let dir = tempfile::tempdir().unwrap();
+        let tar_path = dir.path().join("local.tar");
+        std::fs::write(&tar_path, &tar_bytes).unwrap();
+        let mut mat = None;
+        let local_tar = Arc::new(
+            SqliteIndexedTar::create_index(&tar_path, &tar_path, None, &opts, "test", &mut mat)
+                .expect("create_index"),
+        );
+        assert!(local_tar.is_immutable());
+        let fs_local = RatarmountFs::new(local_tar, None).with_passthrough(PassthroughOptions {
+            mode: PassthroughMode::Off,
+            ..Default::default()
+        });
+        let mut h_local = Harness::with_fs(mount_config(false, "", true), 4096, fs_local);
+        let init_local = &h_local.init[16..];
+        let flags_local = InitFlags::from_bits_retain(
+            u32_at(init_local, 12) as u64 | ((u32_at(init_local, 32) as u64) << 32),
+        );
+        assert!(flags_local.contains(InitFlags::FUSE_NO_OPEN_SUPPORT));
+        assert!(flags_local.contains(InitFlags::FUSE_NO_OPENDIR_SUPPORT));
+        assert!(flags_local.contains(InitFlags::FUSE_EXPLICIT_INVAL_DATA));
+        let pos_local = h_local.call(1, 1, b"hello.txt\0");
+        assert_eq!(u64_at(&pos_local, 16), IMMUTABLE_RO_TTL.as_secs());
+        assert_eq!(u64_at(&pos_local, 24), IMMUTABLE_RO_TTL.as_secs());
+        h_local.finish();
+    }
+
+    /// Regression (Keystone follow-up): remote `.tar.gz` (`SharedSeekableGzip`)
+    /// and local path-reopening `.tar.xz` (`SeekableXz`, including on-disk
+    /// replacement) must receive short 60s `TTL` and omit `FUSE_NO_OPEN_SUPPORT`,
+    /// `FUSE_NO_OPENDIR_SUPPORT`, and `FUSE_EXPLICIT_INVAL_DATA`.
+    #[test]
+    fn regression_fuse_remote_targz_and_local_tarxz_use_short_ttl_and_no_no_open() {
+        use ratarmount_core::OpenOptions;
+        use ratarmount_formats_tar::SqliteIndexedTar;
+
+        let make_tar = |payload: &[u8]| {
+            let mut hdr = [0u8; 512];
+            hdr[..9].copy_from_slice(b"hello.txt");
+            hdr[100..108].copy_from_slice(b"0000644\0");
+            hdr[108..116].copy_from_slice(b"0000000\0");
+            hdr[116..124].copy_from_slice(b"0000000\0");
+            let size_oct = format!("{:011o}\0", payload.len());
+            hdr[124..136].copy_from_slice(size_oct.as_bytes());
+            hdr[136..148].copy_from_slice(b"00000000001\0");
+            hdr[148..156].fill(b' ');
+            hdr[156] = b'0';
+            hdr[257..263].copy_from_slice(b"ustar\0");
+            hdr[263..265].copy_from_slice(b"00");
+            let cksum: u32 = hdr.iter().map(|&b| b as u32).sum();
+            hdr[148..156].copy_from_slice(format!("{cksum:06o}\0 ").as_bytes());
+            let mut tar = Vec::with_capacity(2048);
+            tar.extend_from_slice(&hdr);
+            tar.extend_from_slice(payload);
+            tar.resize(1024, 0);
+            tar.extend_from_slice(&[0u8; 1024]);
+            tar
+        };
+        let opts = OpenOptions {
+            index_in_memory: true,
+            ..OpenOptions::default()
+        };
+
+        // 1. Remote `.tar.gz` (SharedSeekableGzip over reader) -> short TTL, no NO_OPEN.
+        let tar_v1 = make_tar(b"remote-v1\n");
+        let mut gz_enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz_enc.write_all(&tar_v1).unwrap();
+        let gz_bytes = gz_enc.finish().unwrap();
+        let remote_gzip = ratarmount_compress::SharedSeekableGzip::open_with_threads_from_reader(
+            io::Cursor::new(gz_bytes),
+            4096,
+            1,
+            "https://example.invalid/remote.tar.gz",
+        )
+        .unwrap();
+        let remote_targz = Arc::new(
+            SqliteIndexedTar::create_index_gzip(
+                std::path::Path::new("https://example.invalid/remote.tar.gz"),
+                remote_gzip,
+                None,
+                &opts,
+                "test",
+            )
+            .expect("create_index_gzip"),
+        );
+        assert!(!remote_targz.is_immutable());
+        let fs_gz = RatarmountFs::new(remote_targz, None).with_passthrough(PassthroughOptions {
+            mode: PassthroughMode::Off,
+            ..Default::default()
+        });
+        let mut h_gz = Harness::with_fs(mount_config(false, "", false), 4096, fs_gz);
+        let init_gz = &h_gz.init[16..];
+        let flags_gz = InitFlags::from_bits_retain(
+            u32_at(init_gz, 12) as u64 | ((u32_at(init_gz, 32) as u64) << 32),
+        );
+        assert!(!flags_gz.contains(InitFlags::FUSE_NO_OPEN_SUPPORT));
+        assert!(!flags_gz.contains(InitFlags::FUSE_NO_OPENDIR_SUPPORT));
+        assert!(!flags_gz.contains(InitFlags::FUSE_EXPLICIT_INVAL_DATA));
+        let pos_gz = h_gz.call(1, 1, b"hello.txt\0");
+        let ino_gz = u64_at(&pos_gz, 0);
+        assert_eq!(u64_at(&pos_gz, 16), TTL.as_secs());
+        assert_eq!(u64_at(&pos_gz, 24), TTL.as_secs());
+        let opened_gz = h_gz.call(14, ino_gz, &words(&[0, 0]));
+        let fh_gz = u64_at(&opened_gz, 0);
+        assert!(fh_gz > 0);
+        assert_eq!(
+            h_gz.call(15, ino_gz, &read_args(fh_gz, 0, 32)),
+            b"remote-v1\n"
+        );
+        let rel_gz = [fh_gz.to_ne_bytes().to_vec(), words(&[0, 0, 0, 0])].concat();
+        h_gz.call(18, ino_gz, &rel_gz);
+        h_gz.finish();
+
+        // 2. Local `.tar.xz` (`SeekableXz` reopens by path) -> short TTL, no NO_OPEN,
+        //    and fresh OPEN+READ after replacing the `.tar.xz` on disk observes new bytes.
+        let encode_xz = |data: &[u8]| {
+            let mut enc = xz2::write::XzEncoder::new(Vec::new(), 1);
+            enc.write_all(data).unwrap();
+            enc.finish().unwrap()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let xz_path = dir.path().join("local.tar.xz");
+        std::fs::write(&xz_path, encode_xz(&tar_v1)).unwrap();
+        let xz_body = ratarmount_compress::open_seekable_xz(&xz_path).unwrap();
+        let local_tarxz = Arc::new(
+            SqliteIndexedTar::create_index_body(&xz_path, xz_body, None, &opts, "test")
+                .expect("create_index_body xz"),
+        );
+        assert!(!local_tarxz.is_immutable());
+        let fs_xz = RatarmountFs::new(local_tarxz, None).with_passthrough(PassthroughOptions {
+            mode: PassthroughMode::Off,
+            ..Default::default()
+        });
+        let mut h_xz = Harness::with_fs(mount_config(false, "", false), 4096, fs_xz);
+        let init_xz = &h_xz.init[16..];
+        let flags_xz = InitFlags::from_bits_retain(
+            u32_at(init_xz, 12) as u64 | ((u32_at(init_xz, 32) as u64) << 32),
+        );
+        assert!(!flags_xz.contains(InitFlags::FUSE_NO_OPEN_SUPPORT));
+        assert!(!flags_xz.contains(InitFlags::FUSE_NO_OPENDIR_SUPPORT));
+        assert!(!flags_xz.contains(InitFlags::FUSE_EXPLICIT_INVAL_DATA));
+        let pos_xz = h_xz.call(1, 1, b"hello.txt\0");
+        let ino_xz = u64_at(&pos_xz, 0);
+        assert_eq!(u64_at(&pos_xz, 16), TTL.as_secs());
+        assert_eq!(u64_at(&pos_xz, 24), TTL.as_secs());
+
+        let opened1 = h_xz.call(14, ino_xz, &words(&[0, 0]));
+        let fh1 = u64_at(&opened1, 0);
+        assert_eq!(
+            h_xz.call(15, ino_xz, &read_args(fh1, 0, 32)),
+            b"remote-v1\n"
+        );
+        let rel1 = [fh1.to_ne_bytes().to_vec(), words(&[0, 0, 0, 0])].concat();
+        h_xz.call(18, ino_xz, &rel1);
+
+        // Atomically replace `.tar.xz` on disk with updated same-layout archive.
+        let tar_v2 = make_tar(b"remote-v2\n");
+        let xz_next = dir.path().join("local.tar.xz.next");
+        std::fs::write(&xz_next, encode_xz(&tar_v2)).unwrap();
+        std::fs::rename(&xz_next, &xz_path).unwrap();
+
+        let opened2 = h_xz.call(14, ino_xz, &words(&[0, 0]));
+        let fh2 = u64_at(&opened2, 0);
+        assert_eq!(
+            h_xz.call(15, ino_xz, &read_args(fh2, 0, 32)),
+            b"remote-v2\n"
+        );
+        let rel2 = [fh2.to_ne_bytes().to_vec(), words(&[0, 0, 0, 0])].concat();
+        h_xz.call(18, ino_xz, &rel2);
+        h_xz.finish();
+
+        // 3. Local multi-frame `.tar.zst` (`ZstdBackend::File` from #381) IS fd-pinned:
+        //    gets 24h IMMUTABLE_RO_TTL + NO_OPEN + NO_OPENDIR + EXPLICIT_INVAL_DATA,
+        //    and survives on-disk `rename` replacement via its pinned `Arc<File>`.
+        let encode_multiframe_zst = |data: &[u8]| {
+            let mut out = Vec::new();
+            for chunk in data.chunks(data.len() / 2) {
+                out.extend_from_slice(&ratarmount_compress::encode_zstd_frame(chunk, 1).unwrap());
+            }
+            out
+        };
+        let zst_path = dir.path().join("local.tar.zst");
+        std::fs::write(&zst_path, encode_multiframe_zst(&tar_v1)).unwrap();
+        let zst_body = ratarmount_compress::open_seekable_zstd(&zst_path).unwrap();
+        assert_eq!(zst_body.kind(), "zstd-frames");
+        let local_tarzst = Arc::new(
+            SqliteIndexedTar::create_index_body(&zst_path, zst_body, None, &opts, "test")
+                .expect("create_index_body zst"),
+        );
+        assert!(local_tarzst.is_immutable());
+        let fs_zst = RatarmountFs::new(local_tarzst, None).with_passthrough(PassthroughOptions {
+            mode: PassthroughMode::Off,
+            ..Default::default()
+        });
+        let mut h_zst = Harness::with_fs(mount_config(false, "", true), 4096, fs_zst);
+        let init_zst = &h_zst.init[16..];
+        let flags_zst = InitFlags::from_bits_retain(
+            u32_at(init_zst, 12) as u64 | ((u32_at(init_zst, 32) as u64) << 32),
+        );
+        assert!(flags_zst.contains(InitFlags::FUSE_NO_OPEN_SUPPORT));
+        assert!(flags_zst.contains(InitFlags::FUSE_NO_OPENDIR_SUPPORT));
+        assert!(flags_zst.contains(InitFlags::FUSE_EXPLICIT_INVAL_DATA));
+        let pos_zst = h_zst.call(1, 1, b"hello.txt\0");
+        let ino_zst = u64_at(&pos_zst, 0);
+        assert_eq!(u64_at(&pos_zst, 16), IMMUTABLE_RO_TTL.as_secs());
+        assert_eq!(u64_at(&pos_zst, 24), IMMUTABLE_RO_TTL.as_secs());
+
+        // Replace `.tar.zst` on disk via rename; stateless fh=0 read still serves v1.
+        let zst_next = dir.path().join("local.tar.zst.next");
+        std::fs::write(&zst_next, encode_multiframe_zst(&tar_v2)).unwrap();
+        std::fs::rename(&zst_next, &zst_path).unwrap();
+        assert_eq!(
+            h_zst.call(15, ino_zst, &read_args(0, 0, 32)),
+            b"remote-v1\n"
+        );
+        h_zst.finish();
     }
 }

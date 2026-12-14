@@ -1002,7 +1002,18 @@ __inventory_value_0
     }
 
     fn is_immutable(&self) -> bool {
-        true
+        // Fail-closed allowlist: only open-fd-pinned local files (`File`) and
+        // explicitly immutable `SeekableBody` snapshots (`DecodedBody`,
+        // in-memory/fd-pinned `SeekableBzip2`, fd-pinned local `SeekableZstd`)
+        // report immutable. Path-reopening codecs (gzip/xz/lz4/lzip/lzo) and
+        // generic/remote `Shared` streams return `false` to prevent stale 24h
+        // FUSE kernel caches.
+        match &self.backend {
+            ContentBackend::File { .. } => true,
+            ContentBackend::Gzip(g) => g.is_immutable(),
+            ContentBackend::Body(b) => b.is_immutable(),
+            ContentBackend::Shared(_) => false,
+        }
     }
 
     /// Xattr keys from the SQLite index: content hashes (`user.hash.*`) and archive-stored
@@ -3262,7 +3273,14 @@ impl MountSource for SingleFileMountSource {
     }
 
     fn is_immutable(&self) -> bool {
-        true
+        // Materialized tempfile snapshots (`_keep: Some(_)`) are private and
+        // immutable; unpinned host paths (`_keep: None`) reopen on every `open()`,
+        // and seekable bodies delegate to their explicit immutability guarantee.
+        match &self.backend {
+            SingleFileBackend::Path { _keep: Some(_), .. } => true,
+            SingleFileBackend::Path { _keep: None, .. } => false,
+            SingleFileBackend::Body(b) => b.is_immutable(),
+        }
     }
 }
 
@@ -6544,6 +6562,226 @@ mod tests {
         assert!(
             flat_names.iter().any(|n| n.ends_with("keep.txt")),
             "{flat_names:?}"
+        );
+    }
+
+    /// Regression (Keystone follow-up): `SqliteIndexedTar::open_from_reader` uses
+    /// `ContentBackend::Shared` (remote/streaming reader) and must report
+    /// `is_immutable() == false`, while local open-fd-backed archives report `true`.
+    /// Likewise `SingleFileMountSource` reports `false` for unpinned host paths
+    /// (`_keep: None`) and `true` for materialized tempfile snapshots (`_keep: Some(_)`).
+    #[test]
+    fn regression_tar_shared_reader_is_not_immutable() {
+        let tar_bytes = synthetic_ustar("hello.txt", b"hello world\n");
+        let opts = OpenOptions {
+            index_in_memory: true,
+            ..OpenOptions::default()
+        };
+        let shared = SqliteIndexedTar::open_from_reader(
+            std::io::Cursor::new(tar_bytes.clone()),
+            Path::new("https://example.invalid/remote.tar"),
+            None,
+            &opts,
+            "test",
+        )
+        .expect("open_from_reader");
+        assert!(
+            !shared.is_immutable(),
+            "shared/remote reader TAR must not report is_immutable() == true"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let tar_path = dir.path().join("local.tar");
+        std::fs::write(&tar_path, &tar_bytes).unwrap();
+        let mut mat = None;
+        let local =
+            SqliteIndexedTar::create_index(&tar_path, &tar_path, None, &opts, "test", &mut mat)
+                .expect("create_index");
+        assert!(
+            local.is_immutable(),
+            "local open-fd-pinned TAR must keep is_immutable() == true"
+        );
+
+        let plain_path = dir.path().join("plain.txt");
+        std::fs::write(&plain_path, b"live").unwrap();
+        let unpinned = SingleFileMountSource::new("plain.txt".into(), plain_path, 4, None).unwrap();
+        assert!(
+            !unpinned.is_immutable(),
+            "unpinned SingleFileMountSource reopening a host path must report is_immutable() == false"
+        );
+        let mut tmp = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        tmp.write_all(b"snap").unwrap();
+        tmp.flush().unwrap();
+        let tmp_path = tmp.path().to_path_buf();
+        let pinned = SingleFileMountSource::new("snap.txt".into(), tmp_path, 4, Some(tmp)).unwrap();
+        assert!(
+            pinned.is_immutable(),
+            "materialized tempfile SingleFileMountSource must report is_immutable() == true"
+        );
+    }
+
+    /// Regression (Keystone follow-up): inverted fail-closed immutability allowlist
+    /// across compressed TAR backends — remote `.tar.gz` and local path-reopening
+    /// `.tar.xz` (including replacement on disk) report `is_immutable() == false`,
+    /// while local plain `.tar` and in-memory/fd-pinned `.tar.bz2` report `true`.
+    #[test]
+    fn regression_tar_immutability_allowlist_gzip_xz_bzip2_and_plain() {
+        let dir = tempfile::tempdir().unwrap();
+        let tar_v1 = synthetic_ustar("hello.txt", b"version-1\n");
+        let tar_v2 = synthetic_ustar("hello.txt", b"version-2\n");
+        let opts = OpenOptions {
+            index_in_memory: true,
+            ..OpenOptions::default()
+        };
+
+        // 1. Remote `.tar.gz` (SharedSeekableGzip from reader) -> false.
+        let mut gz_enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz_enc.write_all(&tar_v1).unwrap();
+        let gz_bytes = gz_enc.finish().unwrap();
+        let remote_gzip = ratarmount_compress::SharedSeekableGzip::open_with_threads_from_reader(
+            std::io::Cursor::new(gz_bytes),
+            4096,
+            1,
+            "https://example.invalid/remote.tar.gz",
+        )
+        .unwrap();
+        let remote_targz = SqliteIndexedTar::create_index_gzip(
+            Path::new("https://example.invalid/remote.tar.gz"),
+            remote_gzip,
+            None,
+            &opts,
+            "test",
+        )
+        .expect("create_index_gzip");
+        assert!(
+            !remote_targz.is_immutable(),
+            "remote .tar.gz must report is_immutable() == false"
+        );
+
+        // 2. Local `.tar.xz` (`SeekableXz` reopens path on reads) -> false,
+        //    and replacing the `.tar.xz` file on disk is observed on re-open.
+        let encode_xz = |data: &[u8]| {
+            let mut enc = xz2::write::XzEncoder::new(Vec::new(), 1);
+            enc.write_all(data).unwrap();
+            enc.finish().unwrap()
+        };
+        let xz_path = dir.path().join("local.tar.xz");
+        std::fs::write(&xz_path, encode_xz(&tar_v1)).unwrap();
+        let xz_body = ratarmount_compress::open_seekable_xz(&xz_path).unwrap();
+        assert_eq!(xz_body.kind(), "xz-blocks");
+        let local_tarxz =
+            SqliteIndexedTar::create_index_body(&xz_path, xz_body, None, &opts, "test")
+                .expect("create_index_body xz");
+        assert!(
+            !local_tarxz.is_immutable(),
+            "path-reopening local .tar.xz must report is_immutable() == false"
+        );
+        let fi = local_tarxz.lookup("/hello.txt", 0).unwrap();
+        let mut got = Vec::new();
+        local_tarxz
+            .open(&fi, 0)
+            .unwrap()
+            .read_to_end(&mut got)
+            .unwrap();
+        assert_eq!(got, b"version-1\n");
+
+        // Replace `.tar.xz` on disk via rename (same TAR layout, new content).
+        let xz_next = dir.path().join("local.tar.xz.new");
+        std::fs::write(&xz_next, encode_xz(&tar_v2)).unwrap();
+        std::fs::rename(&xz_next, &xz_path).unwrap();
+        let mut after = Vec::new();
+        local_tarxz
+            .open(&fi, 0)
+            .unwrap()
+            .read_to_end(&mut after)
+            .unwrap();
+        assert_eq!(
+            after, b"version-2\n",
+            "local .tar.xz reopens by path and observes replaced archive bytes"
+        );
+
+        // 3. Local plain `.tar` (`ContentBackend::File`) -> true.
+        let tar_path = dir.path().join("local.tar");
+        std::fs::write(&tar_path, &tar_v1).unwrap();
+        let mut mat = None;
+        let plain_tar =
+            SqliteIndexedTar::create_index(&tar_path, &tar_path, None, &opts, "test", &mut mat)
+                .expect("create_index plain");
+        assert!(plain_tar.is_immutable());
+
+        // 4. Local multi-stream `.tar.bz2` (`SeekableBzip2` in-memory/fd-pinned) -> true.
+        let mut bz2_bytes = Vec::new();
+        for chunk in tar_v1.chunks(tar_v1.len() / 2) {
+            let mut enc = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::fast());
+            enc.write_all(chunk).unwrap();
+            bz2_bytes.extend_from_slice(&enc.finish().unwrap());
+        }
+        let bz2_path = dir.path().join("local.tar.bz2");
+        std::fs::write(&bz2_path, &bz2_bytes).unwrap();
+        let bz2_body = ratarmount_compress::open_seekable_bzip2(&bz2_path).unwrap();
+        assert_eq!(bz2_body.kind(), "bzip2-blocks");
+        let local_tarbz2 =
+            SqliteIndexedTar::create_index_body(&bz2_path, bz2_body, None, &opts, "test")
+                .expect("create_index_body bz2");
+        assert!(
+            local_tarbz2.is_immutable(),
+            "in-memory/fd-pinned .tar.bz2 must report is_immutable() == true"
+        );
+
+        // 5. Multi-frame `.tar.zst`: local fd-pinned `ZstdBackend::File` -> true
+        //    (and survives on-disk `rename` replacement); remote/shared reader -> false.
+        let encode_multiframe_zst = |data: &[u8]| {
+            let mut out = Vec::new();
+            for chunk in data.chunks(data.len() / 2) {
+                out.extend_from_slice(&ratarmount_compress::encode_zstd_frame(chunk, 1).unwrap());
+            }
+            out
+        };
+        let zst_v1 = encode_multiframe_zst(&tar_v1);
+        let zst_path = dir.path().join("local.tar.zst");
+        std::fs::write(&zst_path, &zst_v1).unwrap();
+        let zst_local_body = ratarmount_compress::open_seekable_zstd(&zst_path).unwrap();
+        assert_eq!(zst_local_body.kind(), "zstd-frames");
+        let local_tarzst =
+            SqliteIndexedTar::create_index_body(&zst_path, zst_local_body, None, &opts, "test")
+                .expect("create_index_body local zst");
+        assert!(
+            local_tarzst.is_immutable(),
+            "local fd-pinned .tar.zst must report is_immutable() == true"
+        );
+        // Replace `.tar.zst` on disk via rename: pinned `Arc<File>` still serves v1 bytes.
+        let zst_next = dir.path().join("local.tar.zst.next");
+        std::fs::write(&zst_next, encode_multiframe_zst(&tar_v2)).unwrap();
+        std::fs::rename(&zst_next, &zst_path).unwrap();
+        let fi_zst = local_tarzst.lookup("/hello.txt", 0).unwrap();
+        let mut got_zst = Vec::new();
+        local_tarzst
+            .open(&fi_zst, 0)
+            .unwrap()
+            .read_to_end(&mut got_zst)
+            .unwrap();
+        assert_eq!(
+            got_zst, b"version-1\n",
+            "local .tar.zst pinned Arc<File> must survive on-disk path replacement"
+        );
+
+        let zst_remote_body = ratarmount_compress::open_seekable_zstd_from_reader(
+            std::io::Cursor::new(zst_v1),
+            "https://example.invalid/remote.tar.zst",
+        )
+        .unwrap();
+        assert_eq!(zst_remote_body.kind(), "zstd-frames");
+        let remote_tarzst = SqliteIndexedTar::create_index_body(
+            Path::new("https://example.invalid/remote.tar.zst"),
+            zst_remote_body,
+            None,
+            &opts,
+            "test",
+        )
+        .expect("create_index_body remote zst");
+        assert!(
+            !remote_tarzst.is_immutable(),
+            "shared/remote .tar.zst must report is_immutable() == false"
         );
     }
 }

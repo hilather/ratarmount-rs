@@ -5346,6 +5346,7 @@ version = "0.3.0"
 dependencies = [
  "bzip2",
  "encoding_rs",
+ "flate2",
  "libc",
  "log",
  "ratarmount-compress",
@@ -5353,6 +5354,7 @@ dependencies = [
  "ratarmount-index",
  "tempfile",
  "thiserror 2.0.21",
+ "xz2",
 ]
 
 [[package]]
@@ -5469,15 +5471,19 @@ version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
+ "flate2",
  "fuser",
  "libc",
  "log",
  "ratarmount-compositing",
+ "ratarmount-compress",
  "ratarmount-core",
+ "ratarmount-formats-tar",
  "rusqlite",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+ "xz2",
 ]
 
 [[package]]

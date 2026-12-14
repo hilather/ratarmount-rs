@@ -1065,6 +1065,15 @@ impl SeekableBody for SeekableZstd {
     fn checkpoint_count(&self) -> usize {
         self.frames.len().max(1)
     }
+
+    fn is_immutable(&self) -> bool {
+        // Local files hold an open `Arc<File>` descriptor read via positional
+        // `pread`/`seek_read` (never reopening `self.path`), pinning an immutable
+        // inode snapshot. `ZstdBackend::Shared` may back a remote HTTP/S3 range
+        // reader and stays `false` unless backed by an immutable `DecodedBody` fallback.
+        matches!(self.backend, ZstdBackend::File { .. })
+            || self.fallback.as_ref().is_some_and(|fb| fb.is_immutable())
+    }
 }
 
 fn zstd_frame_memory_pool() -> ratarmount_core::budget::MemoryPool {

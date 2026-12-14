@@ -17,19 +17,19 @@ pub use passthrough::{PassthroughMode, PassthroughOptions};
 use ratarmount_compositing::{overlay_atime, OverlayMetadata};
 use ratarmount_core::AttributeMapping;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::os::unix::io::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fuser::{
     BsdFileFlags, Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags,
-    Generation, INodeNo, LockOwner, MountOption, OpenFlags, RenameFlags, ReplyAttr, ReplyCreate,
-    ReplyData, ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyWrite,
-    ReplyXattr, Request, SessionACL, WriteFlags,
+    Generation, INodeNo, IoctlFlags, LockOwner, MountOption, OpenFlags, RenameFlags, ReplyAttr,
+    ReplyCreate, ReplyData, ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyIoctl,
+    ReplyOpen, ReplyWrite, ReplyXattr, Request, SessionACL, WriteFlags,
 };
 use libc::{EACCES, EEXIST, EILSEQ, EINVAL, EIO, EISDIR, ENOENT, ENOSYS, EROFS};
 use log::{debug, info, warn};
@@ -39,14 +39,81 @@ use std::io::ErrorKind;
 
 const FUSE_ROOT_ID: u64 = INodeNo::ROOT.0;
 
-/// Kernel attribute/entry cache TTL for immutable attrs (read-only mounts and
-/// archive members that the write overlay has not shadowed).
+/// Kernel attribute/entry cache TTL for mutable read-only sources and unshadowed
+/// archive members under a write overlay.
 const TTL: Duration = Duration::from_secs(60);
+/// Kernel attribute/entry/negative-dentry TTL for immutable read-only mounts
+/// (archives whose contents never change during the mount lifetime). Avoids
+/// mid-benchmark TTL expirations on 100s+ runs.
+///
+/// Safe because archive-backed [`MountSource`] implementations hold an open
+/// file descriptor to the original archive inode, so replacing or unlinking the
+/// archive's path on disk leaves the mounted inode intact. Mutating a mounted
+/// archive file in-place on the same inode violates the [`MountSource::is_immutable`]
+/// contract.
+const IMMUTABLE_RO_TTL: Duration = Duration::from_secs(86_400);
 /// Overlay-backed files and create placeholders change size after write.
-/// A non-zero kernel TTL would keep serving create-time size 0.
+/// A non-zero kernel attr TTL would keep serving create-time size 0.
 const OVERLAY_ATTR_TTL: Duration = Duration::from_secs(0);
+/// Kernel dentry cache TTL for overlay entries and overlay negative dentries.
+/// Decoupled from `OVERLAY_ATTR_TTL` via `entry_with_ttls` so deep overlay paths
+/// avoid per-component `LOOKUP` storms while `GETATTR` stays fresh.
+const OVERLAY_ENTRY_TTL: Duration = Duration::from_secs(5);
 const BLKSIZE: u32 = 256 * 1024;
 const DIR_CACHE_TTL: Duration = Duration::from_secs(30);
+/// Prune expired `dir_cache` entries once the table reaches this size.
+const DIR_CACHE_PRUNE_THRESHOLD: usize = 256;
+/// Hard ceiling on live `dir_cache` entries so huge tree walks stay bounded.
+const DIR_CACHE_MAX_ENTRIES: usize = 4096;
+/// Maximum cached readers for stateless `FUSE_NO_OPEN_SUPPORT` (`fh == 0`) reads.
+const NO_OPEN_READER_CAP: usize = 64;
+/// 52-bit mask leaving the top 12 bits zero so Linux `overlayfs` `xino` can
+/// encode lower-layer IDs without disabling `xino` ("inode number too big").
+const STABLE_INO_MASK: u64 = (1u64 << 52) - 1;
+
+/// Deterministic 52-bit inode number (`2..=STABLE_INO_MASK`) derived from a
+/// canonical mount path.
+///
+/// Absent a 52-bit hash collision among simultaneously live inodes, `st_ino`
+/// remains stable across `FORGET` reclamation and remounts (required by
+/// `overlayfs` lowerdir and `stat`-based caches). If two live paths collide,
+/// linear probing in [`RatarmountFs::ino_for_path_with_fi_and_lookup`] resolves
+/// the collision deterministically against the live `inodes` table.
+fn stable_ino_for_path(path: &str) -> u64 {
+    // FNV-1a 64-bit hash + SplitMix64 finalizer for full bit avalanche.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in path.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 31;
+    let masked = h & STABLE_INO_MASK;
+    if masked < 2 {
+        2
+    } else {
+        masked
+    }
+}
+
+/// True for the virtual in-FS control directory and its files
+/// (`/.ratarmount-control/*`), whose contents and side effects (`unmount`,
+/// `status`, `search/*`) are dynamic and must never be cached.
+fn is_control_path(path: &str) -> bool {
+    path == ratarmount_compositing::CONTROL_DIR_PATH
+        || path
+            .strip_prefix(ratarmount_compositing::CONTROL_DIR_PATH)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn is_control_fi(fi: &FileInfo) -> bool {
+    fi.userdata
+        .iter()
+        .any(|u| matches!(u, ratarmount_core::UserData::Other(s) if s.starts_with("control:")))
+}
 
 /// Errno for a failed overlay operation: an `OverlayError::Io` keeps its kind
 /// (EACCES for a refused bookkeeping name), anything else is EIO.
@@ -188,34 +255,31 @@ impl ReadAheadWindow {
         self.start.saturating_add(self.data.len() as u64)
     }
 
-    /// Return bytes for `[offset, offset+size)` when fully covered, or a short
-    /// EOF slice when the window ends at EOF. `None` means refill required.
-    fn try_serve(&self, offset: u64, size: usize) -> Option<Vec<u8>> {
+    /// Return a borrowed slice for `[offset, offset+size)` when fully covered,
+    /// or a short EOF slice when the window ends at EOF. `None` means refill required.
+    fn try_serve(&self, offset: u64, size: usize) -> Option<&[u8]> {
         if size == 0 {
-            return Some(Vec::new());
+            return Some(&[]);
         }
         // Past true EOF: empty without another underlying seek/fill.
         if self.hit_eof && offset >= self.end_offset() {
-            return Some(Vec::new());
+            return Some(&[]);
         }
         if offset < self.start {
             return None;
         }
-        let i = match usize::try_from(offset - self.start) {
-            Ok(i) => i,
-            Err(_) => return None,
-        };
+        let i = usize::try_from(offset - self.start).ok()?;
         if i >= self.data.len() {
             return None;
         }
         let end = i.saturating_add(size).min(self.data.len());
         let slice = &self.data[i..end];
         if slice.len() == size {
-            return Some(slice.to_vec());
+            return Some(slice);
         }
         // Partial cover: valid only when the window ends at true EOF.
         if self.hit_eof && end == self.data.len() {
-            return Some(slice.to_vec());
+            return Some(slice);
         }
         None
     }
@@ -238,6 +302,9 @@ impl ReadAheadWindow {
 struct ReadaheadState {
     window: Arc<Mutex<Option<ReadAheadWindow>>>,
     memory_hook: Option<ratarmount_core::budget::PressureHook>,
+    /// Reusable buffer for `readahead_bytes == 0` exact-size reads so CLI
+    /// default mounts do not allocate and zero-fill up to 1 MiB per read RPC.
+    scratch: Vec<u8>,
     /// Known absolute position of the underlying reader after last seek/fill.
     cursor: Option<u64>,
     /// End offset of the last FUSE response (`offset + returned len`).
@@ -253,14 +320,15 @@ impl ReadaheadState {
 
     /// True when a miss should pull a full readahead window (not exact size).
     fn is_sequential_miss(&self, offset: u64) -> bool {
-        if self.window.lock().unwrap().is_none() && self.last_end.is_none() {
+        let window = self.window.lock().unwrap();
+        if window.is_none() && self.last_end.is_none() {
             // First fill on this open: prime a large window (typical `cat`).
             return true;
         }
         if self.last_end == Some(offset) {
             return true;
         }
-        if let Some(w) = self.window.lock().unwrap().as_ref() {
+        if let Some(w) = window.as_ref() {
             if offset == w.end_offset() {
                 return true;
             }
@@ -269,54 +337,80 @@ impl ReadaheadState {
     }
 }
 
-/// Serve a FUSE read, optionally retaining a sequential readahead window.
+/// Serve a FUSE read without copying window hits, reusing the window buffer in place.
 ///
 /// * `readahead_bytes == 0` — exact-size read (legacy); state is cleared.
 /// * `readahead_bytes > 0` — sequential misses fill `max(size, readahead_bytes)`
 ///   so later kernel reads hit the window without another seek/decompress;
 ///   random misses fill only `size` (upstream #180 / FR-5 + short-read coop).
-fn readahead_fill(
+fn readahead_fill_with<R>(
     reader: &mut dyn ratarmount_core::ArchiveRead,
     state: &mut ReadaheadState,
     readahead_bytes: usize,
     offset: u64,
     size: usize,
-) -> std::io::Result<Vec<u8>> {
+    serve: impl FnOnce(&[u8]) -> R,
+) -> std::io::Result<R> {
+    let mut serve = Some(serve);
+    let mut result = None;
+    readahead_fill_dyn(reader, state, readahead_bytes, offset, size, &mut |slice| {
+        result = Some((serve.take().unwrap())(slice));
+    })?;
+    Ok(result.unwrap())
+}
+
+fn readahead_fill_dyn(
+    reader: &mut dyn ratarmount_core::ArchiveRead,
+    state: &mut ReadaheadState,
+    readahead_bytes: usize,
+    offset: u64,
+    size: usize,
+    serve: &mut dyn FnMut(&[u8]),
+) -> std::io::Result<()> {
     if readahead_bytes == 0 {
         state.clear();
+        if size == 0 {
+            serve(&[]);
+            return Ok(());
+        }
         reader.seek(std::io::SeekFrom::Start(offset))?;
-        let mut buf = vec![0u8; size];
-        let n = fill_read_for_fuse(reader, &mut buf)?;
-        buf.truncate(n);
-        return Ok(buf);
+        let max_keep = size.saturating_mul(2).max(256 * 1024);
+        if state.scratch.capacity() > max_keep {
+            state.scratch = Vec::with_capacity(size);
+        }
+        state.scratch.resize(size, 0);
+        let n = fill_read_for_fuse(reader, &mut state.scratch)?;
+        serve(&state.scratch[..n]);
+        return Ok(());
     }
 
     if size == 0 {
-        return Ok(Vec::new());
+        serve(&[]);
+        return Ok(());
     }
 
     let window = state.window.lock().unwrap();
     if let Some(w) = window.as_ref() {
-        if let Some(out) = w.try_serve(offset, size) {
-            state.last_end = Some(offset.saturating_add(out.len() as u64));
-            return Ok(out);
+        if let Some(slice) = w.try_serve(offset, size) {
+            state.last_end = Some(offset.saturating_add(slice.len() as u64));
+            serve(slice);
+            return Ok(());
         }
         // Growing kernel requests may straddle a sequential window. Preserve
         // its tail and continue at the underlying cursor instead of seeking
         // backward, which would cancel the codec's in-flight decode-ahead.
         let end = w.end_offset();
         if state.last_end == Some(offset) && offset >= w.start && offset < end {
-            let mut out = w.data[(offset - w.start) as usize..].to_vec();
+            let mut out = Vec::with_capacity(size);
+            out.extend_from_slice(&w.data[(offset - w.start) as usize..]);
             state.last_end = Some(end);
             drop(window);
-            out.extend(readahead_fill(
-                reader,
-                state,
-                readahead_bytes,
-                end,
-                size - out.len(),
-            )?);
-            return Ok(out);
+            let rem = size - out.len();
+            readahead_fill_dyn(reader, state, readahead_bytes, end, rem, &mut |rest| {
+                out.extend_from_slice(rest);
+            })?;
+            serve(&out);
+            return Ok(());
         }
     }
 
@@ -341,9 +435,9 @@ fn readahead_fill(
         MAX_READAHEAD_BYTES,
         ratarmount_core::budget::Priority::Speculative,
     );
-    if pool.enabled() {
-        *state.window.lock().unwrap() = None;
-    }
+    // Take any prior window out before reserving so its old reservation is
+    // released first, while retaining its backing Vec for in-place reuse.
+    let old_buf = state.window.lock().unwrap().take().map(|w| w.data);
     if pool.enabled() && state.memory_hook.is_none() {
         let weak = Arc::downgrade(&state.window);
         state.memory_hook = Some(pool.on_pressure(move || {
@@ -355,23 +449,42 @@ fn readahead_fill(
         }));
     }
     let Some(memory) = pool.reserve(want as u64) else {
-        return readahead_fill(reader, state, 0, offset, size);
+        drop(old_buf);
+        return readahead_fill_dyn(reader, state, 0, offset, size, serve);
     };
-    let mut data = vec![0u8; want];
+    let mut data = match old_buf {
+        Some(mut buf) if buf.capacity() >= want && buf.capacity() <= want.saturating_mul(2) => {
+            buf.resize(want, 0);
+            buf
+        }
+        _ => vec![0u8; want],
+    };
     let n = fill_read_for_fuse(reader, &mut data)?;
     data.truncate(n);
     state.cursor = Some(offset.saturating_add(n as u64));
     let hit_eof = n < want;
     let out_len = n.min(size);
-    let out = data[..out_len].to_vec();
     state.last_end = Some(offset.saturating_add(out_len as u64));
-    *state.window.lock().unwrap() = Some(ReadAheadWindow {
+    let mut guard = state.window.lock().unwrap();
+    *guard = Some(ReadAheadWindow {
         _memory: Some(memory),
         start: offset,
         data,
         hit_eof,
     });
-    Ok(out)
+    serve(&guard.as_ref().unwrap().data[..out_len]);
+    Ok(())
+}
+
+#[cfg(test)]
+fn readahead_fill(
+    reader: &mut dyn ratarmount_core::ArchiveRead,
+    state: &mut ReadaheadState,
+    readahead_bytes: usize,
+    offset: u64,
+    size: usize,
+) -> std::io::Result<Vec<u8>> {
+    readahead_fill_with(reader, state, readahead_bytes, offset, size, |s| s.to_vec())
 }
 
 struct ArchiveAdvice {
@@ -434,6 +547,83 @@ struct SourceReadState {
     advice_extent: Option<ArchiveAdvice>,
 }
 
+/// Owned overlay file handle shared via `Arc` across concurrent FUSE requests
+/// so `RELEASE` never closes/reuses a descriptor while `READ`/`WRITE`/passthrough
+/// is still operating on it, and writable handles avoid per-`WRITE` fd cloning.
+enum OverlayHandleInner {
+    /// Writable handle already wrapped as a registered `File` at open/create.
+    OwnedWrite {
+        file: Option<std::fs::File>,
+        overlay: Arc<WriteOverlay>,
+    },
+    /// Read-only (or test-injected) raw descriptor closed on final drop.
+    Raw {
+        fd: i32,
+        overlay: Option<Arc<WriteOverlay>>,
+    },
+}
+
+struct OverlayHandle(OverlayHandleInner);
+
+impl OverlayHandle {
+    fn from_write_fd(ov: &Arc<WriteOverlay>, fd: i32, path: &str) -> Arc<Self> {
+        match ov.clone_overlay_fd(fd, path) {
+            Ok(file) => {
+                ov.close_overlay_fd(fd);
+                Arc::new(Self(OverlayHandleInner::OwnedWrite {
+                    file: Some(file),
+                    overlay: Arc::clone(ov),
+                }))
+            }
+            Err(_) => Arc::new(Self(OverlayHandleInner::Raw {
+                fd,
+                overlay: Some(Arc::clone(ov)),
+            })),
+        }
+    }
+
+    fn from_raw_fd(fd: i32, overlay: Option<Arc<WriteOverlay>>) -> Arc<Self> {
+        Arc::new(Self(OverlayHandleInner::Raw { fd, overlay }))
+    }
+
+    fn as_file(&self) -> Option<&std::fs::File> {
+        match &self.0 {
+            OverlayHandleInner::OwnedWrite { file, .. } => file.as_ref(),
+            OverlayHandleInner::Raw { .. } => None,
+        }
+    }
+}
+
+impl AsRawFd for OverlayHandle {
+    fn as_raw_fd(&self) -> std::os::unix::io::RawFd {
+        match &self.0 {
+            OverlayHandleInner::OwnedWrite { file, .. } => file.as_ref().unwrap().as_raw_fd(),
+            OverlayHandleInner::Raw { fd, .. } => *fd,
+        }
+    }
+}
+
+impl Drop for OverlayHandle {
+    fn drop(&mut self) {
+        match &mut self.0 {
+            OverlayHandleInner::OwnedWrite { file, overlay } => {
+                if let Some(file) = file.take() {
+                    overlay.finish_owned_write_fd(file);
+                }
+            }
+            OverlayHandleInner::Raw { fd, overlay } => {
+                if let Some(ov) = overlay {
+                    ov.close_overlay_fd(*fd);
+                } else {
+                    unsafe {
+                        libc::close(*fd);
+                    }
+                }
+            }
+        }
+    }
+}
+
 enum OpenBackend {
     /// Keep the archive member reader open for the lifetime of the fh (critical for cat).
     Source {
@@ -453,8 +643,8 @@ enum OpenBackend {
     },
     /// Empty file — no underlying open.
     Empty,
-    /// OS fd in write overlay
-    OverlayFd(i32),
+    /// Ref-counted OS fd in write overlay.
+    OverlayFd(Arc<OverlayHandle>),
 }
 
 /// Host fd parked for a detached inode. Drop closes it and, in tests, counts
@@ -494,7 +684,9 @@ struct Detached {
     /// succeeded (`O_PATH` on Linux, `O_RDONLY|O_NONBLOCK` elsewhere).
     /// `None` for an archive-only target and for a metadata-only park
     /// (symlink, or any park-open error other than `EMFILE`/`ENFILE`).
-    fd: Option<ParkedFd>,
+    /// Shared via `Arc` so concurrent `getattr`/`open` never use a closed fd
+    /// across a racing `FORGET`.
+    fd: Option<Arc<ParkedFd>>,
     /// Snapshot taken before the name moved or was removed.
     /// `None` only when neither the park nor a pre-call lookup produced one.
     last_fi: Option<FileInfo>,
@@ -674,15 +866,36 @@ fn spawn_notifier(
 
 struct DirCacheEntry {
     /// `(name, mode, size)` from cheap [`MountSource::list_dirents`] (no fat FileInfo).
-    entries: Vec<(String, u32, u64)>,
+    /// Shared behind `Arc` so paginated `readdir`/`readdirplus` chunks do not clone
+    /// the entire directory listing on every page.
+    entries: Arc<Vec<(String, u32, u64)>>,
     at: std::time::Instant,
 }
+
+#[cfg(test)]
+type InoHashOverride = Mutex<Option<Box<dyn Fn(&str) -> u64 + Send + Sync>>>;
 
 pub struct RatarmountFs {
     oplog: Arc<oplog::OpLog>,
     activity: oplog::MountActivity,
     passthrough: PassthroughOptions,
     passthrough_enabled: bool,
+    /// True once `FUSE_NO_OPEN_SUPPORT` is negotiated in `init()`, causing
+    /// `Filesystem::open` to reply `ENOSYS` (so Linux sets `fc->no_open = 1`
+    /// with `FOPEN_KEEP_CACHE`) and enabling stateless `fh == 0` reads.
+    no_open_enabled: bool,
+    /// True once `FUSE_NO_OPENDIR_SUPPORT` is negotiated in `init()`, causing
+    /// `Filesystem::opendir` to reply `ENOSYS` (so Linux sets `fc->no_opendir = 1`
+    /// with `FOPEN_KEEP_CACHE | FOPEN_CACHE_DIR`).
+    no_opendir_enabled: bool,
+    #[cfg(test)]
+    test_open_calls: Arc<AtomicU64>,
+    #[cfg(test)]
+    test_opendir_calls: Arc<AtomicU64>,
+    #[cfg(test)]
+    test_read_calls: Arc<AtomicU64>,
+    #[cfg(test)]
+    test_ino_hash_override: InoHashOverride,
     #[cfg(all(test, target_os = "linux"))]
     passthrough_auto_privilege: Option<bool>,
     #[cfg(target_os = "linux")]
@@ -711,27 +924,26 @@ pub struct RatarmountFs {
     fuse_req_readdirplus: AtomicU64,
     /// Per-handle sequential readahead size in bytes (`0` = disabled).
     readahead_bytes: usize,
-    inodes: Mutex<HashMap<u64, InodeEntry>>,
-    path_to_ino: Mutex<HashMap<String, u64>>,
-    next_ino: AtomicU64,
-    handles: Mutex<HashMap<u64, OpenBackend>>,
+    /// Canonical lock order: `path_to_ino` before `inodes`.
+    inodes: RwLock<HashMap<u64, InodeEntry>>,
+    path_to_ino: RwLock<HashMap<String, u64>>,
+    handles: RwLock<HashMap<u64, OpenBackend>>,
+    /// Bounded LRU of archive readers for stateless `FUSE_NO_OPEN_SUPPORT` (`fh == 0`)
+    /// reads so sequential cold reads reuse their decompressor/readahead window.
+    no_open_readers: Mutex<VecDeque<(u64, Arc<Mutex<SourceReadState>>)>>,
     next_fh: AtomicU64,
-    dir_cache: Mutex<HashMap<String, DirCacheEntry>>,
+    dir_cache: RwLock<HashMap<String, DirCacheEntry>>,
     /// Last seen `MountSource::content_generation`. Live overlay commit replaces
     /// the base archive (member offsets shift); cached FileInfo, overlay cookies,
     /// and dirents are then stale — same contract as NFS
     /// `ReaderLru::sweep_if_generation_advanced`.
     source_generation: AtomicU64,
-    /// Queue of kernel invalidations. The `Session::run` thread only enqueues;
-    /// `ratarmount-fuse-notify` performs the writes. No sender in unit tests
-    /// and until mount, so those paths queue nothing.
+    /// Queue of kernel invalidations. Worker threads build per-request
+    /// `Vec<KernelInval>` batches and move them here strictly after replying,
+    /// so no thread can flush another thread's pre-reply invalidations.
     kernel_notify: Arc<KernelNotifyQueue>,
-    /// Invalidations queued by a request handler. [`Self::flush_kernel_invals`]
-    /// moves the batch onto `kernel_notify` after the FUSE reply, so a
-    /// notification never precedes its reply. The single consumer keeps
-    /// per-batch order.
-    pending_inval: Mutex<Vec<KernelInval>>,
-    /// `(parent ino, name)` pairs replied with a non-zero entry TTL.
+    /// `(parent ino, name)` pairs replied with a non-zero entry TTL (write-overlay
+    /// mounts only).
     ///
     /// This models kernel dentry cache, not our inode cache. The generation
     /// sweep must not clear it: the kernel still holds those dentries.
@@ -790,6 +1002,16 @@ impl RatarmountFs {
             activity: oplog::MountActivity::default(),
             passthrough: PassthroughOptions::default(),
             passthrough_enabled: false,
+            no_open_enabled: false,
+            no_opendir_enabled: false,
+            #[cfg(test)]
+            test_open_calls: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            test_opendir_calls: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            test_read_calls: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            test_ino_hash_override: Mutex::new(None),
             #[cfg(all(test, target_os = "linux"))]
             passthrough_auto_privilege: None,
             #[cfg(target_os = "linux")]
@@ -812,15 +1034,14 @@ impl RatarmountFs {
             fuse_req_lookup_enoent: AtomicU64::new(0),
             fuse_req_getattr: AtomicU64::new(0),
             fuse_req_readdirplus: AtomicU64::new(0),
-            inodes: Mutex::new(inodes),
-            path_to_ino: Mutex::new(path_to_ino),
-            next_ino: AtomicU64::new(FUSE_ROOT_ID + 1),
-            handles: Mutex::new(HashMap::new()),
+            inodes: RwLock::new(inodes),
+            path_to_ino: RwLock::new(path_to_ino),
+            handles: RwLock::new(HashMap::new()),
+            no_open_readers: Mutex::new(VecDeque::new()),
             next_fh: AtomicU64::new(1),
-            dir_cache: Mutex::new(HashMap::new()),
+            dir_cache: RwLock::new(HashMap::new()),
             source_generation: AtomicU64::new(0),
             kernel_notify: Arc::new(KernelNotifyQueue::new()),
-            pending_inval: Mutex::new(Vec::new()),
             entry_advertised: Mutex::new(HashSet::new()),
             attr_advertised: Mutex::new(HashSet::new()),
             #[cfg(test)]
@@ -878,6 +1099,18 @@ impl RatarmountFs {
     }
 
     fn journal_open(&self, req: &Request, ino: u64, fh: u64, flags: i32) {
+        if !self.oplog.is_journaling() {
+            // Skip `journal_layer()` (avoids host stat / SQLite probes on every open),
+            // and skip `journal_path()` lock+clone once unjournaled path tracking is saturated.
+            if self.oplog.tracks_more_paths() {
+                let path = self.journal_path(ino);
+                self.oplog
+                    .opened(fh, &path, flags, caller(req), String::new());
+            } else {
+                self.oplog.opened(fh, "", flags, caller(req), String::new());
+            }
+            return;
+        }
         let path = self.journal_path(ino);
         let layer = self.journal_layer(&path);
         self.oplog.opened(fh, &path, flags, caller(req), layer);
@@ -995,12 +1228,13 @@ impl RatarmountFs {
         })
     }
 
-    fn symlink_entry(
+    fn symlink_entry_invals(
         &self,
         parent: u64,
         name: &OsStr,
         target: &Path,
-    ) -> Result<(Duration, FileAttr), i32> {
+        invals: &mut Vec<KernelInval>,
+    ) -> Result<(Duration, Duration, FileAttr), i32> {
         let path = self.overlay_child_path(parent, name)?;
         let target = target.to_str().ok_or(EILSEQ)?;
         let name = utf8_name(name)?;
@@ -1009,16 +1243,27 @@ impl RatarmountFs {
             .create_symlink(&path, target)
             .map_err(|e| overlay_errno(&e))?;
         let fi = self.source.lookup(&path, 0).ok_or(EIO)?;
-        self.note_dir_changed(parent, name);
+        self.note_dir_changed(parent, name, invals);
         if let Some(parent_path) = self.path_for_ino(parent) {
             self.invalidate_dir_cache(&parent_path);
         }
-        let ino = self.ino_for_path_with_fi(&path, Some(fi.clone()));
-        self.bump_nlookup(ino);
-        Ok((
-            self.reply_entry_ttl(parent, name, ino, &fi),
-            self.mapped_file_attr(ino, &fi),
-        ))
+        let ino = self.ino_for_path_with_fi_and_lookup(&path, Some(fi.clone()), true);
+        let (attr_ttl, entry_ttl) = self.reply_entry_ttls(parent, name, ino, &fi);
+        Ok((attr_ttl, entry_ttl, self.mapped_file_attr(ino, &fi)))
+    }
+
+    #[cfg(test)]
+    fn symlink_entry(
+        &self,
+        parent: u64,
+        name: &OsStr,
+        target: &Path,
+    ) -> Result<(Duration, FileAttr), i32> {
+        let mut invals = Vec::new();
+        let (attr_ttl, _entry_ttl, attr) =
+            self.symlink_entry_invals(parent, name, target, &mut invals)?;
+        self.flush_kernel_invals(invals);
+        Ok((attr_ttl, attr))
     }
 
     /// Override reported ownership and mask permissions without changing stored metadata.
@@ -1048,9 +1293,17 @@ impl RatarmountFs {
 
     fn source_open_flags(&self) -> u32 {
         if self.direct_io {
-            FopenFlags::FOPEN_DIRECT_IO.bits()
+            (FopenFlags::FOPEN_DIRECT_IO | FopenFlags::FOPEN_NOFLUSH).bits()
         } else {
-            FopenFlags::FOPEN_KEEP_CACHE.bits()
+            (FopenFlags::FOPEN_KEEP_CACHE | FopenFlags::FOPEN_NOFLUSH).bits()
+        }
+    }
+
+    fn overlay_open_flags(&self, flags: i32) -> u32 {
+        if (flags & libc::O_TRUNC) != 0 {
+            FopenFlags::FOPEN_NOFLUSH.bits()
+        } else {
+            (FopenFlags::FOPEN_KEEP_CACHE | FopenFlags::FOPEN_NOFLUSH).bits()
         }
     }
 
@@ -1077,38 +1330,51 @@ impl RatarmountFs {
         {
             return Ok(None);
         }
-        let fi = {
-            let handles = self.handles.lock().unwrap();
+        enum Lookup {
+            Overlay(Arc<OverlayHandle>),
+            Source(FileInfo),
+            None,
+        }
+        let found = {
+            let handles = self.handles.read().unwrap();
             match handles.get(&fh) {
-                Some(OpenBackend::OverlayFd(fd)) => {
-                    // Duplicate the opened inode, never reopen its pathname.
-                    use std::os::fd::BorrowedFd;
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = r###"internal-read:v1 {"id":"IR-B0404-M01","item":"<ratarmount_fuse::RatarmountFs>::passthrough_file","disposition":"residual","reason":"FUSE passthrough duplicates the handle's already-admitted overlay payload descriptor (OverlayFd) and never reopens its pathname; reverse-order payload ownership needs the excluded coordinator (db_inodes.rs:33)","family":"payload-admitted-readers","issue":"#196","category":"payload-admitted-readers","creation":{"policy":"none","basis":"Existing input, admitted descriptor, or descriptor handoff; this baseline site creates no pathname."}}"###
-                    )]
-                    let fd = unsafe { BorrowedFd::borrow_raw(*fd) }.try_clone_to_owned()?;
-                    let file = std::fs::File::from(fd);
-                    let len = file.metadata()?.len();
-                    return passthrough::linux::prepare(
-                        ratarmount_core::BackingExtent {
-                            file,
-                            offset: 0,
-                            len,
-                        },
-                        self.passthrough,
-                        &self.passthrough_state,
-                        passthrough::linux::cache_parent,
-                    );
-                }
+                Some(OpenBackend::OverlayFd(handle)) => Lookup::Overlay(Arc::clone(handle)),
                 Some(OpenBackend::Source {
                     file_info,
                     detached: false,
                     ..
-                }) => Some(file_info.clone()),
-                Some(OpenBackend::Empty) => None,
-                _ => None,
+                }) => Lookup::Source(file_info.clone()),
+                Some(OpenBackend::Empty) => Lookup::None,
+                _ => Lookup::None,
             }
+        };
+        let fi = match found {
+            Lookup::Overlay(handle) => {
+                // Duplicate the opened inode, never reopen its pathname.
+                // `Arc<OverlayHandle>` keeps the raw fd alive outside `handles`.
+                use std::os::fd::BorrowedFd;
+                let raw_fd = handle.as_raw_fd();
+                let fd = &raw_fd;
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = r###"internal-read:v1 {"id":"IR-B0404-M01","item":"<ratarmount_fuse::RatarmountFs>::passthrough_file","disposition":"residual","reason":"FUSE passthrough duplicates the handle's already-admitted overlay payload descriptor (OverlayFd) and never reopens its pathname; reverse-order payload ownership needs the excluded coordinator (db_inodes.rs:33)","family":"payload-admitted-readers","issue":"#196","category":"payload-admitted-readers","creation":{"policy":"none","basis":"Existing input, admitted descriptor, or descriptor handoff; this baseline site creates no pathname."}}"###
+                )]
+                let fd = unsafe { BorrowedFd::borrow_raw(*fd) }.try_clone_to_owned()?;
+                let file = std::fs::File::from(fd);
+                let len = file.metadata()?.len();
+                return passthrough::linux::prepare(
+                    ratarmount_core::BackingExtent {
+                        file,
+                        offset: 0,
+                        len,
+                    },
+                    self.passthrough,
+                    &self.passthrough_state,
+                    passthrough::linux::cache_parent,
+                );
+            }
+            Lookup::Source(fi) => Some(fi),
+            Lookup::None => None,
         };
         let Some(extent) = fi.and_then(|fi| self.source.backing_extent(&fi)) else {
             return Ok(None);
@@ -1158,32 +1424,63 @@ impl RatarmountFs {
         })
     }
 
+    #[cfg(test)]
     fn ino_for_path(&self, path: &str) -> u64 {
-        self.ino_for_path_with_fi(path, None)
+        // Fast read-lock path for already-known paths (e.g. paginated readdir).
+        if let Some(&ino) = self.path_to_ino.read().unwrap().get(path) {
+            return ino;
+        }
+        self.ino_for_path_with_fi_and_lookup(path, None, false)
     }
 
+    #[cfg(test)]
     fn ino_for_path_with_fi(&self, path: &str, fi: Option<FileInfo>) -> u64 {
-        let mut p2i = self.path_to_ino.lock().unwrap();
+        self.ino_for_path_with_fi_and_lookup(path, fi, false)
+    }
+
+    fn hash_ino_for_path(&self, path: &str) -> u64 {
+        #[cfg(test)]
+        if let Some(f) = self.test_ino_hash_override.lock().unwrap().as_ref() {
+            let masked = f(path) & STABLE_INO_MASK;
+            return if masked < 2 { 2 } else { masked };
+        }
+        stable_ino_for_path(path)
+    }
+
+    fn ino_for_path_with_fi_and_lookup(
+        &self,
+        path: &str,
+        fi: Option<FileInfo>,
+        bump_lookup: bool,
+    ) -> u64 {
+        let mut p2i = self.path_to_ino.write().unwrap();
         if let Some(&ino) = p2i.get(path) {
-            // Always refresh when the caller provides FileInfo (lookup/list may
-            // carry a fresher size after overlay create/write).
-            if let Some(fi) = fi {
-                if let Some(ent) = self.inodes.lock().unwrap().get_mut(&ino) {
-                    self.write_inode_cache(ent, ino, fi);
+            if fi.is_some() || bump_lookup {
+                if let Some(ent) = self.inodes.write().unwrap().get_mut(&ino) {
+                    if let Some(fi) = fi {
+                        self.write_inode_cache(ent, ino, fi);
+                    }
+                    if bump_lookup {
+                        ent.nlookup = ent.nlookup.saturating_add(1);
+                    }
                 }
             }
             return ino;
         }
-        let ino = self.next_ino.fetch_add(1, Ordering::Relaxed);
+        let mut inodes = self.inodes.write().unwrap();
+        let mut ino = self.hash_ino_for_path(path);
+        while inodes.contains_key(&ino) {
+            ino = if ino >= STABLE_INO_MASK { 2 } else { ino + 1 };
+        }
         p2i.insert(path.to_string(), ino);
         let (file_info, cookie) = self.inode_cache_from_fi(ino, fi);
-        self.inodes.lock().unwrap().insert(
+        inodes.insert(
             ino,
             InodeEntry {
                 path: path.to_string(),
                 file_info,
                 cookie,
-                nlookup: 0,
+                nlookup: u64::from(bump_lookup),
                 detached: None,
             },
         );
@@ -1199,6 +1496,7 @@ impl RatarmountFs {
         fi: Option<FileInfo>,
     ) -> (Option<FileInfo>, Option<InodeAttrCookie>) {
         match fi {
+            Some(ref fi) if is_control_fi(fi) => (None, None),
             Some(fi)
                 if self.overlay.is_some() && ino != FUSE_ROOT_ID && !file_info_attr_stable(&fi) =>
             {
@@ -1223,7 +1521,7 @@ impl RatarmountFs {
 
     fn path_for_ino(&self, ino: u64) -> Option<String> {
         self.inodes
-            .lock()
+            .read()
             .unwrap()
             .get(&ino)
             .map(|e| e.path.clone())
@@ -1231,7 +1529,7 @@ impl RatarmountFs {
 
     fn cached_fi(&self, ino: u64) -> Option<FileInfo> {
         self.inodes
-            .lock()
+            .read()
             .unwrap()
             .get(&ino)
             .and_then(|e| e.file_info.clone())
@@ -1240,11 +1538,11 @@ impl RatarmountFs {
     /// Overlay cookie only. Immutable mounts leave this unused.
     #[cfg(test)]
     fn cached_cookie(&self, ino: u64) -> Option<InodeAttrCookie> {
-        self.inodes.lock().unwrap().get(&ino).and_then(|e| e.cookie)
+        self.inodes.read().unwrap().get(&ino).and_then(|e| e.cookie)
     }
 
     fn store_fi(&self, ino: u64, fi: FileInfo) {
-        if let Some(ent) = self.inodes.lock().unwrap().get_mut(&ino) {
+        if let Some(ent) = self.inodes.write().unwrap().get_mut(&ino) {
             self.write_inode_cache(ent, ino, fi);
         }
     }
@@ -1253,26 +1551,36 @@ impl RatarmountFs {
     ///
     /// Always goes through [`MountSource::list_dirents`], never [`MountSource::list`].
     /// Fat `FileInfo` is materialized later at getattr/lookup/open.
-    fn list_mode_cached(&self, path: &str) -> Option<Vec<(String, u32, u64)>> {
+    fn list_mode_cached(&self, path: &str) -> Option<Arc<Vec<(String, u32, u64)>>> {
         self.sweep_if_generation_advanced();
         {
-            let cache = self.dir_cache.lock().unwrap();
+            let cache = self.dir_cache.read().unwrap();
             if let Some(e) = cache.get(path) {
                 if e.at.elapsed() < DIR_CACHE_TTL {
-                    return Some(e.entries.clone());
+                    return Some(Arc::clone(&e.entries));
                 }
             }
         }
         let listing = self.source.list_dirents(path)?;
-        let entries: Vec<(String, u32, u64)> = listing
-            .into_iter()
-            .map(|CheapDirent { name, mode, size }| (name, mode, size))
-            .collect();
-        self.dir_cache.lock().unwrap().insert(
+        let entries = Arc::new(
+            listing
+                .into_iter()
+                .map(|CheapDirent { name, mode, size }| (name, mode, size))
+                .collect::<Vec<_>>(),
+        );
+        let now = std::time::Instant::now();
+        let mut cache = self.dir_cache.write().unwrap();
+        if cache.len() >= DIR_CACHE_PRUNE_THRESHOLD {
+            cache.retain(|_, e| now.saturating_duration_since(e.at) < DIR_CACHE_TTL);
+            if cache.len() >= DIR_CACHE_MAX_ENTRIES {
+                cache.clear();
+            }
+        }
+        cache.insert(
             path.to_string(),
             DirCacheEntry {
-                entries: entries.clone(),
-                at: std::time::Instant::now(),
+                entries: Arc::clone(&entries),
+                at: now,
             },
         );
         Some(entries)
@@ -1281,7 +1589,7 @@ impl RatarmountFs {
     /// Shared cheap listing for `readdir` / `readdirplus` (test-visible).
     #[cfg(test)]
     fn readdir_dirents(&self, path: &str) -> Option<Vec<(String, u32, u64)>> {
-        self.list_mode_cached(path)
+        self.list_mode_cached(path).map(|v| (*v).clone())
     }
 
     /// Same resolution as FUSE `readlink` (inode-cached `FileInfo.linkname`).
@@ -1306,60 +1614,88 @@ impl RatarmountFs {
     /// Body of [`Filesystem::readdirplus`].
     ///
     /// `add` is `ReplyDirectoryPlus::add`: `true` means the reply buffer is
-    /// full. Child inodes come from [`Self::ino_for_path`] and stay at
-    /// nlookup 0. This ABI does not count readdirplus as a lookup.
-    ///
-    /// The trait method only forwards this into a `ReplyDirectoryPlus`.
-    /// Unit tests call it directly: fuser 0.15 does not let another crate
-    /// build `Request` or `ReplySender`.
+    /// full. In Linux FUSE, every `READDIRPLUS` entry with `nodeid != 0`
+    /// (except `.` and `..`) increments kernel `nlookup` by 1; we bump
+    /// `nlookup` only when `add` returns `false` (entry fit in buffer).
+    /// Returns `(dir_path, total_child_count)` so the caller avoids a duplicate
+    /// `list_mode_cached` lookup for oplog accounting.
     fn readdirplus_fill(
         &self,
         ino: u64,
         offset: u64,
         mut add: impl FnMut(u64, u64, &str, &Duration, &FileAttr) -> bool,
-    ) -> Result<(), i32> {
+    ) -> Result<(String, usize), i32> {
         let path = self.path_for_ino(ino).ok_or(ENOENT)?;
         let entries = self.list_mode_cached(&path).ok_or(ENOENT)?;
+        let count = entries.len();
+        let total = count + 2;
+        if (offset as usize) >= total {
+            return Ok((path, count));
+        }
         let self_fi = self
             .cached_fi(ino)
             .or_else(|| self.source.lookup(&path, 0))
             .unwrap_or_else(ratarmount_core::create_root_file_info);
-        let mut full: Vec<(u64, String, FileAttr)> = Vec::with_capacity(entries.len() + 2);
-        full.push((ino, ".".into(), self.mapped_file_attr(ino, &self_fi)));
-        let parent_ino = if path == "/" {
-            ino
-        } else {
-            path.rsplit_once('/')
-                .map(|(p, _)| {
-                    let pp = if p.is_empty() { "/" } else { p };
-                    self.ino_for_path(pp)
-                })
-                .unwrap_or(FUSE_ROOT_ID)
-        };
-        full.push((
-            parent_ino,
-            "..".into(),
-            self.mapped_file_attr(parent_ino, &self_fi),
-        ));
-        for (name, mode, size) in entries {
-            let child = join_path(&path, &name);
-            let fi = FileInfo {
-                size,
-                mtime: self_fi.mtime,
-                mode,
-                linkname: String::new(),
-                uid: self_fi.uid,
-                gid: self_fi.gid,
-                userdata: vec![],
-            };
-            let cino = self.ino_for_path(&child);
-            // Amendment 8: this ABI does not count readdirplus as a lookup.
-            // `ino_for_path` leaves the child at nlookup 0. Do not bump here.
-            full.push((cino, name, self.mapped_file_attr(cino, &fi)));
-        }
-        for (i, (cino, name, attr)) in full.into_iter().enumerate().skip(offset as usize) {
+        if offset == 0 {
+            let attr = self.mapped_file_attr(ino, &self_fi);
             let entry_ttl = self.readdirplus_entry_ttl(&attr);
-            if add(cino, (i + 1) as u64, &name, &entry_ttl, &attr) {
+            if add(ino, 1, ".", &entry_ttl, &attr) {
+                return Ok((path, count));
+            }
+            self.note_attr_advertised(ino, entry_ttl);
+        }
+        if offset <= 1 {
+            let parent_ino = if path == "/" {
+                ino
+            } else {
+                path.rsplit_once('/')
+                    .map(|(p, _)| {
+                        let pp = if p.is_empty() { "/" } else { p };
+                        self.existing_ino(pp)
+                            .unwrap_or_else(|| self.hash_ino_for_path(pp))
+                    })
+                    .unwrap_or(FUSE_ROOT_ID)
+            };
+            let attr = self.mapped_file_attr(parent_ino, &self_fi);
+            let entry_ttl = self.readdirplus_entry_ttl(&attr);
+            if add(parent_ino, 2, "..", &entry_ttl, &attr) {
+                return Ok((path, count));
+            }
+            self.note_attr_advertised(parent_ino, entry_ttl);
+        }
+        let start = (offset as usize).saturating_sub(2);
+        for (rel_idx, (name, mode, size)) in entries[start..].iter().enumerate() {
+            let child = join_path(&path, name);
+            // Allocate + pre-bump nlookup atomically BEFORE calling `add` so a
+            // concurrent `lookup` + `forget` cannot orphan/reclaim `cino` mid-loop.
+            let cino = self.ino_for_path_with_fi_and_lookup(&child, None, true);
+            // Never cache fabricated parent mtime/uid/gid for children: only
+            // reuse real cached `FileInfo` with a positive TTL; uncached entries
+            // get TTL 0 so the kernel revalidates real child metadata via GETATTR.
+            let (attr, entry_ttl) = if let Some(real_fi) = self.cached_fi(cino) {
+                let attr = self.mapped_file_attr(cino, &real_fi);
+                let ttl = if is_control_fi(&real_fi) {
+                    Duration::ZERO
+                } else {
+                    self.readdirplus_entry_ttl(&attr)
+                };
+                (attr, ttl)
+            } else {
+                let fi = FileInfo {
+                    size: *size,
+                    mtime: self_fi.mtime,
+                    mode: *mode,
+                    linkname: String::new(),
+                    uid: self_fi.uid,
+                    gid: self_fi.gid,
+                    userdata: vec![],
+                };
+                (self.mapped_file_attr(cino, &fi), Duration::ZERO)
+            };
+            let next_off = (start + rel_idx + 3) as u64;
+            if add(cino, next_off, name, &entry_ttl, &attr) {
+                // Buffer full: roll back the pre-bumped nlookup reference.
+                self.forget_nlookup(cino, 1);
                 break;
             }
             // Buffered with this TTL for entry and attr (zero with an overlay
@@ -1369,7 +1705,7 @@ impl RatarmountFs {
             // `readdirplus_entry_ttl`).
             self.note_attr_advertised(cino, entry_ttl);
         }
-        Ok(())
+        Ok((path, count))
     }
 
     /// Kernel TTL for one `readdirplus` dirent attr.
@@ -1390,7 +1726,7 @@ impl RatarmountFs {
             return OVERLAY_ATTR_TTL;
         }
         if attr.kind == FileType::Directory || attr.size > 0 {
-            TTL
+            self.ro_ttl()
         } else {
             Duration::ZERO
         }
@@ -1421,11 +1757,14 @@ impl RatarmountFs {
     }
 
     /// Drop cached FileInfos, overlay cookies, and dirents when a live overlay
-    /// commit swapped the base archive. `fetch_max` never regresses under
-    /// concurrent sweeps.
+    /// commit swapped the base archive. Fast-path `load(Acquire)` avoids atomic
+    /// RMW cache-line bouncing on every request when generation is unchanged.
     fn sweep_if_generation_advanced(&self) {
         let gen = self.source.content_generation();
-        let prev = self.source_generation.fetch_max(gen, Ordering::SeqCst);
+        if self.source_generation.load(Ordering::Acquire) >= gen {
+            return;
+        }
+        let prev = self.source_generation.fetch_max(gen, Ordering::AcqRel);
         if prev < gen {
             // Inode and directory caches are ours. `entry_advertised` and
             // `attr_advertised` track kernel dentries and attrs and must
@@ -1434,11 +1773,12 @@ impl RatarmountFs {
             // `detached` and `nlookup` stay too. Clearing the snapshot would
             // make the next getattr of a nodeid the kernel still holds return
             // ENOENT (#88).
-            for ent in self.inodes.lock().unwrap().values_mut() {
+            for ent in self.inodes.write().unwrap().values_mut() {
                 ent.file_info = None;
                 ent.cookie = None;
             }
-            self.dir_cache.lock().unwrap().clear();
+            self.dir_cache.write().unwrap().clear();
+            self.no_open_readers.lock().unwrap().clear();
         }
     }
 
@@ -1446,7 +1786,7 @@ impl RatarmountFs {
         let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
         let gen = self.source.content_generation();
         if fi.size == 0 {
-            self.handles.lock().unwrap().insert(fh, OpenBackend::Empty);
+            self.handles.write().unwrap().insert(fh, OpenBackend::Empty);
             return Ok(fh);
         }
         let advice_extent = if self.direct_io {
@@ -1455,7 +1795,7 @@ impl RatarmountFs {
             None
         };
         let reader = self.source.open(&fi, 0).map_err(|e| io_to_errno(&e))?;
-        self.handles.lock().unwrap().insert(
+        self.handles.write().unwrap().insert(
             fh,
             OpenBackend::Source {
                 path,
@@ -1481,7 +1821,7 @@ impl RatarmountFs {
         self.sweep_if_generation_advanced();
         let gen = self.source.content_generation();
         let path = {
-            let handles = self.handles.lock().unwrap();
+            let handles = self.handles.read().unwrap();
             match handles.get(&fh) {
                 Some(OpenBackend::Source {
                     path,
@@ -1516,7 +1856,7 @@ impl RatarmountFs {
                 detached: false,
             }
         };
-        let mut handles = self.handles.lock().unwrap();
+        let mut handles = self.handles.write().unwrap();
         if let Some(OpenBackend::Source {
             opened_generation, ..
         }) = handles.get(&fh)
@@ -1528,43 +1868,174 @@ impl RatarmountFs {
         Ok(())
     }
 
-    fn read_handle(&self, fh: u64, offset: i64, size: u32) -> Result<Vec<u8>, i32> {
-        self.refresh_source_handle_if_stale(fh)?;
+    /// Stateless read for `FUSE_NO_OPEN_SUPPORT` (`fh == 0`) on immutable
+    /// read-only mounts. Uses a bounded LRU of [`SourceReadState`] keyed by
+    /// `ino` so sequential cold reads reuse their decompressor/readahead window.
+    ///
+    /// Virtual control files (`/.ratarmount-control/*`) bypass `no_open_readers`
+    /// and queue `KernelInval::Inode(ino)` so repeated `cat .../unmount` or
+    /// `cat .../status` reads always execute fresh callbacks instead of hitting
+    /// stale kernel page cache.
+    fn read_no_open_with<R>(
+        &self,
+        ino: u64,
+        offset: i64,
+        size: u32,
+        invals: &mut Vec<KernelInval>,
+        serve: impl FnOnce(&[u8]) -> R,
+    ) -> Result<R, i32> {
+        self.sweep_if_generation_advanced();
+        if let Some(path) = self.path_for_ino(ino) {
+            if is_control_path(&path) {
+                let fi = self.source.lookup(&path, 0).ok_or(ENOENT)?;
+                let mut reader = self.source.open(&fi, 0).map_err(|e| io_to_errno(&e))?;
+                let mut tmp = ReadaheadState::default();
+                let out = readahead_fill_with(
+                    reader.as_mut(),
+                    &mut tmp,
+                    0,
+                    offset.max(0) as u64,
+                    size as usize,
+                    serve,
+                )
+                .map_err(|e| io_to_errno(&e))?;
+                self.queue_kernel_inode(invals, ino);
+                return Ok(out);
+            }
+        }
+        let cached = {
+            let mut cache = self.no_open_readers.lock().unwrap();
+            if let Some(pos) = cache.iter().position(|(k, _)| *k == ino) {
+                let entry = cache.remove(pos).unwrap();
+                let state = Arc::clone(&entry.1);
+                cache.push_back(entry);
+                Some(state)
+            } else {
+                None
+            }
+        };
+        let state = match cached {
+            Some(s) => s,
+            None => {
+                let fi = self.file_info_for_ino(ino).ok_or(ENOENT)?;
+                if is_control_fi(&fi) {
+                    let mut reader = self.source.open(&fi, 0).map_err(|e| io_to_errno(&e))?;
+                    let mut tmp = ReadaheadState::default();
+                    let out = readahead_fill_with(
+                        reader.as_mut(),
+                        &mut tmp,
+                        0,
+                        offset.max(0) as u64,
+                        size as usize,
+                        serve,
+                    )
+                    .map_err(|e| io_to_errno(&e))?;
+                    self.queue_kernel_inode(invals, ino);
+                    return Ok(out);
+                }
+                if fi.size == 0 {
+                    return Ok(serve(&[]));
+                }
+                let reader = self.source.open(&fi, 0).map_err(|e| io_to_errno(&e))?;
+                let created = Arc::new(Mutex::new(SourceReadState {
+                    reader,
+                    readahead: ReadaheadState::default(),
+                    advice_extent: None,
+                }));
+                let mut cache = self.no_open_readers.lock().unwrap();
+                if let Some(pos) = cache.iter().position(|(k, _)| *k == ino) {
+                    let entry = cache.remove(pos).unwrap();
+                    let existing = Arc::clone(&entry.1);
+                    cache.push_back(entry);
+                    existing
+                } else {
+                    if cache.len() >= NO_OPEN_READER_CAP {
+                        cache.pop_front();
+                    }
+                    cache.push_back((ino, Arc::clone(&created)));
+                    created
+                }
+            }
+        };
+        let mut g = state.lock().unwrap();
+        let SourceReadState {
+            reader, readahead, ..
+        } = &mut *g;
+        readahead_fill_with(
+            reader.as_mut(),
+            readahead,
+            self.readahead_bytes,
+            offset.max(0) as u64,
+            size as usize,
+            serve,
+        )
+        .map_err(|e| io_to_errno(&e))
+    }
+
+    fn read_handle_with<R>(
+        &self,
+        fh: u64,
+        offset: i64,
+        size: u32,
+        serve: impl FnOnce(&[u8]) -> R,
+    ) -> Result<R, i32> {
+        self.sweep_if_generation_advanced();
         enum ReadTarget {
             Empty,
-            OverlayFd(i32),
-            Source {
-                path: String,
-                state: Arc<Mutex<SourceReadState>>,
-            },
+            OverlayFd(Arc<OverlayHandle>),
+            Source(Arc<Mutex<SourceReadState>>),
+            Stale,
         }
-        let target = {
-            let handles = self.handles.lock().unwrap();
+        let gen = self.source.content_generation();
+        let mut target = {
+            let handles = self.handles.read().unwrap();
             match handles.get(&fh) {
                 None => return Err(ENOENT),
                 Some(OpenBackend::Empty) => ReadTarget::Empty,
-                Some(OpenBackend::OverlayFd(fd)) => ReadTarget::OverlayFd(*fd),
-                Some(OpenBackend::Source { path, state, .. }) => ReadTarget::Source {
-                    path: path.clone(),
-                    state: Arc::clone(state),
-                },
+                Some(OpenBackend::OverlayFd(handle)) => ReadTarget::OverlayFd(Arc::clone(handle)),
+                Some(OpenBackend::Source {
+                    state,
+                    opened_generation,
+                    detached,
+                    ..
+                }) => {
+                    if !*detached && *opened_generation < gen {
+                        ReadTarget::Stale
+                    } else {
+                        ReadTarget::Source(Arc::clone(state))
+                    }
+                }
             }
         };
+        if matches!(target, ReadTarget::Stale) {
+            self.refresh_source_handle_if_stale(fh)?;
+            let handles = self.handles.read().unwrap();
+            target = match handles.get(&fh) {
+                None => return Err(ENOENT),
+                Some(OpenBackend::Empty) => ReadTarget::Empty,
+                Some(OpenBackend::OverlayFd(handle)) => ReadTarget::OverlayFd(Arc::clone(handle)),
+                Some(OpenBackend::Source { state, .. }) => ReadTarget::Source(Arc::clone(state)),
+            };
+        }
         match target {
-            ReadTarget::Empty => Ok(Vec::new()),
-            ReadTarget::OverlayFd(fd) => {
+            ReadTarget::Empty => Ok(serve(&[])),
+            ReadTarget::OverlayFd(handle) => {
                 let mut buf = vec![0u8; size as usize];
                 let n = unsafe {
-                    libc::pread(fd, buf.as_mut_ptr() as *mut _, size as usize, offset.max(0))
+                    libc::pread(
+                        handle.as_raw_fd(),
+                        buf.as_mut_ptr() as *mut _,
+                        size as usize,
+                        offset.max(0),
+                    )
                 };
                 if n < 0 {
                     Err(EIO)
                 } else {
-                    buf.truncate(n as usize);
-                    Ok(buf)
+                    Ok(serve(&buf[..n as usize]))
                 }
             }
-            ReadTarget::Source { path, state } => {
+            ReadTarget::Source(state) => {
                 let mut g = state.lock().unwrap();
                 let SourceReadState {
                     reader,
@@ -1572,35 +2043,46 @@ impl RatarmountFs {
                     advice_extent,
                 } = &mut *g;
                 let off = offset.max(0) as u64;
-                match readahead_fill(
+                let mut served_len = 0u64;
+                match readahead_fill_with(
                     reader.as_mut(),
                     readahead,
                     self.readahead_bytes,
                     off,
                     size as usize,
+                    |slice| {
+                        served_len = slice.len() as u64;
+                        serve(slice)
+                    },
                 ) {
-                    Ok(buf) => {
+                    Ok(out) => {
                         if let Some(extent) = advice_extent {
-                            extent.consumed(off, buf.len() as u64);
+                            extent.consumed(off, served_len);
                         }
-                        Ok(buf)
+                        Ok(out)
                     }
                     Err(e) => {
                         debug!(
-                            "read error path={path} offset={offset} size={size} kind={:?}: {e}",
+                            "read error fh={fh} offset={offset} size={size} kind={:?}: {e}",
                             e.kind()
                         );
                         Err(io_to_errno(&e))
                     }
                 }
             }
+            ReadTarget::Stale => unreachable!(),
         }
+    }
+
+    #[cfg(test)]
+    fn read_handle(&self, fh: u64, offset: i64, size: u32) -> Result<Vec<u8>, i32> {
+        self.read_handle_with(fh, offset, size, |s| s.to_vec())
     }
 
     /// Drop a parent directory listing so create/unlink/mkdir/rmdir are visible
     /// to readdir before the 30s TTL expires.
     fn invalidate_dir_cache(&self, parent: &str) {
-        self.dir_cache.lock().unwrap().remove(parent);
+        self.dir_cache.write().unwrap().remove(parent);
     }
 
     /// Overlay path for `parent`/`name`, or the errno to reply.
@@ -1613,6 +2095,29 @@ impl RatarmountFs {
         Ok(join_path(&parent_path, name))
     }
 
+    fn create_masked_entry_invals(
+        &self,
+        parent: u64,
+        name: &OsStr,
+        mode: u32,
+        umask: u32,
+        invals: &mut Vec<KernelInval>,
+    ) -> Result<(Duration, Duration, FileAttr, u64), i32> {
+        self.create_entry_invals(parent, name, mode & !umask, invals)
+    }
+
+    fn mkdir_masked_entry_invals(
+        &self,
+        parent: u64,
+        name: &OsStr,
+        mode: u32,
+        umask: u32,
+        invals: &mut Vec<KernelInval>,
+    ) -> Result<(Duration, Duration, FileAttr), i32> {
+        self.mkdir_entry_invals(parent, name, mode & !umask, invals)
+    }
+
+    #[cfg(test)]
     fn create_masked_entry(
         &self,
         parent: u64,
@@ -1620,9 +2125,14 @@ impl RatarmountFs {
         mode: u32,
         umask: u32,
     ) -> Result<(Duration, FileAttr, u64), i32> {
-        self.create_entry(parent, name, mode & !umask)
+        let mut invals = Vec::new();
+        let (attr_ttl, _entry_ttl, attr, fh) =
+            self.create_masked_entry_invals(parent, name, mode, umask, &mut invals)?;
+        self.flush_kernel_invals(invals);
+        Ok((attr_ttl, attr, fh))
     }
 
+    #[cfg(test)]
     fn mkdir_masked_entry(
         &self,
         parent: u64,
@@ -1630,16 +2140,21 @@ impl RatarmountFs {
         mode: u32,
         umask: u32,
     ) -> Result<(Duration, FileAttr), i32> {
-        self.mkdir_entry(parent, name, mode & !umask)
+        let mut invals = Vec::new();
+        let (attr_ttl, _entry_ttl, attr) =
+            self.mkdir_masked_entry_invals(parent, name, mode, umask, &mut invals)?;
+        self.flush_kernel_invals(invals);
+        Ok((attr_ttl, attr))
     }
 
-    /// Body of `create`, replying-free so it can be unit-tested.
-    fn create_entry(
+    /// Body of `create` / `mknod`, collecting per-request invalidations in `invals`.
+    fn create_entry_invals(
         &self,
         parent: u64,
         name: &OsStr,
         mode: u32,
-    ) -> Result<(Duration, FileAttr, u64), i32> {
+        invals: &mut Vec<KernelInval>,
+    ) -> Result<(Duration, Duration, FileAttr, u64), i32> {
         let path = self.overlay_child_path(parent, name)?;
         let parent_path = self.path_for_ino(parent).ok_or(ENOENT)?;
         let name = utf8_name(name)?;
@@ -1659,26 +2174,43 @@ impl RatarmountFs {
         });
         // Drop a previously cached archive member before the new
         // overlay FileInfo replaces it, or the kernel keeps 60s attrs.
-        self.note_dir_changed(parent, name);
-        let ino = self.ino_for_path_with_fi(&path, Some(fi.clone()));
+        self.note_dir_changed(parent, name, invals);
+        let ino = self.ino_for_path_with_fi_and_lookup(&path, Some(fi.clone()), true);
         self.invalidate_dir_cache(&parent_path);
         let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
+        let handle = OverlayHandle::from_write_fd(ov, fd, &path);
         self.handles
-            .lock()
+            .write()
             .unwrap()
-            .insert(fh, OpenBackend::OverlayFd(fd));
-        let ttl = self.reply_entry_ttl(parent, name, ino, &fi);
-        self.bump_nlookup(ino);
-        Ok((ttl, self.mapped_file_attr(ino, &fi), fh))
+            .insert(fh, OpenBackend::OverlayFd(handle));
+        let attr_ttl = self.attr_ttl_for_fi(&fi);
+        self.note_attr_advertised(ino, attr_ttl);
+        let entry_ttl = self.entry_ttl_for_fi(&fi);
+        Ok((attr_ttl, entry_ttl, self.mapped_file_attr(ino, &fi), fh))
     }
 
-    /// Body of `mkdir`, replying-free so it can be unit-tested.
-    fn mkdir_entry(
+    #[cfg(test)]
+    fn create_entry(
         &self,
         parent: u64,
         name: &OsStr,
         mode: u32,
-    ) -> Result<(Duration, FileAttr), i32> {
+    ) -> Result<(Duration, FileAttr, u64), i32> {
+        let mut invals = Vec::new();
+        let (attr_ttl, _entry_ttl, attr, fh) =
+            self.create_entry_invals(parent, name, mode, &mut invals)?;
+        self.flush_kernel_invals(invals);
+        Ok((attr_ttl, attr, fh))
+    }
+
+    /// Body of `mkdir`, collecting per-request invalidations in `invals`.
+    fn mkdir_entry_invals(
+        &self,
+        parent: u64,
+        name: &OsStr,
+        mode: u32,
+        invals: &mut Vec<KernelInval>,
+    ) -> Result<(Duration, Duration, FileAttr), i32> {
         let path = self.overlay_child_path(parent, name)?;
         let parent_path = self.path_for_ino(parent).ok_or(ENOENT)?;
         let name = utf8_name(name)?;
@@ -1696,16 +2228,35 @@ impl RatarmountFs {
             gid: unsafe { libc::getegid() },
             userdata: vec![],
         });
-        self.note_dir_changed(parent, name);
-        let ino = self.ino_for_path_with_fi(&path, Some(fi.clone()));
+        self.note_dir_changed(parent, name, invals);
+        let ino = self.ino_for_path_with_fi_and_lookup(&path, Some(fi.clone()), true);
         self.invalidate_dir_cache(&parent_path);
-        let ttl = self.reply_entry_ttl(parent, name, ino, &fi);
-        self.bump_nlookup(ino);
-        Ok((ttl, self.mapped_file_attr(ino, &fi)))
+        let (attr_ttl, entry_ttl) = self.reply_entry_ttls(parent, name, ino, &fi);
+        Ok((attr_ttl, entry_ttl, self.mapped_file_attr(ino, &fi)))
     }
 
-    /// Body of `unlink` / `rmdir`, replying-free so it can be unit-tested.
-    fn remove_entry(&self, parent: u64, name: &OsStr, dir: bool) -> Result<(), i32> {
+    #[cfg(test)]
+    fn mkdir_entry(
+        &self,
+        parent: u64,
+        name: &OsStr,
+        mode: u32,
+    ) -> Result<(Duration, FileAttr), i32> {
+        let mut invals = Vec::new();
+        let (attr_ttl, _entry_ttl, attr) =
+            self.mkdir_entry_invals(parent, name, mode, &mut invals)?;
+        self.flush_kernel_invals(invals);
+        Ok((attr_ttl, attr))
+    }
+
+    /// Body of `unlink` / `rmdir`, collecting per-request invalidations in `invals`.
+    fn remove_entry_invals(
+        &self,
+        parent: u64,
+        name: &OsStr,
+        dir: bool,
+        invals: &mut Vec<KernelInval>,
+    ) -> Result<(), i32> {
         let valid_name = name.to_str().ok_or(ENOENT)?;
         let path = self.overlay_child_path(parent, name)?;
         let parent_path = self.path_for_ino(parent).ok_or(ENOENT)?;
@@ -1719,7 +2270,7 @@ impl RatarmountFs {
                 overlay_errno(&e)
             })?;
             self.invalidate_dir_cache(&parent_path);
-            self.note_dir_changed(parent, name);
+            self.note_dir_changed(parent, name, invals);
             return Ok(());
         }
         // Snapshot before unlink: afterwards the name is a tombstone.
@@ -1734,25 +2285,31 @@ impl RatarmountFs {
         self.invalidate_dir_cache(&parent_path);
         // While path_to_ino still maps the name, so a 60s member still gets
         // its Entry + Inode from attr_advertised.
-        self.note_dir_changed(parent, name);
+        self.note_dir_changed(parent, name, invals);
         self.detach_unlinked(&path, ino, parked, snap, xattrs);
         self.mark_source_handles_detached(&path);
         Ok(())
     }
 
+    #[cfg(test)]
+    fn remove_entry(&self, parent: u64, name: &OsStr, dir: bool) -> Result<(), i32> {
+        let mut invals = Vec::new();
+        self.remove_entry_invals(parent, name, dir, &mut invals)?;
+        self.flush_kernel_invals(invals);
+        Ok(())
+    }
+
     /// Overlay rename for `Filesystem::rename` (#86). Returns an errno.
     ///
-    /// With a negotiated FUSE ABI below 7.23 (fuser 0.15 without `abi-7-23`)
-    /// the kernel only sends plain `FUSE_RENAME` (flags 0) and fails
-    /// `renameat2` flags with EINVAL itself. Any nonzero `flags` that still
-    /// arrives is refused here.
-    fn rename_paths(
+    /// Any nonzero `flags` that arrives is refused here.
+    fn rename_paths_invals(
         &self,
         parent: u64,
         name: &str,
         newparent: u64,
         newname: &str,
         flags: u32,
+        invals: &mut Vec<KernelInval>,
     ) -> Result<(), i32> {
         let Some(ov) = &self.overlay else {
             return Err(EROFS);
@@ -1794,35 +2351,23 @@ impl RatarmountFs {
         // Kernel cache: queue the old name, both children and both parents
         // before the rebind, while path_to_ino still maps `from` to the
         // source and `to` to a replaced target (afterwards neither does).
-        // The handler flushes once, after the reply.
+        // The handler flushes its per-request batch strictly after replying.
         //
-        // No INVAL_ENTRY for the destination name, cached or not. After the
+        // No INVAL_ENTRY for the destination name, cached or not: after the
         // reply the kernel has d_moved the source dentry there (unhashing a
         // replaced target itself), so an INVAL_ENTRY on that name would only
-        // unhash the moved dentry: a held fd then reads "... (deleted)". The
-        // moved inode is at `to` now with TTL 0 attrs, and `Inode(child)`
-        // from the old name drops its 60s attr; a replaced target's inode is
-        // still dropped below. Later changes to the destination name are
-        // kernel ops on that dentry, which the VFS updates itself.
-        //
-        // Residual: the moved dentry keeps the rest of its 60s entry timeout
-        // and neither name stays in `entry_advertised`, so a change made
-        // outside the mount (host delete/replace of the overlay copy) is not
-        // seen under the destination name for up to 60s. A future option is
-        // FUSE_NOTIFY_INVAL_ENTRY with FUSE_EXPIRE_ONLY (ABI 7.38), which
-        // expires the dentry without unhashing it, so held fds keep their
-        // path; fuser 0.15 does not expose it.
-        self.note_entry_changed(parent, name);
+        // unhash the moved dentry and make a held fd read "... (deleted)".
+        self.note_entry_changed(parent, name, invals);
         self.entry_advertised
             .lock()
             .unwrap()
             .remove(&(newparent, newname.to_string()));
         if let Some(replaced) = self.existing_ino(&to) {
-            self.drop_stable_attr(replaced);
+            self.drop_stable_attr(replaced, invals);
         }
-        self.drop_stable_attr(parent);
+        self.drop_stable_attr(parent, invals);
         if newparent != parent {
-            self.drop_stable_attr(newparent);
+            self.drop_stable_attr(newparent, invals);
         }
         self.rebind_after_rename(&from, &to, parked, snap, xattrs);
         // Handles only, after both inode maps are released.
@@ -1833,8 +2378,23 @@ impl RatarmountFs {
         Ok(())
     }
 
-    /// FUSE `rename` body: run [`Self::rename_paths`], hand the result to
-    /// `reply`, then (on success) flush the queued invalidations.
+    #[cfg(test)]
+    fn rename_paths(
+        &self,
+        parent: u64,
+        name: &str,
+        newparent: u64,
+        newname: &str,
+        flags: u32,
+    ) -> Result<(), i32> {
+        let mut invals = Vec::new();
+        self.rename_paths_invals(parent, name, newparent, newname, flags, &mut invals)?;
+        self.flush_kernel_invals(invals);
+        Ok(())
+    }
+
+    /// FUSE `rename` body: run [`Self::rename_paths_invals`], hand the result to
+    /// `reply`, then (on success) flush the per-request invalidations.
     #[cfg(test)]
     fn rename_reply(
         &self,
@@ -1845,17 +2405,18 @@ impl RatarmountFs {
         flags: u32,
         reply: impl FnOnce(Result<(), i32>),
     ) {
+        let mut invals = Vec::new();
         let result = (|| {
             let name = utf8_name(name)?;
             let newname = utf8_name(newname)?;
-            self.rename_paths(parent, name, newparent, newname, flags)
+            self.rename_paths_invals(parent, name, newparent, newname, flags, &mut invals)
         })();
         let ok = result.is_ok();
         reply(result);
         if ok {
             // Never notify inline: the kernel holds both directories'
             // i_rwsem across FUSE_RENAME.
-            self.flush_kernel_invals();
+            self.flush_kernel_invals(invals);
         }
     }
 
@@ -1881,8 +2442,8 @@ impl RatarmountFs {
         let mut drops = self.park_drop_counter();
         let doomed = {
             // Lock order matches ino_for_path_with_fi: path_to_ino, then inodes.
-            let mut p2i = self.path_to_ino.lock().unwrap();
-            let mut inodes = self.inodes.lock().unwrap();
+            let mut p2i = self.path_to_ino.write().unwrap();
+            let mut inodes = self.inodes.write().unwrap();
             let src = p2i.get(from).copied();
             let mut doomed = None;
             if let Some(old_dest) = p2i.get(to).copied() {
@@ -1936,8 +2497,8 @@ impl RatarmountFs {
     ) {
         let mut drops = self.park_drop_counter();
         let doomed = {
-            let mut p2i = self.path_to_ino.lock().unwrap();
-            let mut inodes = self.inodes.lock().unwrap();
+            let mut p2i = self.path_to_ino.write().unwrap();
+            let mut inodes = self.inodes.write().unwrap();
             if let Some(ino) = ino {
                 p2i.remove(path);
                 let pre_path = inodes
@@ -1968,7 +2529,7 @@ impl RatarmountFs {
     /// Archive readers opened on `path` before this rename or unlink keep
     /// those bytes across a later live commit.
     fn mark_source_handles_detached(&self, path: &str) {
-        let mut handles = self.handles.lock().unwrap();
+        let mut handles = self.handles.write().unwrap();
         for backend in handles.values_mut() {
             if let OpenBackend::Source {
                 path: stored,
@@ -2006,51 +2567,151 @@ impl RatarmountFs {
         }
     }
 
-    fn bump_nlookup(&self, ino: u64) {
-        if let Some(ent) = self.inodes.lock().unwrap().get_mut(&ino) {
-            ent.nlookup = ent.nlookup.saturating_add(1);
+    /// Subtract `n` kernel references and reclaim the inode at 0 (both detached
+    /// and still-linked non-root inodes) so inode/path/cache tables stay bounded.
+    /// Parked fds are closed after releasing all locks. Root is never removed.
+    fn forget_nlookup(&self, ino: u64, n: u64) {
+        self.forget_pairs(std::iter::once((ino, n)));
+    }
+
+    /// Batch-forget helper taking `(ino, nlookup)` pairs under a single write-lock
+    /// pair (`path_to_ino` then `inodes`). `fuser` 0.18.0 keeps `ForgetOne` private,
+    /// so `Filesystem::batch_forget` currently dispatches through `forget`.
+    #[cfg(test)]
+    fn forget_batch_pairs(&self, nodes: &[(u64, u64)]) {
+        self.forget_pairs(nodes.iter().copied());
+    }
+
+    fn forget_pairs(&self, pairs: impl Iterator<Item = (u64, u64)>) {
+        let mut removed_entries: Vec<(u64, InodeEntry)> = Vec::new();
+        let mut removed_dentries: Vec<(u64, String)> = Vec::new();
+        {
+            // Canonical lock order: path_to_ino before inodes, then leaf locks
+            // (no_open_readers / attr_advertised / entry_advertised). Keeping
+            // advertised-set cleanup inside `p2i`+`inodes` prevents a concurrent
+            // deterministic `lookup` on the same path/ino from inserting fresh
+            // advertised entries only to have `forget_pairs` delete them.
+            let mut p2i = self.path_to_ino.write().unwrap();
+            let mut inodes = self.inodes.write().unwrap();
+            for (ino, n) in pairs {
+                if n == 0 {
+                    continue;
+                }
+                let left = {
+                    let Some(ent) = inodes.get_mut(&ino) else {
+                        continue;
+                    };
+                    if n > ent.nlookup {
+                        warn!(
+                            "forget ino={ino} nlookup={n} exceeds stored {}",
+                            ent.nlookup
+                        );
+                    }
+                    ent.nlookup = ent.nlookup.saturating_sub(n);
+                    ent.nlookup
+                };
+                if ino != FUSE_ROOT_ID && left == 0 {
+                    if let Some(ent) = inodes.remove(&ino) {
+                        removed_entries.push((ino, ent));
+                    }
+                }
+            }
+            // Resolve `(parent_ino, name)` before removing any parent paths from `p2i`.
+            for (ino, ent) in &removed_entries {
+                if ent.detached.is_none() && p2i.get(&ent.path) == Some(ino) {
+                    if let Some((parent_path, name)) = split_parent_name(&ent.path) {
+                        if let Some(&parent_ino) = p2i.get(parent_path) {
+                            removed_dentries.push((parent_ino, name.to_string()));
+                        }
+                    }
+                }
+            }
+            for (ino, ent) in &removed_entries {
+                if ent.detached.is_none() && p2i.get(&ent.path) == Some(ino) {
+                    p2i.remove(&ent.path);
+                }
+            }
+            if !removed_entries.is_empty() {
+                {
+                    let mut cache = self.no_open_readers.lock().unwrap();
+                    if !cache.is_empty() {
+                        cache.retain(|(k, _)| !removed_entries.iter().any(|(ino, _)| ino == k));
+                    }
+                }
+                if self.overlay.is_some() {
+                    {
+                        let mut attrs = self.attr_advertised.lock().unwrap();
+                        for (ino, _) in &removed_entries {
+                            attrs.remove(ino);
+                        }
+                    }
+                    if !removed_dentries.is_empty() {
+                        let mut entries = self.entry_advertised.lock().unwrap();
+                        for key in removed_dentries {
+                            entries.remove(&key);
+                        }
+                    }
+                }
+            }
+        }
+        // Parked fds close here, outside all inode/path locks.
+        drop(removed_entries);
+    }
+
+    /// Cache TTL for read-only mounts: immutable archives use [`IMMUTABLE_RO_TTL`]
+    /// (24h) so long runs never suffer mid-run TTL expirations; mutable sources
+    /// (e.g. `FolderMountSource`) keep [`TTL`] (60s).
+    fn ro_ttl(&self) -> Duration {
+        if self.source.is_immutable() {
+            IMMUTABLE_RO_TTL
+        } else {
+            TTL
         }
     }
 
-    /// Subtract `n` kernel references. A detached inode is removed only at 0,
-    /// and its parked fd is closed after `inodes` is released. A still-linked
-    /// inode stays so the next lookup reuses the nodeid. Root is never removed.
-    fn forget_nlookup(&self, ino: u64, n: u64) {
-        let removed = {
-            let mut inodes = self.inodes.lock().unwrap();
-            let (left, is_detached) = {
-                let Some(ent) = inodes.get_mut(&ino) else {
-                    return;
-                };
-                if n > ent.nlookup {
-                    warn!(
-                        "forget ino={ino} nlookup={n} exceeds stored {}",
-                        ent.nlookup
-                    );
-                }
-                ent.nlookup = ent.nlookup.saturating_sub(n);
-                (ent.nlookup, ent.detached.is_some())
-            };
-            if ino != FUSE_ROOT_ID && left == 0 && is_detached {
-                inodes.remove(&ino)
-            } else {
-                None
-            }
-        };
-        // Parked fd closes here, outside `inodes`.
-        drop(removed);
-    }
-
-    /// Kernel attr/entry TTL for this `FileInfo`.
+    /// Kernel attr TTL for this `FileInfo`.
     ///
-    /// Unshadowed archive members use [`TTL`] (same as a read-only mount).
-    /// Overlay-backed files and empty-userdata create placeholders stay at
-    /// [`OVERLAY_ATTR_TTL`] so create(size 0) → write → stat cannot pin size 0.
+    /// Control virtual files always use TTL 0. Immutable read-only mounts use
+    /// [`IMMUTABLE_RO_TTL`]. Unshadowed archive members under a write overlay
+    /// use [`TTL`]. Overlay-backed files and empty-userdata create placeholders
+    /// stay at [`OVERLAY_ATTR_TTL`] so create(size 0) → write → stat cannot pin size 0.
     fn attr_ttl_for_fi(&self, fi: &FileInfo) -> Duration {
-        if self.overlay.is_some() && !file_info_attr_stable(fi) {
+        if is_control_fi(fi) {
+            Duration::ZERO
+        } else if self.overlay.is_none() {
+            self.ro_ttl()
+        } else if !file_info_attr_stable(fi) {
             OVERLAY_ATTR_TTL
         } else {
             TTL
+        }
+    }
+
+    /// Kernel dentry (entry) TTL for this `FileInfo`, decoupled from `attr_ttl`.
+    ///
+    /// Control virtual files always use TTL 0. Immutable read-only mounts use
+    /// [`IMMUTABLE_RO_TTL`]. Unshadowed archive members under a write overlay
+    /// use [`TTL`]. Overlay-backed entries get [`OVERLAY_ENTRY_TTL`] so deep
+    /// overlay path walks avoid per-component `LOOKUP` storms while `GETATTR`
+    /// still revalidates.
+    fn entry_ttl_for_fi(&self, fi: &FileInfo) -> Duration {
+        if is_control_fi(fi) {
+            Duration::ZERO
+        } else if self.overlay.is_none() {
+            self.ro_ttl()
+        } else if !file_info_attr_stable(fi) {
+            OVERLAY_ENTRY_TTL
+        } else {
+            TTL
+        }
+    }
+
+    /// Kernel TTL for negative dentry replies (`INodeNo(0)`).
+    fn negative_entry_ttl(&self) -> Duration {
+        if self.overlay.is_some() {
+            OVERLAY_ENTRY_TTL
+        } else {
+            self.ro_ttl()
         }
     }
 
@@ -2064,11 +2725,12 @@ impl RatarmountFs {
     }
 
     fn existing_ino(&self, path: &str) -> Option<u64> {
-        self.path_to_ino.lock().unwrap().get(path).copied()
+        self.path_to_ino.read().unwrap().get(path).copied()
     }
 
-    /// Lookup used by FUSE `lookup`. A stable cached `FileInfo` skips
+    /// Lookup used by tests and helpers. A stable cached `FileInfo` skips
     /// `MountSource::lookup` (overlay SQL, host stat, archive index).
+    #[cfg(test)]
     fn lookup_file_info(&self, path: &str) -> Option<FileInfo> {
         self.sweep_if_generation_advanced();
         if let Some(ino) = self.existing_ino(path) {
@@ -2081,26 +2743,11 @@ impl RatarmountFs {
         Some(fi)
     }
 
-    /// Drop a fat archive-member cache, and the kernel's attr for `ino` if a
-    /// reply advertised one. Returns whether an `Inode` invalidation was
-    /// queued.
-    ///
-    /// The kernel decision reads `attr_advertised`, not `file_info`: a sweep
-    /// or rebind may have cleared the userspace cache while the kernel still
-    /// holds the 60s attr. Without a notifier (unit tests, before mount) the
-    /// record is kept, since nothing would be sent.
-    ///
-    /// Residual, not handled here: after a live commit the generation sweep
-    /// sends nothing to the kernel (lookup/getattr/readdir/read never flush),
-    /// so a member the commit replaced can show stale attrs for up to 60s
-    /// (until this drop, a later attr reply, or the TTL) and stale
-    /// `FOPEN_KEEP_CACHE` pages until an `Inode` invalidation.
-    /// `attr_advertised` is also never trimmed on FORGET (inode numbers are
-    /// not reused, and the inode map does not shrink either); trimming it
-    /// would need per-inode lookup counts.
-    fn drop_stable_attr(&self, ino: u64) -> bool {
+    /// Drop a fat archive-member cache, and queue the kernel's `Inode`
+    /// invalidation into `invals` if a reply advertised one.
+    fn drop_stable_attr(&self, ino: u64, invals: &mut Vec<KernelInval>) -> bool {
         {
-            let mut inodes = self.inodes.lock().unwrap();
+            let mut inodes = self.inodes.write().unwrap();
             if let Some(ent) = inodes.get_mut(&ino) {
                 if ent.file_info.as_ref().is_some_and(file_info_attr_stable) {
                     ent.file_info = None;
@@ -2113,7 +2760,7 @@ impl RatarmountFs {
         }
         let advertised = self.attr_advertised.lock().unwrap().remove(&ino);
         if advertised {
-            self.queue_kernel_inode(ino);
+            self.queue_kernel_inode(invals, ino);
         }
         advertised
     }
@@ -2139,18 +2786,19 @@ impl RatarmountFs {
     /// `attr_advertised`.
     fn getattr_reply(&self, ino: u64) -> Result<(Duration, FileAttr), i32> {
         enum View {
-            Fd(libc::c_int),
+            Fd(Arc<ParkedFd>),
             Meta(FileInfo),
             Missing,
             Live,
         }
-        // Copy the raw fd under `inodes` and stat after the release.
+        // Clone `Arc<ParkedFd>` under `inodes` so a concurrent `FORGET` cannot
+        // close or reuse the descriptor while `fstat` runs.
         let view = {
-            let inodes = self.inodes.lock().unwrap();
+            let inodes = self.inodes.read().unwrap();
             match inodes.get(&ino).and_then(|e| e.detached.as_ref()) {
                 Some(det) => {
                     if let Some(fd) = &det.fd {
-                        View::Fd(fd.as_raw_fd())
+                        View::Fd(Arc::clone(fd))
                     } else if let Some(fi) = det.last_fi.clone() {
                         View::Meta(fi)
                     } else {
@@ -2161,12 +2809,9 @@ impl RatarmountFs {
             }
         };
         match view {
-            View::Fd(fd) => {
+            View::Fd(parked) => {
                 let mut st = unsafe { std::mem::zeroed::<libc::stat>() };
-                // Session::run is one thread, so FORGET cannot close `fd`
-                // between the copy and this fstat. Do not dup: the read path
-                // sends a GETATTR per read.
-                if unsafe { libc::fstat(fd, &mut st) } != 0 {
+                if unsafe { libc::fstat(parked.as_raw_fd(), &mut st) } != 0 {
                     return Err(EIO);
                 }
                 Ok((
@@ -2193,50 +2838,43 @@ impl RatarmountFs {
         }
     }
 
-    fn queue_kernel(&self, item: KernelInval) {
+    fn queue_kernel(&self, invals: &mut Vec<KernelInval>, item: KernelInval) {
         if !self.kernel_notify.is_active() {
             return;
         }
-        self.pending_inval.lock().unwrap().push(item);
+        invals.push(item);
     }
 
-    fn queue_kernel_inode(&self, ino: u64) {
-        self.queue_kernel(KernelInval::Inode(ino));
+    fn queue_kernel_inode(&self, invals: &mut Vec<KernelInval>, ino: u64) {
+        self.queue_kernel(invals, KernelInval::Inode(ino));
     }
 
-    fn queue_kernel_entry(&self, parent: u64, name: &str) {
-        self.queue_kernel(KernelInval::Entry {
-            parent,
-            name: name.to_string(),
-        });
+    fn queue_kernel_entry(&self, invals: &mut Vec<KernelInval>, parent: u64, name: &str) {
+        self.queue_kernel(
+            invals,
+            KernelInval::Entry {
+                parent,
+                name: name.to_string(),
+            },
+        );
     }
 
-    /// Move invalidations queued by this request onto the notifier thread.
-    /// Call after the FUSE reply. This never calls the kernel.
-    ///
-    /// The notification lands shortly after the reply, not before it returns.
-    /// create/mkdir/setattr replies carry the fresh attr; the kernel updates
-    /// `i_size` on write itself; unlink/rmdir `d_delete` the dentry. The
-    /// notify only drops other cached state (parent directory attrs, a 60s
-    /// attr of a member whose first write or truncate turned it overlay-backed).
-    ///
-    /// `send` errors are ignored: the notifier has already exited.
-    fn flush_kernel_invals(&self) {
-        let batch = std::mem::take(&mut *self.pending_inval.lock().unwrap());
+    /// Move invalidations queued by THIS request onto the notifier thread.
+    /// Must be called strictly AFTER replying to the FUSE request so no worker
+    /// thread ever flushes another thread's pre-reply invalidations (preventing
+    /// `i_rwsem` deadlocks). This never calls the kernel directly.
+    fn flush_kernel_invals(&self, batch: Vec<KernelInval>) {
         self.kernel_notify.send_batch(batch);
     }
 
-    /// Entry TTL for lookup/create/mkdir, and the record of names the kernel
-    /// may cache.
-    ///
-    /// A non-zero TTL inserts `(parent, name)` into `entry_advertised`. A zero
-    /// TTL (overlay-backed file, create placeholder) does not: there is no
-    /// kernel dentry cache to drop later.
+    /// Coupled single TTL (used by `ReplyCreate::created` which carries one TTL
+    /// for both entry and attr). Records `(parent, name)` in `entry_advertised`
+    /// only when non-zero under an overlay.
+    #[cfg(test)]
     fn reply_entry_ttl(&self, parent: u64, name: &str, ino: u64, fi: &FileInfo) -> Duration {
         let ttl = self.attr_ttl_for_fi(fi);
-        // The entry reply carries the child's attr with the same TTL.
         self.note_attr_advertised(ino, ttl);
-        if !ttl.is_zero() {
+        if self.overlay.is_some() && !ttl.is_zero() {
             self.entry_advertised
                 .lock()
                 .unwrap()
@@ -2245,53 +2883,120 @@ impl RatarmountFs {
         ttl
     }
 
-    /// FUSE `lookup` body. `None` is ENOENT (no negative dentry). A non-zero
-    /// entry TTL is recorded by [`Self::reply_entry_ttl`].
-    fn lookup_entry(&self, parent: u64, name: &OsStr) -> Option<(u64, FileAttr, Duration)> {
-        let parent_path = self.path_for_ino(parent)?;
-        let name = name.to_str()?;
+    /// Decoupled `(attr_ttl, entry_ttl)` for `ReplyEntry::entry_with_ttls`.
+    /// Records `ino` in `attr_advertised` and `(parent, name)` in `entry_advertised`
+    /// only for stable archive members (`!attr_ttl.is_zero()`) under a write overlay.
+    ///
+    /// Overlay-backed entries (`attr_ttl == 0`, `entry_ttl == OVERLAY_ENTRY_TTL`)
+    /// are intentionally NOT recorded in `entry_advertised`: their namespace
+    /// mutations (unlink/rmdir/rename) run synchronously through FUSE where the
+    /// kernel VFS already updates/unhashes the dentry under `dir->i_rwsem`.
+    /// Emitting async `FUSE_NOTIFY_INVAL_ENTRY` on overlay unlink churn is both
+    /// redundant and risks an AB-BA kernel deadlock on `SIGKILL` (notifier stuck
+    /// uninterruptibly in `fuse_reverse_inval_entry -> inode_lock(dir)` holding
+    /// `/dev/fuse` open while a VFS caller holds `dir->i_rwsem` waiting on `/dev/fuse`).
+    fn reply_entry_ttls(
+        &self,
+        parent: u64,
+        name: &str,
+        ino: u64,
+        fi: &FileInfo,
+    ) -> (Duration, Duration) {
+        let attr_ttl = self.attr_ttl_for_fi(fi);
+        let entry_ttl = self.entry_ttl_for_fi(fi);
+        self.note_attr_advertised(ino, attr_ttl);
+        if self.overlay.is_some() && !attr_ttl.is_zero() {
+            self.entry_advertised
+                .lock()
+                .unwrap()
+                .insert((parent, name.to_string()));
+        }
+        (attr_ttl, entry_ttl)
+    }
+
+    /// Fused FUSE `lookup` body: distinguishes cacheable negative dentries
+    /// (`Negative(ttl)`) from non-cacheable invalid-UTF-8 / unknown-parent misses.
+    fn lookup_entry_outcome(&self, parent: u64, name: &OsStr) -> LookupOutcome {
+        let Some(parent_path) = self.path_for_ino(parent) else {
+            return LookupOutcome::Enoent;
+        };
+        let Some(name) = name.to_str() else {
+            return LookupOutcome::Enoent;
+        };
         let path = join_path(&parent_path, name);
-        let fi = self.lookup_file_info(&path)?;
-        let ino = self.ino_for_path_with_fi(&path, Some(fi.clone()));
-        let ttl = self.reply_entry_ttl(parent, name, ino, &fi);
-        self.bump_nlookup(ino);
-        Some((ino, self.mapped_file_attr(ino, &fi), ttl))
+        self.sweep_if_generation_advanced();
+        // Fast path: cache hit on a stable FileInfo fuses lookup + nlookup bump.
+        {
+            let p2i = self.path_to_ino.read().unwrap();
+            if let Some(&ino) = p2i.get(&path) {
+                let mut inodes = self.inodes.write().unwrap();
+                if let Some(ent) = inodes.get_mut(&ino) {
+                    if let Some(fi) = ent.file_info.as_ref() {
+                        if self.overlay.is_none() || file_info_attr_stable(fi) {
+                            let fi = fi.clone();
+                            ent.nlookup = ent.nlookup.saturating_add(1);
+                            drop(inodes);
+                            drop(p2i);
+                            let (attr_ttl, entry_ttl) =
+                                self.reply_entry_ttls(parent, name, ino, &fi);
+                            return LookupOutcome::Found {
+                                ino,
+                                attr: self.mapped_file_attr(ino, &fi),
+                                attr_ttl,
+                                entry_ttl,
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        let Some(fi) = self.source.lookup(&path, 0) else {
+            return LookupOutcome::Negative(self.negative_entry_ttl());
+        };
+        let ino = self.ino_for_path_with_fi_and_lookup(&path, Some(fi.clone()), true);
+        let (attr_ttl, entry_ttl) = self.reply_entry_ttls(parent, name, ino, &fi);
+        LookupOutcome::Found {
+            ino,
+            attr: self.mapped_file_attr(ino, &fi),
+            attr_ttl,
+            entry_ttl,
+        }
+    }
+
+    /// Test-visible FUSE `lookup` helper. `None` on any miss (negative or ENOENT).
+    #[cfg(test)]
+    fn lookup_entry(&self, parent: u64, name: &OsStr) -> Option<(u64, FileAttr, Duration)> {
+        match self.lookup_entry_outcome(parent, name) {
+            LookupOutcome::Found {
+                ino,
+                attr,
+                attr_ttl,
+                ..
+            } => Some((ino, attr, attr_ttl)),
+            LookupOutcome::Negative(_) | LookupOutcome::Enoent => None,
+        }
     }
 
     /// Invalidate one directory entry the kernel may have cached, then drop
     /// the child's stable attr.
-    ///
-    /// When `(parent, name)` is in `entry_advertised`, remove it and queue
-    /// `KernelInval::Entry`. `drop_stable_attr` on the child inode, if that
-    /// inode exists, is unconditional and outside that branch. It is the only
-    /// child-inode invalidation: it queues `Inode` iff the child is in
-    /// `attr_advertised` (a reply gave it a non-zero attr TTL), including when
-    /// a sweep or rebind already cleared its userspace cache. Do not also call
-    /// `queue_kernel_inode` for the child.
-    ///
-    /// Rename ([`Self::rename_paths`]) calls this for the old name only; the
-    /// destination name is forgotten without an INVAL_ENTRY (it would unhash
-    /// the dentry the kernel just moved there). Both children and both
-    /// parents are dropped before the path map is rebound; the single
-    /// `flush_kernel_invals` after the reply sends the batch.
-    fn note_entry_changed(&self, parent: u64, name: &str) {
+    fn note_entry_changed(&self, parent: u64, name: &str, invals: &mut Vec<KernelInval>) {
         let key = (parent, name.to_string());
         let advertised = self.entry_advertised.lock().unwrap().remove(&key);
         if advertised {
-            self.queue_kernel_entry(parent, name);
+            self.queue_kernel_entry(invals, parent, name);
         }
         if let Some(parent_path) = self.path_for_ino(parent) {
             let child = join_path(&parent_path, name);
             if let Some(ino) = self.existing_ino(&child) {
-                self.drop_stable_attr(ino);
+                self.drop_stable_attr(ino, invals);
             }
         }
     }
 
     /// Parent directory attrs and one child name changed (create/unlink/mkdir/rmdir).
-    fn note_dir_changed(&self, parent: u64, name: &str) {
-        self.drop_stable_attr(parent);
-        self.note_entry_changed(parent, name);
+    fn note_dir_changed(&self, parent: u64, name: &str, invals: &mut Vec<KernelInval>) {
+        self.drop_stable_attr(parent, invals);
+        self.note_entry_changed(parent, name, invals);
     }
 
     fn file_attr(ino: u64, fi: &FileInfo) -> FileAttr {
@@ -2336,7 +3041,7 @@ impl RatarmountFs {
     fn file_info_for_ino(&self, ino: u64) -> Option<FileInfo> {
         self.sweep_if_generation_advanced();
         {
-            let inodes = self.inodes.lock().unwrap();
+            let inodes = self.inodes.read().unwrap();
             if let Some(det) = inodes.get(&ino).and_then(|e| e.detached.as_ref()) {
                 // Do not store_fi and do not lookup `"\0stale-…"`.
                 return det.last_fi.clone();
@@ -2374,12 +3079,18 @@ impl RatarmountFs {
     ///
     /// Never chooses [`OpenBackend::Empty`] from a cached size 0 when the
     /// overlay has a host file. Overlay getattr/open still re-lookup.
-    fn open_inode(&self, ino: u64, flags: i32) -> Result<(u64, u32), i32> {
+    fn open_inode_invals(
+        &self,
+        ino: u64,
+        flags: i32,
+        invals: &mut Vec<KernelInval>,
+    ) -> Result<(u64, u32), i32> {
         if self.inode_is_detached(ino) {
             return self.open_detached(ino, flags);
         }
         let path = self.path_for_ino(ino).ok_or(ENOENT)?;
         let write = (flags & (libc::O_WRONLY | libc::O_RDWR | libc::O_TRUNC)) != 0;
+        let writable_fd = (flags & (libc::O_WRONLY | libc::O_RDWR)) != 0;
         // Writes always go to the overlay; reads of files that exist in the overlay
         // must also use the overlay FD (not the base archive). Previously RO open
         // used a cached size-0 FileInfo → Empty backend, so write-then-cat returned "".
@@ -2390,19 +3101,20 @@ impl RatarmountFs {
             if shadowed {
                 match ov.open_overlay_fd(&path, flags) {
                     Ok(fd) => {
-                        // COW / create replaces the archive member. Drop the fat
-                        // cache before storing the overlay cookie.
-                        self.drop_stable_attr(ino);
-                        if let Some(fi) = self.source.lookup(&path, 0) {
-                            self.store_fi(ino, fi);
-                        }
+                        // COW / create replaces the archive member; drop any
+                        // cached stable archive FileInfo and queue inode inval.
+                        self.drop_stable_attr(ino, invals);
                         let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
+                        let handle = if writable_fd {
+                            OverlayHandle::from_write_fd(ov, fd, &path)
+                        } else {
+                            OverlayHandle::from_raw_fd(fd, Some(Arc::clone(ov)))
+                        };
                         self.handles
-                            .lock()
+                            .write()
                             .unwrap()
-                            .insert(fh, OpenBackend::OverlayFd(fd));
-                        // Do not KEEP_CACHE: size changes after write.
-                        return Ok((fh, 0));
+                            .insert(fh, OpenBackend::OverlayFd(handle));
+                        return Ok((fh, self.overlay_open_flags(flags)));
                     }
                     Err(e) => {
                         if write {
@@ -2423,9 +3135,17 @@ impl RatarmountFs {
         Ok((fh, self.source_open_flags()))
     }
 
+    #[cfg(test)]
+    fn open_inode(&self, ino: u64, flags: i32) -> Result<(u64, u32), i32> {
+        let mut invals = Vec::new();
+        let res = self.open_inode_invals(ino, flags, &mut invals)?;
+        self.flush_kernel_invals(invals);
+        Ok(res)
+    }
+
     fn inode_is_detached(&self, ino: u64) -> bool {
         self.inodes
-            .lock()
+            .read()
             .unwrap()
             .get(&ino)
             .is_some_and(|e| e.detached.is_some())
@@ -2440,18 +3160,18 @@ impl RatarmountFs {
             return Err(EACCES);
         }
         enum Kind {
-            Fd(libc::c_int),
+            Fd(Arc<ParkedFd>),
             Archive { path: String, fi: FileInfo },
             Meta,
             Missing,
         }
         let kind = {
-            let inodes = self.inodes.lock().unwrap();
+            let inodes = self.inodes.read().unwrap();
             let Some(det) = inodes.get(&ino).and_then(|e| e.detached.as_ref()) else {
                 return Err(ENOENT);
             };
             if let Some(fd) = &det.fd {
-                Kind::Fd(fd.as_raw_fd())
+                Kind::Fd(Arc::clone(fd))
             } else if let Some(fi) = det.last_fi.clone() {
                 if is_detached_archive_file(&fi) {
                     Kind::Archive {
@@ -2466,17 +3186,18 @@ impl RatarmountFs {
             }
         };
         match kind {
-            Kind::Fd(raw) => {
-                let fd = reopen_parked_readonly(raw)?;
+            Kind::Fd(parked) => {
+                let fd = reopen_parked_readonly(parked.as_raw_fd())?;
                 if let Some(ov) = &self.overlay {
                     ov.track_overlay_fd(fd);
                 }
                 let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
+                let handle = OverlayHandle::from_raw_fd(fd, self.overlay.clone());
                 self.handles
-                    .lock()
+                    .write()
                     .unwrap()
-                    .insert(fh, OpenBackend::OverlayFd(fd));
-                Ok((fh, 0))
+                    .insert(fh, OpenBackend::OverlayFd(handle));
+                Ok((fh, FopenFlags::FOPEN_NOFLUSH.bits()))
             }
             Kind::Archive { path, fi } => {
                 let fh = self.open_source_backend(path, fi, true)?;
@@ -2492,15 +3213,17 @@ impl RatarmountFs {
 
     fn mutation_path(&self, ino: u64) -> Result<String, i32> {
         self.inodes
-            .lock()
+            .read()
             .unwrap()
             .get(&ino)
             .map(|e| e.detached.as_ref().map_or(&e.path, |d| &d.path).clone())
             .ok_or(ENOENT)
     }
 
-    // Duplicate under the table lock to keep RELEASE from closing/reusing the
-    // descriptor. All checks and data I/O run after releasing the table lock.
+    // Clone `Arc<OverlayHandle>` under the table read lock so RELEASE cannot
+    // close/reuse the descriptor while policy checks and data I/O run outside
+    // the table lock. Owned writable handles operate directly on their `File`
+    // without per-WRITE fd cloning or pin churn.
     fn with_overlay_handle<T>(
         &self,
         fh: u64,
@@ -2508,6 +3231,17 @@ impl RatarmountFs {
         missing: i32,
         operation: impl FnOnce(&std::fs::File) -> Result<T, i32>,
     ) -> Result<T, i32> {
+        let ov = self.overlay.as_ref().ok_or(EROFS)?;
+        let handle = {
+            let handles = self.handles.read().unwrap();
+            let Some(OpenBackend::OverlayFd(handle)) = handles.get(&fh) else {
+                return Err(missing);
+            };
+            Arc::clone(handle)
+        };
+        if let Some(file) = handle.as_file() {
+            return operation(file);
+        }
         struct Copy<'a> {
             overlay: &'a WriteOverlay,
             file: Option<std::fs::File>,
@@ -2518,14 +3252,9 @@ impl RatarmountFs {
                     .finish_owned_write_fd(self.file.take().unwrap());
             }
         }
-        let ov = self.overlay.as_ref().ok_or(EROFS)?;
-        let file = {
-            let handles = self.handles.lock().unwrap();
-            let Some(OpenBackend::OverlayFd(fd)) = handles.get(&fh) else {
-                return Err(missing);
-            };
-            ov.clone_overlay_fd(*fd, path).map_err(|_| EIO)?
-        };
+        let file = ov
+            .clone_overlay_fd(handle.as_raw_fd(), path)
+            .map_err(|_| EIO)?;
         let copy = Copy {
             overlay: ov,
             file: Some(file),
@@ -2557,15 +3286,39 @@ impl RatarmountFs {
         size: Option<u64>,
         fh: Option<u64>,
     ) -> Result<(Duration, FileAttr), i32> {
-        self.setattr_metadata_entry(ino, size, fh, &OverlayMetadata::default())
+        let mut invals = Vec::new();
+        let res = self.setattr_metadata_entry_invals(
+            ino,
+            size,
+            fh,
+            &OverlayMetadata::default(),
+            &mut invals,
+        )?;
+        self.flush_kernel_invals(invals);
+        Ok(res)
     }
 
+    #[cfg(test)]
     fn setattr_metadata_entry(
         &self,
         ino: u64,
         size: Option<u64>,
         fh: Option<u64>,
         attrs: &OverlayMetadata,
+    ) -> Result<(Duration, FileAttr), i32> {
+        let mut invals = Vec::new();
+        let res = self.setattr_metadata_entry_invals(ino, size, fh, attrs, &mut invals)?;
+        self.flush_kernel_invals(invals);
+        Ok(res)
+    }
+
+    fn setattr_metadata_entry_invals(
+        &self,
+        ino: u64,
+        size: Option<u64>,
+        fh: Option<u64>,
+        attrs: &OverlayMetadata,
+        invals: &mut Vec<KernelInval>,
     ) -> Result<(Duration, FileAttr), i32> {
         if self.inode_is_detached(ino) {
             return self.setattr_detached(ino, size, fh, attrs);
@@ -2592,7 +3345,7 @@ impl RatarmountFs {
                 .ok_or(EROFS)?
                 .set_attributes(&path, size, attrs)
                 .map_err(|e| metadata_errno(&e))?;
-            self.drop_stable_attr(ino);
+            self.drop_stable_attr(ino, invals);
             self.invalidate_dir_cache(path.rsplit_once('/').map_or("/", |(parent, _)| {
                 if parent.is_empty() {
                     "/"
@@ -2738,7 +3491,7 @@ let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
         }
         if let Some(detached) = self
             .inodes
-            .lock()
+            .read()
             .unwrap()
             .get(&ino)
             .and_then(|entry| entry.detached.as_ref())
@@ -2769,7 +3522,7 @@ let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     fn source_xattr_list(&self, ino: u64) -> Result<Vec<String>, i32> {
         if let Some(detached) = self
             .inodes
-            .lock()
+            .read()
             .unwrap()
             .get(&ino)
             .and_then(|entry| entry.detached.as_ref())
@@ -2788,7 +3541,7 @@ let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
 
     #[cfg(test)]
     fn nlookup_of(&self, ino: u64) -> Option<u64> {
-        self.inodes.lock().unwrap().get(&ino).map(|e| e.nlookup)
+        self.inodes.read().unwrap().get(&ino).map(|e| e.nlookup)
     }
 
     /// Install the parked-fd close counter before the rename or unlink that
@@ -2801,10 +3554,50 @@ let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     #[cfg(test)]
     fn test_fh_is_overlay_fd(&self, fh: u64) -> bool {
         matches!(
-            self.handles.lock().unwrap().get(&fh),
+            self.handles.read().unwrap().get(&fh),
             Some(OpenBackend::OverlayFd(_))
         )
     }
+}
+
+enum LookupOutcome {
+    Found {
+        #[cfg_attr(not(test), allow(dead_code))]
+        ino: u64,
+        attr: FileAttr,
+        attr_ttl: Duration,
+        entry_ttl: Duration,
+    },
+    Negative(Duration),
+    Enoent,
+}
+
+fn negative_entry_attr() -> FileAttr {
+    FileAttr {
+        ino: INodeNo(0),
+        size: 0,
+        blocks: 0,
+        atime: UNIX_EPOCH,
+        mtime: UNIX_EPOCH,
+        ctime: UNIX_EPOCH,
+        crtime: UNIX_EPOCH,
+        kind: FileType::RegularFile,
+        perm: 0,
+        nlink: 0,
+        uid: 0,
+        gid: 0,
+        rdev: 0,
+        blksize: BLKSIZE,
+        flags: 0,
+    }
+}
+
+fn split_parent_name(path: &str) -> Option<(&str, &str)> {
+    let (parent, name) = path.rsplit_once('/')?;
+    if name.is_empty() {
+        return None;
+    }
+    Some((if parent.is_empty() { "/" } else { parent }, name))
 }
 
 /// Encode xattr names as concatenated NUL-terminated C strings (FUSE listxattr wire format).
@@ -2970,12 +3763,12 @@ fn build_detached(
         if let Some(ov) = &overlay {
             ov.track_overlay_fd(owned.as_raw_fd());
         }
-        ParkedFd {
+        Arc::new(ParkedFd {
             fd: owned,
             overlay,
             #[cfg(test)]
             drops,
-        }
+        })
     });
     Detached {
         xattrs,
@@ -3151,6 +3944,40 @@ fn caller(req: &Request) -> oplog::Caller {
 impl Filesystem for RatarmountFs {
     fn init(&mut self, _req: &Request, config: &mut fuser::KernelConfig) -> std::io::Result<()> {
         raise_nofile_soft_to_hard();
+        #[cfg(target_os = "linux")]
+        {
+            let offered = config.capabilities();
+            // Do NOT negotiate FUSE_DO_READDIRPLUS / FUSE_READDIRPLUS_AUTO:
+            // `list_dirents` only provides `(name, mode, size)` without child
+            // mtime/uid/gid, and caching fabricated parent metadata would poison
+            // `.pyc` timestamp checks and `stat`/`ls -l`.
+            for flag in [
+                fuser::InitFlags::FUSE_PARALLEL_DIROPS,
+                fuser::InitFlags::FUSE_CACHE_SYMLINKS,
+                fuser::InitFlags::FUSE_ATOMIC_O_TRUNC,
+            ] {
+                if offered.contains(flag) {
+                    let _ = config.add_capabilities(flag);
+                }
+            }
+            // Only negotiate EXPLICIT_INVAL_DATA when all mutations flow through
+            // FUSE (write overlay) or the source is immutable; mutable RO sources
+            // (`FolderMountSource`) rely on kernel mtime/size auto-invalidation.
+            if (self.overlay.is_some() || self.source.is_immutable())
+                && offered.contains(fuser::InitFlags::FUSE_EXPLICIT_INVAL_DATA)
+            {
+                let _ = config.add_capabilities(fuser::InitFlags::FUSE_EXPLICIT_INVAL_DATA);
+            }
+            // Only advertise KILLPRIV on read-only mounts (writable mounts do not
+            // yet honor `FUSE_WRITE_KILL_SUIDGID` on write).
+            if self.overlay.is_none() {
+                if offered.contains(fuser::InitFlags::FUSE_HANDLE_KILLPRIV_V2) {
+                    let _ = config.add_capabilities(fuser::InitFlags::FUSE_HANDLE_KILLPRIV_V2);
+                } else if offered.contains(fuser::InitFlags::FUSE_HANDLE_KILLPRIV) {
+                    let _ = config.add_capabilities(fuser::InitFlags::FUSE_HANDLE_KILLPRIV);
+                }
+            }
+        }
         if self.direct_io {
             self.passthrough.mode = PassthroughMode::Off;
             #[cfg(target_os = "linux")]
@@ -3181,6 +4008,37 @@ impl Filesystem for RatarmountFs {
                 config
                     .add_capabilities(fuser::InitFlags::FUSE_PASSTHROUGH)
                     .map_err(|_| std::io::Error::other("cannot negotiate FUSE passthrough"))?;
+            }
+            // Immutable, unjournaled read-only mounts: let the kernel skip
+            // OPEN/RELEASE (and OPENDIR/RELEASEDIR) completely. In Linux
+            // `fs/fuse/file.c`, `FUSE_NO_OPEN_SUPPORT` sets `FOPEN_KEEP_CACHE`
+            // automatically so warm page-cache reads incur zero FUSE round-trips,
+            // and cold reads arrive with `fh == 0` served by `read_no_open_with`.
+            let ro_immutable_unjournaled =
+                self.overlay.is_none() && self.source.is_immutable() && !self.oplog.is_journaling();
+            self.no_open_enabled = false;
+            if ro_immutable_unjournaled
+                && !self.direct_io
+                && !self.passthrough_enabled
+                && config
+                    .capabilities()
+                    .contains(fuser::InitFlags::FUSE_NO_OPEN_SUPPORT)
+                && config
+                    .add_capabilities(fuser::InitFlags::FUSE_NO_OPEN_SUPPORT)
+                    .is_ok()
+            {
+                self.no_open_enabled = true;
+            }
+            self.no_opendir_enabled = false;
+            if ro_immutable_unjournaled
+                && config
+                    .capabilities()
+                    .contains(fuser::InitFlags::FUSE_NO_OPENDIR_SUPPORT)
+                && config
+                    .add_capabilities(fuser::InitFlags::FUSE_NO_OPENDIR_SUPPORT)
+                    .is_ok()
+            {
+                self.no_opendir_enabled = true;
             }
         }
         #[cfg(not(target_os = "linux"))]
@@ -3214,8 +4072,8 @@ impl Filesystem for RatarmountFs {
             };
             info!("fuse-io-limits max_write={max_io} max_readahead={readahead} max_pages_supported={large}");
         }
-        let _ = config.set_max_background(12);
-        let _ = config.set_congestion_threshold(9);
+        let _ = config.set_max_background(64);
+        let _ = config.set_congestion_threshold(48);
         Ok(())
     }
 
@@ -3238,9 +4096,19 @@ impl Filesystem for RatarmountFs {
 
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         self.fuse_req_lookup.fetch_add(1, Ordering::Relaxed);
-        match self.lookup_entry(parent.0, name) {
-            Some((_, attr, ttl)) => reply.entry(&ttl, &attr, Generation(0)),
-            None => {
+        match self.lookup_entry_outcome(parent.0, name) {
+            LookupOutcome::Found {
+                attr,
+                attr_ttl,
+                entry_ttl,
+                ..
+            } => reply.entry_with_ttls(&attr_ttl, &entry_ttl, &attr, Generation(0)),
+            LookupOutcome::Negative(neg_ttl) => {
+                self.fuse_req_lookup_enoent.fetch_add(1, Ordering::Relaxed);
+                let neg_attr = negative_entry_attr();
+                reply.entry_with_ttls(&Duration::ZERO, &neg_ttl, &neg_attr, Generation(0));
+            }
+            LookupOutcome::Enoent => {
                 self.fuse_req_lookup_enoent.fetch_add(1, Ordering::Relaxed);
                 reply.error(Errno::ENOENT);
             }
@@ -3256,13 +4124,30 @@ impl Filesystem for RatarmountFs {
     }
 
     fn opendir(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
+        #[cfg(test)]
+        self.test_opendir_calls.fetch_add(1, Ordering::Relaxed);
+        if self.no_opendir_enabled {
+            // Linux `fs/fuse/file.c` requires an explicit `-ENOSYS` reply to the
+            // first `FUSE_OPENDIR` to latch `fc->no_opendir = 1` (which also
+            // enables `FOPEN_KEEP_CACHE | FOPEN_CACHE_DIR` in-kernel).
+            reply.error(Errno::ENOSYS);
+            return;
+        }
         if self.path_for_ino(ino.0).is_none() {
             reply.error(Errno::ENOENT);
             return;
         }
         let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
         self.oplog.opendir(fh);
-        reply.opened(FileHandle(fh), FopenFlags::empty());
+        // Only cache directory listings in kernel page cache when all mutations
+        // go through FUSE (write overlay) or the source is immutable; mutable
+        // read-only mounts (`FolderMountSource`) must observe external host changes.
+        let open_flags = if self.overlay.is_some() || self.source.is_immutable() {
+            FopenFlags::FOPEN_CACHE_DIR | FopenFlags::FOPEN_KEEP_CACHE
+        } else {
+            FopenFlags::empty()
+        };
+        reply.opened(FileHandle(fh), open_flags);
     }
 
     fn releasedir(
@@ -3294,37 +4179,44 @@ impl Filesystem for RatarmountFs {
             return;
         };
 
-        self.oplog.readdir(fh.0, &path, entries.len());
-        let mut full: Vec<(u64, FileType, String)> = Vec::new();
-        full.push((ino.0, FileType::Directory, ".".into()));
-        full.push((
-            if path == "/" {
+        self.oplog.readdir_at(fh.0, offset, &path, entries.len());
+        let total = entries.len() + 2;
+        if (offset as usize) >= total {
+            reply.ok();
+            return;
+        }
+        if offset == 0 && reply.add(INodeNo(ino.0), 1, FileType::Directory, ".") {
+            reply.ok();
+            return;
+        }
+        if offset <= 1 {
+            let parent_ino = if path == "/" {
                 ino.0
             } else {
-                let parent = path.rsplit_once('/').map(|(p, _)| {
-                    if p.is_empty() {
-                        "/".to_string()
-                    } else {
-                        p.to_string()
-                    }
-                });
-                parent
-                    .as_ref()
-                    .map(|p| self.ino_for_path(p))
+                path.rsplit_once('/')
+                    .map(|(p, _)| {
+                        let pp = if p.is_empty() { "/" } else { p };
+                        self.existing_ino(pp)
+                            .unwrap_or_else(|| self.hash_ino_for_path(pp))
+                    })
                     .unwrap_or(FUSE_ROOT_ID)
-            },
-            FileType::Directory,
-            "..".into(),
-        ));
-        for (name, mode, _size) in entries {
-            let child = join_path(&path, &name);
-            let cino = self.ino_for_path(&child);
-            full.push((cino, mode_to_kind(mode), name));
+            };
+            if reply.add(INodeNo(parent_ino), 2, FileType::Directory, "..") {
+                reply.ok();
+                return;
+            }
         }
-
-        for (i, (cino, kind, name)) in full.into_iter().enumerate().skip(offset as usize) {
-            let next_offset = (i + 1) as u64;
-            if reply.add(INodeNo(cino), next_offset, kind, name) {
+        let start = (offset as usize).saturating_sub(2);
+        for (rel_idx, (name, mode, _size)) in entries[start..].iter().enumerate() {
+            let child = join_path(&path, name);
+            // READDIR does not increment kernel `nlookup`; avoid inserting
+            // `nlookup == 0` orphan entries into `inodes`/`path_to_ino` by
+            // using the deterministic 52-bit path hash when not yet live.
+            let cino = self
+                .existing_ino(&child)
+                .unwrap_or_else(|| self.hash_ino_for_path(&child));
+            let next_offset = (start + rel_idx + 3) as u64;
+            if reply.add(INodeNo(cino), next_offset, mode_to_kind(*mode), name) {
                 break;
             }
         }
@@ -3342,15 +4234,11 @@ impl Filesystem for RatarmountFs {
         self.fuse_req_readdirplus.fetch_add(1, Ordering::Relaxed);
         // Cheap list_mode only — do not call MountSource::list (fat FileInfo map).
         // Full attrs (size/mtime/uid) are filled at getattr/lookup/open.
-        // nlookup is not bumped; see [`RatarmountFs::readdirplus_fill`].
         match self.readdirplus_fill(ino.0, offset, |cino, off, name, ttl, attr| {
             reply.add(INodeNo(cino), off, name, ttl, attr, Generation(0))
         }) {
-            Ok(()) => {
-                let path = self.journal_path(ino.0);
-                if let Some(entries) = self.list_mode_cached(&path) {
-                    self.oplog.readdir(fh.0, &path, entries.len());
-                }
+            Ok((path, count)) => {
+                self.oplog.readdir_at(fh.0, offset, &path, count);
                 reply.ok();
             }
             Err(errno) => reply.error(Errno::from_i32(errno)),
@@ -3358,11 +4246,22 @@ impl Filesystem for RatarmountFs {
     }
 
     fn open(&self, req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
-        match self
-            .oplog
-            .observe(caller(req), "open", &self.journal_path(ino.0), || {
-                self.open_inode(ino.0, flags.0)
-            }) {
+        #[cfg(test)]
+        self.test_open_calls.fetch_add(1, Ordering::Relaxed);
+        if self.no_open_enabled {
+            // Linux `fs/fuse/file.c` requires an explicit `-ENOSYS` reply to the
+            // first `FUSE_OPEN` to latch `fc->no_open = 1` (with `FOPEN_KEEP_CACHE`)
+            // so subsequent opens and warm page-cache reads stay 100% in-kernel.
+            reply.error(Errno::ENOSYS);
+            return;
+        }
+        let mut invals = Vec::new();
+        match self.oplog.observe_with(
+            caller(req),
+            "open",
+            || self.journal_path(ino.0),
+            || self.open_inode_invals(ino.0, flags.0, &mut invals),
+        ) {
             Ok((fh, open_flags)) => {
                 self.journal_open(req, ino.0, fh, flags.0);
                 if flags.0 & libc::O_TRUNC != 0 {
@@ -3376,11 +4275,11 @@ impl Filesystem for RatarmountFs {
                     let flags =
                         FopenFlags::from_bits_retain(open_flags) & !FopenFlags::FOPEN_KEEP_CACHE;
                     reply.opened_passthrough(FileHandle(fh), flags, &backing.id);
-                    self.flush_kernel_invals();
+                    self.flush_kernel_invals(invals);
                     return;
                 }
                 reply.opened(FileHandle(fh), FopenFlags::from_bits_retain(open_flags));
-                self.flush_kernel_invals();
+                self.flush_kernel_invals(invals);
             }
             Err(e) => {
                 debug!("open error kind={e}");
@@ -3392,7 +4291,7 @@ impl Filesystem for RatarmountFs {
     fn read(
         &self,
         _req: &Request,
-        _ino: INodeNo,
+        ino: INodeNo,
         fh: FileHandle,
         offset: u64,
         size: u32,
@@ -3400,21 +4299,51 @@ impl Filesystem for RatarmountFs {
         _lock_owner: Option<LockOwner>,
         reply: ReplyData,
     ) {
+        #[cfg(test)]
+        self.test_read_calls.fetch_add(1, Ordering::Relaxed);
         self.read_requests.fetch_add(1, Ordering::Relaxed);
         self.read_requested_bytes
             .fetch_add(u64::from(size), Ordering::Relaxed);
         self.read_max_request
             .fetch_max(u64::from(size), Ordering::Relaxed);
         let start = std::time::Instant::now();
-        match self.read_handle(fh.0, (offset as i64).max(0), size) {
-            Ok(buf) => {
-                self.oplog.io(fh.0, offset, buf.len() as u64, false);
-                reply.data(&buf);
-            }
-            Err(e) => reply.error(Errno::from_i32(e)),
+        let mut reply = Some(reply);
+        let mut invals = Vec::new();
+        let res = if fh.0 == 0 && self.no_open_enabled {
+            self.read_no_open_with(ino.0, (offset as i64).max(0), size, &mut invals, |slice| {
+                self.oplog.io(0, offset, slice.len() as u64, false);
+                reply.take().unwrap().data(slice);
+            })
+        } else {
+            self.read_handle_with(fh.0, (offset as i64).max(0), size, |slice| {
+                self.oplog.io(fh.0, offset, slice.len() as u64, false);
+                reply.take().unwrap().data(slice);
+            })
+        };
+        if let Err(e) = res {
+            reply.unwrap().error(Errno::from_i32(e));
+        } else if !invals.is_empty() {
+            self.flush_kernel_invals(invals);
         }
         self.read_service_ns
             .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    fn ioctl(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _fh: FileHandle,
+        _flags: IoctlFlags,
+        _cmd: u32,
+        _in_data: &[u8],
+        _out_size: u32,
+        reply: ReplyIoctl,
+    ) {
+        // Linux `fs/fuse/ioctl.c` has no `fc->no_ioctl` short-circuit and
+        // forwards every `ioctl(TCGETS)` (e.g. Python `isatty()`) to userspace.
+        // Reply ENOTTY directly without `fuser`'s default `warn!` log overhead.
+        reply.error(Errno::ENOTTY);
     }
 
     fn write(
@@ -3429,17 +4358,19 @@ impl Filesystem for RatarmountFs {
         _lock_owner: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        match self
-            .oplog
-            .observe(caller(req), "write", &self.journal_path(ino.0), || {
-                self.write_handle(ino.0, fh.0, (offset as i64).max(0), data)
-            }) {
+        match self.oplog.observe_with(
+            caller(req),
+            "write",
+            || self.journal_path(ino.0),
+            || self.write_handle(ino.0, fh.0, (offset as i64).max(0), data),
+        ) {
             Err(e) => reply.error(Errno::from_i32(e)),
             Ok(n) => {
+                let mut invals = Vec::new();
                 self.oplog.io(fh.0, offset, n as u64, true);
-                self.drop_stable_attr(ino.0);
+                self.drop_stable_attr(ino.0, &mut invals);
                 reply.written(n as u32);
-                self.flush_kernel_invals();
+                self.flush_kernel_invals(invals);
             }
         }
     }
@@ -3454,23 +4385,26 @@ impl Filesystem for RatarmountFs {
         flags: i32,
         reply: ReplyCreate,
     ) {
+        let mut invals = Vec::new();
         match self.journal_mutation(
             req,
             "create",
             &self.journal_child(parent.0, name),
             None,
-            || self.create_masked_entry(parent.0, name, mode, umask),
+            || self.create_masked_entry_invals(parent.0, name, mode, umask, &mut invals),
         ) {
-            Ok((ttl, attr, fh)) => {
+            Ok((attr_ttl, _entry_ttl, attr, fh)) => {
                 self.journal_open(req, attr.ino.0, fh, flags);
+                // `ReplyCreate::created` shares one TTL for entry and attr, so
+                // keep `attr_ttl` (0 for overlay) to never cache create-time size 0.
                 reply.created(
-                    &ttl,
+                    &attr_ttl,
                     &attr,
                     Generation(0),
                     FileHandle(fh),
-                    FopenFlags::empty(),
+                    FopenFlags::FOPEN_NOFLUSH,
                 );
-                self.flush_kernel_invals();
+                self.flush_kernel_invals(invals);
             }
             Err(errno) => reply.error(Errno::from_i32(errno)),
         }
@@ -3494,19 +4428,31 @@ impl Filesystem for RatarmountFs {
             reply.error(Errno::EOPNOTSUPP);
             return;
         }
+        let mut invals = Vec::new();
         match self.journal_mutation(
             req,
             "create",
             &self.journal_child(parent.0, name),
             None,
-            || self.create_masked_entry(parent.0, name, mode, umask),
+            || self.create_masked_entry_invals(parent.0, name, mode, umask, &mut invals),
         ) {
-            Ok((ttl, attr, fh)) => {
-                if let Some(OpenBackend::OverlayFd(fd)) = self.handles.lock().unwrap().remove(&fh) {
-                    self.overlay.as_ref().unwrap().close_overlay_fd(fd);
+            Ok((attr_ttl, entry_ttl, attr, fh)) => {
+                // Drop `OpenBackend::OverlayFd` outside `handles.write()` so
+                // `finish_owned_write_fd` / `close_overlay_fd` never runs under the lock.
+                let removed = self.handles.write().unwrap().remove(&fh);
+                drop(removed);
+                // Only record stable archive members (`!attr_ttl.is_zero()`) in
+                // `entry_advertised` — never overlay entries (see `reply_entry_ttls`).
+                if self.overlay.is_some() && !attr_ttl.is_zero() {
+                    if let Some(name) = name.to_str() {
+                        self.entry_advertised
+                            .lock()
+                            .unwrap()
+                            .insert((parent.0, name.to_string()));
+                    }
                 }
-                reply.entry(&ttl, &attr, Generation(0));
-                self.flush_kernel_invals();
+                reply.entry_with_ttls(&attr_ttl, &entry_ttl, &attr, Generation(0));
+                self.flush_kernel_invals(invals);
             }
             Err(errno) => reply.error(Errno::from_i32(errno)),
         }
@@ -3521,48 +4467,51 @@ impl Filesystem for RatarmountFs {
         umask: u32,
         reply: ReplyEntry,
     ) {
+        let mut invals = Vec::new();
         match self.journal_mutation(
             req,
             "mkdir",
             &self.journal_child(parent.0, name),
             None,
-            || self.mkdir_masked_entry(parent.0, name, mode, umask),
+            || self.mkdir_masked_entry_invals(parent.0, name, mode, umask, &mut invals),
         ) {
-            Ok((ttl, attr)) => {
-                reply.entry(&ttl, &attr, Generation(0));
-                self.flush_kernel_invals();
+            Ok((attr_ttl, entry_ttl, attr)) => {
+                reply.entry_with_ttls(&attr_ttl, &entry_ttl, &attr, Generation(0));
+                self.flush_kernel_invals(invals);
             }
             Err(errno) => reply.error(Errno::from_i32(errno)),
         }
     }
 
     fn unlink(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        let mut invals = Vec::new();
         match self.journal_mutation(
             req,
             "unlink",
             &self.journal_child(parent.0, name),
             None,
-            || self.remove_entry(parent.0, name, false),
+            || self.remove_entry_invals(parent.0, name, false, &mut invals),
         ) {
             Ok(()) => {
                 reply.ok();
-                self.flush_kernel_invals();
+                self.flush_kernel_invals(invals);
             }
             Err(errno) => reply.error(Errno::from_i32(errno)),
         }
     }
 
     fn rmdir(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        let mut invals = Vec::new();
         match self.journal_mutation(
             req,
             "rmdir",
             &self.journal_child(parent.0, name),
             None,
-            || self.remove_entry(parent.0, name, true),
+            || self.remove_entry_invals(parent.0, name, true, &mut invals),
         ) {
             Ok(()) => {
                 reply.ok();
-                self.flush_kernel_invals();
+                self.flush_kernel_invals(invals);
             }
             Err(errno) => reply.error(Errno::from_i32(errno)),
         }
@@ -3576,16 +4525,17 @@ impl Filesystem for RatarmountFs {
         target: &Path,
         reply: ReplyEntry,
     ) {
+        let mut invals = Vec::new();
         match self.journal_mutation(
             req,
             "symlink",
             &self.journal_child(parent.0, link_name),
             None,
-            || self.symlink_entry(parent.0, link_name, target),
+            || self.symlink_entry_invals(parent.0, link_name, target, &mut invals),
         ) {
-            Ok((ttl, attr)) => {
-                reply.entry(&ttl, &attr, Generation(0));
-                self.flush_kernel_invals();
+            Ok((attr_ttl, entry_ttl, attr)) => {
+                reply.entry_with_ttls(&attr_ttl, &entry_ttl, &attr, Generation(0));
+                self.flush_kernel_invals(invals);
             }
             Err(errno) => reply.error(Errno::from_i32(errno)),
         }
@@ -3616,20 +4566,24 @@ impl Filesystem for RatarmountFs {
     ) {
         let path = self.journal_child(parent.0, name);
         let to = self.journal_child(newparent.0, newname);
+        let mut invals = Vec::new();
         let result = self.journal_mutation(req, "rename", &path, Some(&to), || {
-            self.rename_paths(
+            self.rename_paths_invals(
                 parent.0,
                 utf8_name(name)?,
                 newparent.0,
                 utf8_name(newname)?,
                 flags.bits(),
+                &mut invals,
             )
         });
         match result {
-            Ok(()) => reply.ok(),
+            Ok(()) => {
+                reply.ok();
+                self.flush_kernel_invals(invals);
+            }
             Err(errno) => reply.error(Errno::from_i32(errno)),
         }
-        self.flush_kernel_invals();
     }
 
     fn setattr(
@@ -3658,11 +4612,20 @@ impl Filesystem for RatarmountFs {
             atime: atime.map(|t| setattr_time(t, now)),
             mtime: mtime.map(|t| setattr_time(t, now)),
         };
-        match self.oplog.observe(
+        let mut invals = Vec::new();
+        match self.oplog.observe_with(
             caller(req),
             if size.is_some() { "truncate" } else { "chmod" },
-            &self.journal_path(ino.0),
-            || self.setattr_metadata_entry(ino.0, size, fh.map(|fh| fh.0), &attrs),
+            || self.journal_path(ino.0),
+            || {
+                self.setattr_metadata_entry_invals(
+                    ino.0,
+                    size,
+                    fh.map(|fh| fh.0),
+                    &attrs,
+                    &mut invals,
+                )
+            },
         ) {
             Ok((ttl, attr)) => {
                 if size.is_some() {
@@ -3674,7 +4637,7 @@ impl Filesystem for RatarmountFs {
                         .record("chmod", &self.journal_path(ino.0), caller(req), None);
                 }
                 reply.attr(&ttl, &attr);
-                self.flush_kernel_invals();
+                self.flush_kernel_invals(invals);
             }
             Err(errno) => reply.error(Errno::from_i32(errno)),
         }
@@ -3691,16 +4654,13 @@ impl Filesystem for RatarmountFs {
         reply: ReplyEmpty,
     ) {
         #[cfg(target_os = "linux")]
-        self.backing_opens.lock().unwrap().release(fh.0);
-        if let Some(OpenBackend::OverlayFd(fd)) = self.handles.lock().unwrap().remove(&fh.0) {
-            if let Some(ov) = &self.overlay {
-                ov.close_overlay_fd(fd);
-            } else {
-                unsafe {
-                    libc::close(fd);
-                }
-            }
+        if self.passthrough_enabled {
+            self.backing_opens.lock().unwrap().release(fh.0);
         }
+        // Remove outside the lock before dropping `Arc<OverlayHandle>` so
+        // `finish_owned_write_fd` / `close_overlay_fd` never runs under `handles`.
+        let backend = self.handles.write().unwrap().remove(&fh.0);
+        drop(backend);
         self.oplog.released(fh.0);
         reply.ok();
     }
@@ -3724,15 +4684,18 @@ impl Filesystem for RatarmountFs {
         position: u32,
         reply: ReplyEmpty,
     ) {
-        let result = self
-            .oplog
-            .observe(caller(req), "setxattr", &self.journal_path(ino.0), || {
+        let result = self.oplog.observe_with(
+            caller(req),
+            "setxattr",
+            || self.journal_path(ino.0),
+            || {
                 if position != 0 {
                     return Err(EINVAL);
                 }
                 let name = name.to_str().ok_or(EILSEQ)?;
                 self.setxattr_entry(ino.0, name, value, flags)
-            });
+            },
+        );
         match result {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(Errno::from_i32(e)),
@@ -3740,10 +4703,10 @@ impl Filesystem for RatarmountFs {
     }
 
     fn removexattr(&self, req: &Request, ino: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        let result = self.oplog.observe(
+        let result = self.oplog.observe_with(
             caller(req),
             "removexattr",
-            &self.journal_path(ino.0),
+            || self.journal_path(ino.0),
             || {
                 let name = name.to_str().ok_or(EILSEQ)?;
                 if ino.0 == FUSE_ROOT_ID && name.starts_with("user.ratarmount.") {
@@ -3873,11 +4836,20 @@ fn mount_option_from_str(s: &str) -> MountOption {
 }
 
 /// Preserve the libfuse option and access policy used before fuser 0.18.
-fn activity_mount_config(writable: bool, extra_fuse_opts: &str, root_controls: bool) -> Config {
-    mount_config(writable || root_controls, extra_fuse_opts)
+fn activity_mount_config(
+    writable: bool,
+    extra_fuse_opts: &str,
+    root_controls: bool,
+    ro_immutable_unjournaled: bool,
+) -> Config {
+    mount_config(
+        writable || root_controls,
+        extra_fuse_opts,
+        ro_immutable_unjournaled && !writable && !root_controls,
+    )
 }
 
-fn mount_config(writable: bool, extra_fuse_opts: &str) -> Config {
+fn mount_config(writable: bool, extra_fuse_opts: &str, ro_immutable_unjournaled: bool) -> Config {
     let mut options = vec![MountOption::FSName("ratarmount".into()), MountOption::Exec];
     if !writable {
         options.push(MountOption::RO);
@@ -3925,9 +4897,27 @@ fn mount_config(writable: bool, extra_fuse_opts: &str) -> Config {
     let mut config = Config::default();
     config.mount_options = options;
     config.acl = acl;
-    // Detached raw fds and notification ordering rely on serial requests.
-    config.n_threads = Some(1);
-    config.clone_fd = false;
+    #[cfg(target_os = "linux")]
+    if ro_immutable_unjournaled && !writable {
+        // Enable multi-threaded FUSE request dispatch via FUSE_DEV_IOC_CLONE
+        // only for immutable, read-only, unjournaled mounts. Cap worker threads
+        // at 4 so per-thread FuseReadBuf memory stays bounded.
+        let threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
+        config.n_threads = Some(threads);
+        config.clone_fd = true;
+    } else {
+        // Writable overlays, journaled mounts, and mutable sources stay serial
+        // by default: detached raw fds, notification ordering, and journal
+        // entry ordering rely on serialized requests.
+        config.n_threads = Some(1);
+        config.clone_fd = false;
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = ro_immutable_unjournaled;
+        config.n_threads = Some(1);
+        config.clone_fd = false;
+    }
     config
 }
 
@@ -4105,10 +5095,14 @@ pub fn mount_blocking_with_activity(
     // A read-only mount stays kernel `ro` unless it journals: only then must a
     // root `user.ratarmount.mark` SETXATTR reach the frontend. Data mutation
     // without an overlay still returns EROFS there.
+    let journaling = activity.journal.is_some();
+    let ro_immutable_unjournaled =
+        !writable && overlay.is_none() && !journaling && source.is_immutable();
     let config = activity_mount_config(
         writable,
         extra_fuse_opts,
-        overlay.is_none() && activity.journal.is_some(),
+        overlay.is_none() && journaling,
+        ro_immutable_unjournaled,
     );
     let _ = foreground;
     // Idempotent with `Filesystem::init`. In place before the session handshake.
@@ -4509,9 +5503,7 @@ mod tests {
         fs.remove_entry(FUSE_ROOT_ID, OsStr::new("file"), false)
             .unwrap();
         fs.write_handle(ino, writer, 0, b"data").unwrap();
-        if let Some(OpenBackend::OverlayFd(fd)) = fs.handles.lock().unwrap().remove(&writer) {
-            ov.close_overlay_fd(fd);
-        }
+        drop(fs.handles.write().unwrap().remove(&writer));
         assert_eq!(quota.0.load(Ordering::SeqCst), 4);
         let (reader, _) = fs.open_inode(ino, libc::O_RDONLY).unwrap();
         fs.forget_nlookup(ino, 1);
@@ -4520,9 +5512,7 @@ mod tests {
             4,
             "read descriptor retains charge after FORGET"
         );
-        if let Some(OpenBackend::OverlayFd(fd)) = fs.handles.lock().unwrap().remove(&reader) {
-            ov.close_overlay_fd(fd);
-        }
+        drop(fs.handles.write().unwrap().remove(&reader));
         assert_eq!(quota.0.load(Ordering::SeqCst), 0);
     }
 
@@ -4557,7 +5547,7 @@ mod tests {
                 ) {
                     let fs = self.0.lock().unwrap().upgrade().unwrap();
                     assert!(
-                        fs.handles.try_lock().is_ok(),
+                        fs.handles.try_write().is_ok(),
                         "handle table held during I/O"
                     );
                 }
@@ -4630,7 +5620,7 @@ mod tests {
             .0;
         let (fh, _) = fs.open_inode(ino, libc::O_RDONLY).unwrap();
         assert!(matches!(
-            fs.handles.lock().unwrap().get(&fh),
+            fs.handles.read().unwrap().get(&fh),
             Some(OpenBackend::Empty)
         ));
         std::fs::write(path, b"must remain invisible to this empty handle").unwrap();
@@ -4680,9 +5670,7 @@ mod tests {
             .passthrough_file(ino, fh, libc::O_RDWR)
             .unwrap()
             .is_none());
-        if let Some(OpenBackend::OverlayFd(fd)) = fs.handles.lock().unwrap().remove(&fh) {
-            overlay.close_overlay_fd(fd);
-        };
+        drop(fs.handles.write().unwrap().remove(&fh));
     }
 
     /// Regression: FUSE data writes and namespace mutations preserve policy errnos.
@@ -4718,10 +5706,10 @@ mod tests {
             .lookup_entry(FUSE_ROOT_ID, OsStr::new("quota"))
             .unwrap()
             .0;
-        fs.handles
-            .lock()
-            .unwrap()
-            .insert(999, OpenBackend::OverlayFd(fd));
+        fs.handles.write().unwrap().insert(
+            999,
+            OpenBackend::OverlayFd(OverlayHandle::from_raw_fd(fd, None)),
+        );
         assert_eq!(
             fs.write_handle(file, 999, 0, b"x").unwrap_err(),
             libc::EROFS
@@ -5287,15 +6275,19 @@ mod tests {
             "stable read open skips overlay stat"
         );
         assert!(!fs.test_fh_is_overlay_fd(fh));
-        assert_eq!(flags, FopenFlags::FOPEN_KEEP_CACHE.bits());
+        assert_eq!(
+            flags,
+            (FopenFlags::FOPEN_KEEP_CACHE | FopenFlags::FOPEN_NOFLUSH).bits()
+        );
         assert_eq!(fs.read_handle(fh, 0, 8).expect("read"), b"aaaa");
         assert_eq!(opens.load(Ordering::Relaxed), 1);
 
         let (wfh, wflags) = fs.open_inode(ino_a, libc::O_WRONLY).expect("write open");
         assert!(fs.test_fh_is_overlay_fd(wfh));
         assert_eq!(
-            wflags, 0,
-            "overlay open must not keep the kernel data cache"
+            wflags,
+            (FopenFlags::FOPEN_KEEP_CACHE | FopenFlags::FOPEN_NOFLUSH).bits(),
+            "overlay open without O_TRUNC keeps kernel page cache with EXPLICIT_INVAL_DATA"
         );
         assert_eq!(
             lookups.load(Ordering::Relaxed),
@@ -5307,10 +6299,14 @@ mod tests {
             fs.cached_fi(ino_a).is_none(),
             "write drops the fat archive-member cache"
         );
-        assert_eq!(fs.cached_cookie(ino_a).expect("overlay cookie").size, 4);
+        assert!(
+            fs.cached_cookie(ino_a).is_none(),
+            "open_inode does not perform a redundant lookup after overlay open"
+        );
 
         let fi = fs.file_info_for_ino(ino_a).expect("post-cow getattr");
         assert_eq!(fi.size, 4);
+        assert_eq!(fs.cached_cookie(ino_a).expect("overlay cookie").size, 4);
         assert_eq!(fs.attr_ttl_for_fi(&fi), OVERLAY_ATTR_TTL);
         assert!(
             matches!(fi.userdata.last(), Some(UserData::Other(s)) if s.starts_with("overlay:")),
@@ -5543,19 +6539,28 @@ mod tests {
         let fs = RatarmountFs::new(ov.clone(), Some(ov.clone())).with_direct_io(true);
         let ino = fs.ino_for_path("/a.txt");
         let (fh, flags) = fs.open_inode(ino, libc::O_RDONLY).unwrap();
-        assert_eq!(flags, FopenFlags::FOPEN_DIRECT_IO.bits());
+        assert_eq!(
+            flags,
+            (FopenFlags::FOPEN_DIRECT_IO | FopenFlags::FOPEN_NOFLUSH).bits()
+        );
         assert_eq!(fs.read_handle(fh, 0, 7).unwrap(), b"archive");
-        assert_eq!(fs.source_open_flags(), FopenFlags::FOPEN_DIRECT_IO.bits());
+        assert_eq!(
+            fs.source_open_flags(),
+            (FopenFlags::FOPEN_DIRECT_IO | FopenFlags::FOPEN_NOFLUSH).bits()
+        );
         overlay_write_new(&ov, "/file", b"overlay");
         let ino = fs.ino_for_path("/file");
         let (fh, flags) = fs.open_inode(ino, libc::O_RDONLY).unwrap();
-        assert_eq!(flags, 0);
+        assert_eq!(
+            flags,
+            (FopenFlags::FOPEN_KEEP_CACHE | FopenFlags::FOPEN_NOFLUSH).bits()
+        );
         assert!(fs.test_fh_is_overlay_fd(fh));
         assert_eq!(fs.read_handle(fh, 0, 7).unwrap(), b"overlay");
         let serial = RatarmountFs::new(Arc::new(EmptyBase), None);
         assert_eq!(
             serial.source_open_flags(),
-            FopenFlags::FOPEN_KEEP_CACHE.bits()
+            (FopenFlags::FOPEN_KEEP_CACHE | FopenFlags::FOPEN_NOFLUSH).bits()
         );
     }
 
@@ -5572,17 +6577,16 @@ mod tests {
             .mkdir_masked_entry(1, OsStr::new("dir"), 0o777, 0o027)
             .unwrap();
         assert_eq!(attr.perm, 0o750);
-        let fd = match fs.handles.lock().unwrap().remove(&fh).unwrap() {
-            OpenBackend::OverlayFd(fd) => fd,
-            _ => panic!("overlay fd"),
-        };
-        ov.close_overlay_fd(fd);
+        assert!(matches!(
+            fs.handles.write().unwrap().remove(&fh),
+            Some(OpenBackend::OverlayFd(_))
+        ));
     }
 
     /// Regression: chmod/touch requests were acknowledged without changing attrs.
     #[test]
     fn regression_fuse_setattr_mode_times_and_omit() {
-        let (_dir, ov, fs) = overlay_fs_for_rename();
+        let (_dir, _ov, fs) = overlay_fs_for_rename();
         let (_, attr, fh) = fs.create_entry(1, OsStr::new("built"), 0o644).unwrap();
         let ino = attr.ino.0;
         let attrs = OverlayMetadata {
@@ -5632,9 +6636,7 @@ mod tests {
             ),
             9.0
         );
-        if let Some(OpenBackend::OverlayFd(fd)) = fs.handles.lock().unwrap().remove(&fh) {
-            ov.close_overlay_fd(fd);
-        };
+        drop(fs.handles.write().unwrap().remove(&fh));
     }
 
     /// Regression: a detached chmod must affect the held inode, never its replacement.
@@ -5663,19 +6665,17 @@ mod tests {
             0o755
         );
         assert_eq!(ov.lookup("/built", 0).unwrap().mode & 0o7777, 0o600);
-        if let Some(OpenBackend::OverlayFd(fd)) = fs.handles.lock().unwrap().remove(&fh) {
-            ov.close_overlay_fd(fd);
-        };
+        drop(fs.handles.write().unwrap().remove(&fh));
     }
 
     /// Regression: executables are allowed unless the user explicitly selects noexec.
     #[test]
     fn regression_fuse_setattr_mode_exec_mount_default() {
         for writable in [false, true] {
-            assert!(mount_config(writable, "")
+            assert!(mount_config(writable, "", !writable)
                 .mount_options
                 .contains(&MountOption::Exec));
-            let config = mount_config(writable, "noexec");
+            let config = mount_config(writable, "noexec", !writable);
             assert!(config.mount_options.contains(&MountOption::NoExec));
             assert!(!config.mount_options.contains(&MountOption::Exec));
         }
@@ -5780,8 +6780,8 @@ mod tests {
             .expect("rename over existing target");
 
         assert_eq!(fs.path_for_ino(src_ino).as_deref(), Some("/dst"));
-        assert_eq!(fs.path_to_ino.lock().unwrap().get("/dst"), Some(&src_ino));
-        assert!(!fs.path_to_ino.lock().unwrap().contains_key("/src"));
+        assert_eq!(fs.path_to_ino.read().unwrap().get("/dst"), Some(&src_ino));
+        assert!(!fs.path_to_ino.read().unwrap().contains_key("/src"));
         assert_eq!(
             fs.path_for_ino(dst_ino).as_deref(),
             Some(format!("\0stale-{dst_ino}").as_str())
@@ -5803,8 +6803,8 @@ mod tests {
         let names: Vec<String> = fs
             .list_mode_cached("/")
             .expect("list")
-            .into_iter()
-            .map(|(n, ..)| n)
+            .iter()
+            .map(|(n, ..)| n.clone())
             .collect();
         assert!(names.contains(&"dst".to_string()), "{names:?}");
         assert!(
@@ -5969,7 +6969,7 @@ mod tests {
             "precondition: new name not listed yet"
         );
         assert!(
-            fs.dir_cache.lock().unwrap().contains_key("/"),
+            fs.dir_cache.read().unwrap().contains_key("/"),
             "dir_cache must be primed for the invalidation regression"
         );
 
@@ -6135,12 +7135,12 @@ mod tests {
         };
         assert_eq!(
             fs.readdirplus_entry_ttl(&attr_for(S_IFREG, 5)),
-            TTL,
+            IMMUTABLE_RO_TTL,
             "nonzero dirent sizes must use kernel attr TTL so cat after find is cached"
         );
         assert_eq!(
             fs.readdirplus_entry_ttl(&attr_for(ratarmount_core::S_IFDIR, 0)),
-            TTL,
+            IMMUTABLE_RO_TTL,
             "directory dirents keep the TTL (size is not load-bearing for dirs)"
         );
         assert_eq!(
@@ -6214,7 +7214,7 @@ mod tests {
         );
         assert_eq!(
             fs.readdirplus_entry_ttl(&real_attr),
-            TTL,
+            IMMUTABLE_RO_TTL,
             "real sizes stay kernel-cached"
         );
     }
@@ -6893,12 +7893,11 @@ mod tests {
         }
     }
 
-    /// Flush `pending_inval`, then a sentinel inode, and return everything the
-    /// sink delivered before the sentinel.
+    /// Send a sentinel inode and return everything the sink delivered before it.
     fn flush_recorded(fs: &RatarmountFs, rx: &mpsc::Receiver<KernelInval>) -> Vec<KernelInval> {
-        fs.flush_kernel_invals();
-        fs.queue_kernel_inode(NOTIFIER_SENTINEL_INO);
-        fs.flush_kernel_invals();
+        let mut sentinel = Vec::new();
+        fs.queue_kernel_inode(&mut sentinel, NOTIFIER_SENTINEL_INO);
+        fs.flush_kernel_invals(sentinel);
         let deadline = Instant::now() + NOTIFIER_WAIT;
         let mut out = Vec::new();
         loop {
@@ -7042,8 +8041,9 @@ mod tests {
         let fs1 = Arc::clone(&fs);
         thread::spawn(move || {
             let _ = caller_tx.send(thread::current().id());
-            fs1.queue_kernel_inode(7);
-            fs1.flush_kernel_invals();
+            let mut invals = Vec::new();
+            fs1.queue_kernel_inode(&mut invals, 7);
+            fs1.flush_kernel_invals(invals);
             let _ = first_done_tx.send(());
         });
 
@@ -7067,8 +8067,9 @@ mod tests {
         // thread::spawn + recv_timeout, not std::thread::scope: scope joins the
         // caller even after a timeout panic, so a blocked flush would hang the test.
         thread::spawn(move || {
-            fs2.queue_kernel_inode(8);
-            fs2.flush_kernel_invals();
+            let mut invals = Vec::new();
+            fs2.queue_kernel_inode(&mut invals, 8);
+            fs2.flush_kernel_invals(invals);
             let _ = second_done_tx.send(());
         });
         second_done_rx
@@ -7295,7 +8296,8 @@ mod tests {
             "new overlay file has entry TTL 0"
         );
         // Same order as Filesystem::create: note, assign ino, reply TTL, flush.
-        fs.note_dir_changed(FUSE_ROOT_ID, "fresh.txt");
+        let mut invals = Vec::new();
+        fs.note_dir_changed(FUSE_ROOT_ID, "fresh.txt", &mut invals);
         let _ino = fs.ino_for_path_with_fi("/fresh.txt", Some(fi.clone()));
         fs.invalidate_dir_cache("/");
         let ttl = fs.reply_entry_ttl(FUSE_ROOT_ID, "fresh.txt", _ino, &fi);
@@ -7307,6 +8309,7 @@ mod tests {
                 .contains(&(FUSE_ROOT_ID, "fresh.txt".into())),
             "TTL 0 must not advertise the name"
         );
+        fs.flush_kernel_invals(invals);
         let batch = flush_recorded(&fs, &rec.rx);
         assert_eq!(batch, vec![KernelInval::Inode(FUSE_ROOT_ID)]);
         stop_recording(&fs, rec);
@@ -7352,7 +8355,9 @@ mod tests {
 
         ov.unlink("/m").expect("unlink");
         fs.invalidate_dir_cache("/");
-        fs.note_dir_changed(FUSE_ROOT_ID, "m");
+        let mut invals = Vec::new();
+        fs.note_dir_changed(FUSE_ROOT_ID, "m", &mut invals);
+        fs.flush_kernel_invals(invals);
         let batch = flush_recorded(&fs, &rec.rx);
         assert_eq!(
             batch,
@@ -7374,7 +8379,9 @@ mod tests {
         );
 
         ov.unlink("/m").expect("second unlink");
-        fs.note_dir_changed(FUSE_ROOT_ID, "m");
+        let mut invals = Vec::new();
+        fs.note_dir_changed(FUSE_ROOT_ID, "m", &mut invals);
+        fs.flush_kernel_invals(invals);
         let again = flush_recorded(&fs, &rec.rx);
         assert!(
             again.is_empty(),
@@ -7385,10 +8392,12 @@ mod tests {
         ov.close_overlay_fd(fd);
         let fi = fs.source.lookup("/m", 0).expect("recreated overlay fi");
         assert!(fs.attr_ttl_for_fi(&fi).is_zero());
-        fs.note_dir_changed(FUSE_ROOT_ID, "m");
+        let mut invals = Vec::new();
+        fs.note_dir_changed(FUSE_ROOT_ID, "m", &mut invals);
         let m_ino = fs.ino_for_path_with_fi("/m", Some(fi.clone()));
         let ttl = fs.reply_entry_ttl(FUSE_ROOT_ID, "m", m_ino, &fi);
         assert!(ttl.is_zero());
+        fs.flush_kernel_invals(invals);
         let created = flush_recorded(&fs, &rec.rx);
         assert!(
             created.is_empty(),
@@ -7483,13 +8492,20 @@ mod tests {
             .expect("lookup m");
         assert_eq!(ttl, TTL, "stable archive member is advertised for 60s");
 
-        fs.rename_paths(FUSE_ROOT_ID, "m", FUSE_ROOT_ID, "n", 0)
+        let mut invals = Vec::new();
+        fs.rename_paths_invals(FUSE_ROOT_ID, "m", FUSE_ROOT_ID, "n", 0, &mut invals)
             .expect("rename archive member");
         assert_eq!(
-            fs.pending_inval.lock().unwrap().len(),
+            invals.len(),
             3,
-            "queued, not sent, until the handler flushes after reply.ok()"
+            "queued in per-request batch, not sent, until the handler flushes after reply.ok()"
         );
+        assert_eq!(
+            rec.rx.try_recv(),
+            Err(mpsc::TryRecvError::Empty),
+            "nothing sent before post-reply flush"
+        );
+        fs.flush_kernel_invals(invals);
         let batch = flush_recorded(&fs, &rec.rx);
         assert_eq!(
             batch,
@@ -7567,8 +8583,8 @@ mod tests {
         let names = |dir: &str| -> Vec<String> {
             fs.list_mode_cached(dir)
                 .expect("list")
-                .into_iter()
-                .map(|(n, _, _)| n)
+                .iter()
+                .map(|(n, _, _)| n.clone())
                 .collect()
         };
         // Primes the 30s dir cache for /sub; the rename must invalidate it.
@@ -7656,25 +8672,16 @@ mod tests {
             OsStr::new("n"),
             0,
             |result| {
-                let queued = fs.pending_inval.lock().unwrap().len();
                 let sent = rec.rx.try_recv();
-                replied = Some((result, queued, sent));
+                replied = Some((result, sent));
             },
         );
-        let (result, queued, sent) = replied.expect("reply called");
+        let (result, sent) = replied.expect("reply called");
         assert_eq!(result, Ok(()));
-        assert_eq!(
-            queued, 3,
-            "invalidations are queued when the reply goes out"
-        );
         assert_eq!(
             sent,
             Err(mpsc::TryRecvError::Empty),
             "nothing sent before the reply"
-        );
-        assert!(
-            fs.pending_inval.lock().unwrap().is_empty(),
-            "rename_reply must flush after the reply"
         );
         assert_eq!(
             flush_recorded(&fs, &rec.rx),
@@ -7700,7 +8707,7 @@ mod tests {
             },
         );
         assert_eq!(missing, Some(Err(ENOENT)));
-        assert!(fs.pending_inval.lock().unwrap().is_empty());
+        assert!(flush_recorded(&fs, &rec.rx).is_empty());
         stop_recording(&fs, rec);
     }
 
@@ -7768,20 +8775,29 @@ mod tests {
             "sweep cleared the userspace cache"
         );
 
+        let mut invals = Vec::new();
         assert!(
-            fs.drop_stable_attr(child),
+            fs.drop_stable_attr(child, &mut invals),
             "kernel still holds the 60s attr"
         );
+        fs.flush_kernel_invals(invals);
         assert_eq!(
             flush_recorded(&fs, &rec.rx),
             vec![KernelInval::Inode(child)]
         );
-        assert!(!fs.drop_stable_attr(child), "consumed: no second Inode");
+        let mut invals = Vec::new();
+        assert!(
+            !fs.drop_stable_attr(child, &mut invals),
+            "consumed: no second Inode"
+        );
+        fs.flush_kernel_invals(invals);
         assert!(flush_recorded(&fs, &rec.rx).is_empty());
 
         let (ttl, _) = fs.getattr_reply(child).expect("getattr m");
         assert_eq!(ttl, TTL, "re-looked-up archive member is advertised again");
-        assert!(fs.drop_stable_attr(child));
+        let mut invals = Vec::new();
+        assert!(fs.drop_stable_attr(child, &mut invals));
+        fs.flush_kernel_invals(invals);
         assert_eq!(
             flush_recorded(&fs, &rec.rx),
             vec![KernelInval::Inode(child)]
@@ -7830,7 +8846,9 @@ mod tests {
         advance_generation(&fs, &gen);
         assert!(fs.cached_fi(sub).is_none());
 
-        fs.note_dir_changed(sub, "new");
+        let mut invals = Vec::new();
+        fs.note_dir_changed(sub, "new", &mut invals);
+        fs.flush_kernel_invals(invals);
         let batch = flush_recorded(&fs, &rec.rx);
         assert!(batch.contains(&KernelInval::Inode(sub)), "{batch:?}");
         stop_recording(&fs, rec);
@@ -7849,7 +8867,9 @@ mod tests {
         let (ttl, _) = fs.getattr_reply(child).expect("getattr n");
         assert!(ttl.is_zero(), "copied-up member is overlay-backed");
         assert!(!fs.attr_advertised.lock().unwrap().contains(&child));
-        assert!(!fs.drop_stable_attr(child));
+        let mut invals = Vec::new();
+        assert!(!fs.drop_stable_attr(child, &mut invals));
+        fs.flush_kernel_invals(invals);
         assert!(flush_recorded(&fs, &rec.rx).is_empty());
         stop_recording(&fs, rec);
 
@@ -7858,7 +8878,7 @@ mod tests {
             None,
         );
         let (ttl, _) = ro.getattr_reply(FUSE_ROOT_ID).expect("getattr root");
-        assert_eq!(ttl, TTL);
+        assert_eq!(ttl, IMMUTABLE_RO_TTL);
         ro.lookup_entry(FUSE_ROOT_ID, OsStr::new("m")).expect("m");
         assert!(ro.attr_advertised.lock().unwrap().is_empty());
     }
@@ -7883,7 +8903,8 @@ mod tests {
         let fi = fs.source.lookup("/new.txt", 0).expect("overlay fi");
         assert!(!file_info_attr_stable(&fi));
         // create() notes the directory before the new inode exists.
-        fs.note_dir_changed(FUSE_ROOT_ID, "new.txt");
+        let mut invals = Vec::new();
+        fs.note_dir_changed(FUSE_ROOT_ID, "new.txt", &mut invals);
         let child = fs.ino_for_path_with_fi("/new.txt", Some(fi.clone()));
         fs.invalidate_dir_cache("/");
         let ttl = fs.reply_entry_ttl(FUSE_ROOT_ID, "new.txt", child, &fi);
@@ -7893,6 +8914,7 @@ mod tests {
             "overlay child keeps no fat FileInfo"
         );
         assert_ne!(child, FUSE_ROOT_ID);
+        fs.flush_kernel_invals(invals);
         let create_batch = flush_recorded(&fs, &rec.rx);
         assert_eq!(
             create_batch,
@@ -7902,7 +8924,9 @@ mod tests {
 
         ov.unlink("/new.txt").expect("unlink");
         fs.invalidate_dir_cache("/");
-        fs.note_dir_changed(FUSE_ROOT_ID, "new.txt");
+        let mut invals = Vec::new();
+        fs.note_dir_changed(FUSE_ROOT_ID, "new.txt", &mut invals);
+        fs.flush_kernel_invals(invals);
         let batch = flush_recorded(&fs, &rec.rx);
         assert!(
             batch.iter().all(|item| match item {
@@ -7958,8 +8982,8 @@ mod tests {
     }
 
     fn overlay_fd_of(fs: &RatarmountFs, fh: u64) -> i32 {
-        match fs.handles.lock().unwrap().get(&fh) {
-            Some(OpenBackend::OverlayFd(fd)) => *fd,
+        match fs.handles.read().unwrap().get(&fh) {
+            Some(OpenBackend::OverlayFd(handle)) => handle.as_raw_fd(),
             _ => panic!("fh {fh} is not an overlay fd"),
         }
     }
@@ -8250,7 +9274,7 @@ mod tests {
         let (fh, flags) = fs
             .open_inode(dst_ino, libc::O_RDONLY)
             .expect("reopen parked");
-        assert_eq!(flags, 0);
+        assert_eq!(flags, FopenFlags::FOPEN_NOFLUSH.bits());
         assert_eq!(fs.test_read(fh, 0, 32).unwrap(), b"old-dest");
         assert_eq!(fs.open_inode(dst_ino, libc::O_RDWR).unwrap_err(), EACCES);
         assert_eq!(fs.open_inode(dst_ino, libc::O_WRONLY).unwrap_err(), EACCES);
@@ -8301,7 +9325,7 @@ mod tests {
             .open_inode(final_ino, libc::O_RDONLY)
             .expect("open final before rename");
         assert!(matches!(
-            fs.handles.lock().unwrap().get(&fh_before),
+            fs.handles.read().unwrap().get(&fh_before),
             Some(OpenBackend::Source { .. })
         ));
 
@@ -8318,7 +9342,10 @@ mod tests {
         let (fh_detached, flags) = fs
             .open_inode(final_ino, libc::O_RDONLY)
             .expect("open detached archive id");
-        assert_eq!(flags, FopenFlags::FOPEN_KEEP_CACHE.bits());
+        assert_eq!(
+            flags,
+            (FopenFlags::FOPEN_KEEP_CACHE | FopenFlags::FOPEN_NOFLUSH).bits()
+        );
         let (keep_ino, _, _) = fs
             .lookup_entry(FUSE_ROOT_ID, OsStr::new("keep"))
             .expect("keep");
@@ -8442,7 +9469,7 @@ mod tests {
             .expect("file over symlink");
         assert!(fs
             .inodes
-            .lock()
+            .read()
             .unwrap()
             .get(&link_ino)
             .is_some_and(|e| { e.detached.as_ref().is_some_and(|d| d.fd.is_none()) }));
@@ -8489,8 +9516,9 @@ mod tests {
         assert_eq!(counter.load(Ordering::SeqCst), 1);
     }
 
-    /// Regression (#88): FORGET of a still-linked file down to 0 keeps the
-    /// inode. The next lookup reuses it.
+    /// Regression (#88 + inode reclamation): partial FORGET keeps a still-linked
+    /// inode; final FORGET to 0 reclaims it from `inodes` and `path_to_ino`, and
+    /// a subsequent lookup allocates a fresh inode at nlookup 1.
     #[test]
     fn forget_partial_keeps_still_linked_inode() {
         let (_dir, ov, fs) = overlay_fs_for_rename();
@@ -8501,16 +9529,19 @@ mod tests {
         fs.forget_nlookup(ino, 1);
         assert_eq!(fs.nlookup_of(ino), Some(1));
         assert_eq!(fs.path_for_ino(ino).as_deref(), Some("/p"));
-        assert_eq!(fs.path_to_ino.lock().unwrap().get("/p"), Some(&ino));
+        assert_eq!(fs.path_to_ino.read().unwrap().get("/p"), Some(&ino));
 
         fs.forget_nlookup(ino, 1);
-        assert_eq!(fs.nlookup_of(ino), Some(0));
-        assert_eq!(fs.path_for_ino(ino).as_deref(), Some("/p"));
-        assert_eq!(fs.path_to_ino.lock().unwrap().get("/p"), Some(&ino));
+        assert_eq!(fs.nlookup_of(ino), None);
+        assert!(fs.path_for_ino(ino).is_none());
+        assert!(fs.path_to_ino.read().unwrap().get("/p").is_none());
 
+        // Stable 52-bit st_ino: re-lookup after reclamation returns the exact
+        // same inode number with top 12 bits clear (overlayfs xino-safe).
         let (again, _, _) = fs.lookup_entry(FUSE_ROOT_ID, OsStr::new("p")).unwrap();
         assert_eq!(again, ino);
-        assert_eq!(fs.nlookup_of(ino), Some(1));
+        assert_eq!(again >> 52, 0);
+        assert_eq!(fs.nlookup_of(again), Some(1));
     }
 
     /// Regression (#88): create after unlink allocates a new nodeid. The
@@ -8614,7 +9645,7 @@ mod tests {
         fs.remove_entry(FUSE_ROOT_ID, OsStr::new("new"), false)
             .expect("unlink");
         assert!(fs.lookup_entry(FUSE_ROOT_ID, OsStr::new("new")).is_none());
-        assert!(fs.path_to_ino.lock().unwrap().get("/new").is_none());
+        assert!(fs.path_to_ino.read().unwrap().get("/new").is_none());
         assert_detached_held(&fs, ino, 2);
         assert_eq!(counter.load(Ordering::SeqCst), 0, "parked fd still open");
 
@@ -8664,7 +9695,7 @@ mod tests {
 
     /// Inode entry, parked fd, and `last_fi` are still stored at `nlookup`.
     fn assert_detached_held(fs: &RatarmountFs, ino: u64, nlookup: u64) {
-        let inodes = fs.inodes.lock().unwrap();
+        let inodes = fs.inodes.read().unwrap();
         let ent = inodes.get(&ino).expect("inode entry stays");
         assert_eq!(ent.nlookup, nlookup);
         assert_eq!(ent.path, format!("\0stale-{ino}"));
@@ -8677,17 +9708,17 @@ mod tests {
         assert_eq!(attr.nlink, 0);
     }
 
-    /// Regression (#88): root starts at nlookup 1 and is never removed.
-    /// `readdirplus_fill` (the body of `Filesystem::readdirplus`) leaves each
-    /// child at 0 and does not bump root. A lookup bumps that child; FORGET
-    /// then brings it back to 0 and keeps the entry.
+    /// Regression: root starts at nlookup 1 and is never removed.
+    /// `readdirplus_fill` bumps each accepted non-`.`/`..` child's nlookup by 1
+    /// (matching Linux FUSE's READDIRPLUS contract) and does not bump root.
+    /// A lookup bumps again; FORGET back to 0 reclaims the non-detached child.
     #[test]
-    fn nlookup_root_starts_at_one_and_readdirplus_does_not_bump_children() {
+    fn nlookup_root_starts_at_one_and_readdirplus_bumps_accepted_children() {
         let (_dir, ov, fs) = overlay_fs_for_rename();
         assert_eq!(fs.nlookup_of(FUSE_ROOT_ID), Some(1));
         overlay_write_new(&ov, "/c", b"c");
         assert!(
-            fs.path_to_ino.lock().unwrap().get("/c").is_none(),
+            fs.path_to_ino.read().unwrap().get("/c").is_none(),
             "readdirplus must be what allocates the child"
         );
 
@@ -8707,7 +9738,11 @@ mod tests {
             if name == "." || name == ".." {
                 continue;
             }
-            assert_eq!(fs.nlookup_of(*cino), Some(0), "readdirplus bumped {name}");
+            assert_eq!(
+                fs.nlookup_of(*cino),
+                Some(1),
+                "readdirplus must bump accepted {name} by 1"
+            );
         }
         assert_eq!(
             fs.nlookup_of(FUSE_ROOT_ID),
@@ -8721,11 +9756,14 @@ mod tests {
 
         let (id, _, _) = fs.lookup_entry(FUSE_ROOT_ID, OsStr::new("c")).unwrap();
         assert_eq!(id, child);
-        assert_eq!(fs.nlookup_of(child), Some(1));
+        assert_eq!(fs.nlookup_of(child), Some(2));
         fs.forget_nlookup(child, 1);
-        assert_eq!(fs.nlookup_of(child), Some(0));
+        assert_eq!(fs.nlookup_of(child), Some(1));
         assert_eq!(fs.path_for_ino(child).as_deref(), Some("/c"));
-        assert_eq!(fs.path_to_ino.lock().unwrap().get("/c"), Some(&child));
+        assert_eq!(fs.path_to_ino.read().unwrap().get("/c"), Some(&child));
+        fs.forget_nlookup(child, 1);
+        assert_eq!(fs.nlookup_of(child), None);
+        assert!(fs.path_to_ino.read().unwrap().get("/c").is_none());
     }
 
     /// Regression (#88): macOS must not set a soft NOFILE of RLIM_INFINITY.
@@ -9018,10 +10056,10 @@ mod tests {
                 },
             )
             .unwrap();
-        assert!(!activity_mount_config(false, "", true)
+        assert!(!activity_mount_config(false, "", true, false)
             .mount_options
             .contains(&MountOption::RO));
-        assert!(activity_mount_config(false, "", false)
+        assert!(activity_mount_config(false, "", false, true)
             .mount_options
             .contains(&MountOption::RO));
         assert_eq!(
@@ -9139,6 +10177,800 @@ mod tests {
             readonly.symlink_entry(1, OsStr::new("link"), Path::new("target")),
             Err(EROFS)
         ));
+    }
+
+    /// Regression: `readdirplus_fill` bumps `nlookup` only for accepted non-`.`/`..`
+    /// entries (not when reply buffer is full) and paginates from `offset` without
+    /// allocating/re-resolving skipped prefix entries.
+    #[test]
+    fn regression_readdirplus_nlookup_full_buffer_and_linear_pagination() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = Arc::new(EmptyBase) as Arc<dyn MountSource>;
+        let ov = Arc::new(crate::test_overlay::new_overlay(base, dir.path()).expect("overlay"));
+        for i in 0..8 {
+            overlay_write_new(&ov, &format!("/f{i:02}"), b"x");
+        }
+        let fs = RatarmountFs::new(
+            Arc::clone(&ov) as Arc<dyn MountSource>,
+            Some(Arc::clone(&ov)),
+        );
+
+        // Simulate a buffer that accepts `.`, `..`, and only the first 2 children,
+        // then returns `true` (buffer full) on the 3rd child.
+        let mut accepted = Vec::new();
+        let mut rejected_ino = None;
+        let (path, total) = fs
+            .readdirplus_fill(FUSE_ROOT_ID, 0, |cino, off, name, _ttl, _attr| {
+                if accepted.len() >= 4 {
+                    rejected_ino = Some((cino, name.to_string(), off));
+                    return true;
+                }
+                accepted.push((cino, name.to_string(), off));
+                false
+            })
+            .expect("page 1");
+        assert_eq!(path, "/");
+        assert_eq!(total, 8);
+        assert_eq!(accepted.len(), 4);
+        let (rej_ino, rej_name, _) = rejected_ino.expect("third child rejected on full buffer");
+        assert_eq!(
+            fs.nlookup_of(rej_ino),
+            None,
+            "rejected entry {rej_name} must roll back pre-bumped nlookup and leave no orphan"
+        );
+        for (cino, name, _) in &accepted {
+            if name == "." || name == ".." {
+                assert_eq!(fs.nlookup_of(FUSE_ROOT_ID), Some(1));
+            } else {
+                assert_eq!(fs.nlookup_of(*cino), Some(1), "accepted {name}");
+            }
+        }
+
+        // Paginate from offset 6 on a fresh fs: entries 0..4 must never be allocated
+        // in `path_to_ino` (proving O(N) pagination slices before `ino_for_path`).
+        let fs2 = RatarmountFs::new(
+            Arc::clone(&ov) as Arc<dyn MountSource>,
+            Some(Arc::clone(&ov)),
+        );
+        let mut tail = Vec::new();
+        let (_, total2) = fs2
+            .readdirplus_fill(FUSE_ROOT_ID, 6, |cino, off, name, _ttl, _attr| {
+                tail.push((cino, name.to_string(), off));
+                false
+            })
+            .expect("page tail");
+        assert_eq!(total2, 8);
+        assert_eq!(tail.len(), 4); // 8 entries, offset 6 = skip ., .., and 4 children -> 4 left
+        let allocated = fs2.path_to_ino.read().unwrap().len();
+        assert_eq!(
+            allocated, 5,
+            "only root + 4 tail entries should be allocated (not skipped prefix)"
+        );
+
+        // Past-EOF offset returns empty immediately without allocating any child.
+        let fs3 = RatarmountFs::new(
+            Arc::clone(&ov) as Arc<dyn MountSource>,
+            Some(Arc::clone(&ov)),
+        );
+        let mut eof = Vec::new();
+        fs3.readdirplus_fill(FUSE_ROOT_ID, 20, |cino, off, name, _ttl, _attr| {
+            eof.push((cino, name.to_string(), off));
+            false
+        })
+        .expect("eof");
+        assert!(eof.is_empty());
+        assert_eq!(fs3.path_to_ino.read().unwrap().len(), 1);
+    }
+
+    /// Regression: `forget_batch_pairs` reclaims non-detached inodes at nlookup 0
+    /// (cleaning `inodes`, `path_to_ino`, `attr_advertised`, `entry_advertised`)
+    /// while preserving partial-forget inodes and root inode 1.
+    #[test]
+    fn regression_batch_forget_reclaims_non_detached_inodes_and_keeps_root() {
+        let (_dir, fs) = readable_members_fs(&["a", "b"]);
+        let (ino_a, _, _) = fs.lookup_entry(FUSE_ROOT_ID, OsStr::new("a")).unwrap();
+        let (ino_b, _, _) = fs.lookup_entry(FUSE_ROOT_ID, OsStr::new("b")).unwrap();
+        fs.lookup_entry(FUSE_ROOT_ID, OsStr::new("b")).unwrap();
+        assert_eq!(fs.nlookup_of(ino_a), Some(1));
+        assert_eq!(fs.nlookup_of(ino_b), Some(2));
+        assert!(fs.attr_advertised.lock().unwrap().contains(&ino_a));
+        assert!(fs
+            .entry_advertised
+            .lock()
+            .unwrap()
+            .contains(&(FUSE_ROOT_ID, "a".into())));
+
+        fs.forget_batch_pairs(&[(FUSE_ROOT_ID, 1), (ino_a, 1), (ino_b, 1)]);
+
+        // Root stays in the table even at nlookup 0.
+        assert_eq!(fs.nlookup_of(FUSE_ROOT_ID), Some(0));
+        assert_eq!(fs.path_for_ino(FUSE_ROOT_ID).as_deref(), Some("/"));
+        // ino_a hit 0 -> fully reclaimed.
+        assert_eq!(fs.nlookup_of(ino_a), None);
+        assert!(fs.path_for_ino(ino_a).is_none());
+        assert!(fs.path_to_ino.read().unwrap().get("/a").is_none());
+        assert!(!fs.attr_advertised.lock().unwrap().contains(&ino_a));
+        assert!(!fs
+            .entry_advertised
+            .lock()
+            .unwrap()
+            .contains(&(FUSE_ROOT_ID, "a".into())));
+        // ino_b dropped from 2 -> 1 -> kept.
+        assert_eq!(fs.nlookup_of(ino_b), Some(1));
+        assert_eq!(fs.path_to_ino.read().unwrap().get("/b"), Some(&ino_b));
+    }
+
+    /// Regression: `readahead_fill_with` reuses its heap buffer in place across
+    /// sequential window refills without reallocating per window.
+    #[test]
+    fn regression_readahead_buffer_reused_in_place() {
+        let body: Vec<u8> = (0..(128 * 1024)).map(|i| (i % 251) as u8).collect();
+        let mut reader = io::Cursor::new(body.clone());
+        let mut state = ReadaheadState::default();
+        let window_size = 16 * 1024usize;
+        let read_size = 4096usize;
+
+        let mut first_ptr = None;
+        let mut refills = 0usize;
+        let mut off = 0u64;
+        while (off as usize) < body.len() {
+            let mut got = Vec::new();
+            readahead_fill_with(
+                &mut reader,
+                &mut state,
+                window_size,
+                off,
+                read_size,
+                |slice| got.extend_from_slice(slice),
+            )
+            .unwrap();
+            let end = ((off as usize) + read_size).min(body.len());
+            assert_eq!(got, &body[off as usize..end]);
+            let guard = state.window.lock().unwrap();
+            if let Some(w) = guard.as_ref() {
+                let ptr = w.data.as_ptr();
+                if let Some(prev) = first_ptr {
+                    assert_eq!(ptr, prev, "readahead window must reuse allocation in place");
+                } else {
+                    first_ptr = Some(ptr);
+                }
+                if off == w.start {
+                    refills += 1;
+                }
+            }
+            off += read_size as u64;
+        }
+        assert!(first_ptr.is_some());
+        assert!(
+            refills >= 4,
+            "expected multiple sequential refills, got {refills}"
+        );
+    }
+
+    /// Regression: expired `dir_cache` entries are pruned so cache size stays bounded.
+    #[test]
+    fn regression_dir_cache_prunes_expired_entries() {
+        let (_dir, ov, fs) = overlay_fs_for_rename();
+        overlay_write_new(&ov, "/item", b"1");
+        let stale_at = Instant::now() - DIR_CACHE_TTL - Duration::from_secs(1);
+        {
+            let mut cache = fs.dir_cache.write().unwrap();
+            for i in 0..DIR_CACHE_PRUNE_THRESHOLD {
+                cache.insert(
+                    format!("/expired/{i}"),
+                    DirCacheEntry {
+                        entries: Arc::new(Vec::new()),
+                        at: stale_at,
+                    },
+                );
+            }
+        }
+        assert_eq!(
+            fs.dir_cache.read().unwrap().len(),
+            DIR_CACHE_PRUNE_THRESHOLD
+        );
+        let listed = fs.list_mode_cached("/").expect("list root");
+        assert!(listed.iter().any(|(n, ..)| n == "item"));
+        assert_eq!(
+            fs.dir_cache.read().unwrap().len(),
+            1,
+            "expired dir_cache entries must be pruned on insert"
+        );
+    }
+
+    /// Regression: multi-threaded FUSE operations (concurrent lookups, creates,
+    /// writes, reads, unlinks, forgets, and parked-fd getattr/open racing with
+    /// final forget) must not deadlock, panic, or leak/UAF parked fds, and
+    /// per-request invalidation batches remain isolated between concurrent threads.
+    #[test]
+    fn regression_multithreaded_fuse_ops_parked_fd_and_inval_isolation() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = Arc::new(ReadableMembers(vec![
+            ("m1".into(), stable_tar_fi(4)),
+            ("m2".into(), stable_tar_fi(4)),
+        ])) as Arc<dyn MountSource>;
+        let ov = Arc::new(crate::test_overlay::new_overlay(base, dir.path()).expect("overlay"));
+        let fs = Arc::new(RatarmountFs::new(
+            Arc::clone(&ov) as Arc<dyn MountSource>,
+            Some(Arc::clone(&ov)),
+        ));
+        let rec = attach_recording(&fs);
+        fs.getattr_reply(FUSE_ROOT_ID).unwrap();
+        let (m1, _, _) = fs.lookup_entry(FUSE_ROOT_ID, OsStr::new("m1")).unwrap();
+        let (m2, _, _) = fs.lookup_entry(FUSE_ROOT_ID, OsStr::new("m2")).unwrap();
+
+        // Isolation check: thread A runs rename_paths_invals (unflushed) while
+        // thread B flushes its own empty batch; thread A's invalidations must NOT
+        // be delivered until thread A flushes them itself.
+        let mut invals_a = Vec::new();
+        fs.rename_paths_invals(
+            FUSE_ROOT_ID,
+            "m1",
+            FUSE_ROOT_ID,
+            "m1_moved",
+            0,
+            &mut invals_a,
+        )
+        .unwrap();
+        assert!(!invals_a.is_empty());
+        fs.flush_kernel_invals(Vec::new());
+        assert_eq!(
+            rec.rx.try_recv(),
+            Err(mpsc::TryRecvError::Empty),
+            "another thread's flush must not send thread A's pre-reply invalidations"
+        );
+        fs.flush_kernel_invals(invals_a);
+        let delivered = flush_recorded(&fs, &rec.rx);
+        assert!(delivered.contains(&KernelInval::Inode(m1)));
+        assert!(!delivered.contains(&KernelInval::Inode(m2)));
+        stop_recording(&fs, rec);
+
+        // Concurrent workload: multiple threads create/write/read/lookup/unlink/forget
+        // while another thread races getattr_reply + open_inode on a detaching inode.
+        let barrier = Arc::new(std::sync::Barrier::new(5));
+        let handles: Vec<_> = (0..4)
+            .map(|tid| {
+                let fs = Arc::clone(&fs);
+                let barrier = Arc::clone(&barrier);
+                thread::spawn(move || {
+                    barrier.wait();
+                    for i in 0..25 {
+                        let name = format!("t{tid}_{i}");
+                        let os = OsStr::new(&name);
+                        let (_, attr, fh) = fs.create_entry(FUSE_ROOT_ID, os, 0o644).unwrap();
+                        let ino = attr.ino.0;
+                        assert_eq!(fs.write_handle(ino, fh, 0, b"hello").unwrap(), 5);
+                        assert_eq!(fs.test_read(fh, 0, 16).unwrap(), b"hello");
+                        let _ = fs.lookup_entry(FUSE_ROOT_ID, os);
+                        let _ = fs.getattr_reply(ino);
+                        drop(fs.handles.write().unwrap().remove(&fh));
+                        fs.remove_entry(FUSE_ROOT_ID, os, false).unwrap();
+                        fs.forget_nlookup(ino, 2);
+                    }
+                })
+            })
+            .collect();
+        let fs_racer = Arc::clone(&fs);
+        let barrier_racer = Arc::clone(&barrier);
+        let racer = thread::spawn(move || {
+            barrier_racer.wait();
+            for i in 0..25 {
+                let name = format!("park_{i}");
+                let os = OsStr::new(&name);
+                let (_, attr, fh) = fs_racer.create_entry(FUSE_ROOT_ID, os, 0o644).unwrap();
+                let ino = attr.ino.0;
+                fs_racer.write_handle(ino, fh, 0, b"parked").unwrap();
+                drop(fs_racer.handles.write().unwrap().remove(&fh));
+                fs_racer.remove_entry(FUSE_ROOT_ID, os, false).unwrap();
+                // Race getattr + open against final forget using Arc<ParkedFd>.
+                let fs_g = Arc::clone(&fs_racer);
+                let g = thread::spawn(move || {
+                    let _ = fs_g.getattr_reply(ino);
+                    if let Ok((rfh, _)) = fs_g.open_inode(ino, libc::O_RDONLY) {
+                        let _ = fs_g.test_read(rfh, 0, 16);
+                        drop(fs_g.handles.write().unwrap().remove(&rfh));
+                    }
+                });
+                fs_racer.forget_nlookup(ino, 1);
+                g.join().unwrap();
+            }
+        });
+        for h in handles {
+            h.join().unwrap();
+        }
+        racer.join().unwrap();
+    }
+
+    /// Regression: `FUSE_NO_OPEN_SUPPORT` stateless reads (`fh == 0`) cache
+    /// bounded `SourceReadState` entries, serve sequential reads cleanly, and
+    /// evict on `forget_nlookup`.
+    #[test]
+    fn regression_no_open_stateless_read_and_eviction() {
+        let base = Arc::new(ReadableMembers(vec![
+            ("a".into(), stable_tar_fi(16)),
+            ("empty".into(), stable_tar_fi(0)),
+        ])) as Arc<dyn MountSource>;
+        let fs = RatarmountFs::with_readahead(base, None, 4096);
+        let (ino_a, _, ttl_a) = fs.lookup_entry(FUSE_ROOT_ID, OsStr::new("a")).unwrap();
+        assert_eq!(ttl_a, IMMUTABLE_RO_TTL);
+        let (ino_empty, _, _) = fs.lookup_entry(FUSE_ROOT_ID, OsStr::new("empty")).unwrap();
+
+        let mut invals = Vec::new();
+        let first = fs
+            .read_no_open_with(ino_a, 0, 8, &mut invals, |s| s.to_vec())
+            .unwrap();
+        assert_eq!(first, b"aaaaaaaa");
+        assert!(invals.is_empty());
+        assert_eq!(fs.no_open_readers.lock().unwrap().len(), 1);
+        let second = fs
+            .read_no_open_with(ino_a, 8, 8, &mut invals, |s| s.to_vec())
+            .unwrap();
+        assert_eq!(second, b"aaaaaaaa");
+        assert_eq!(fs.no_open_readers.lock().unwrap().len(), 1);
+
+        let empty = fs
+            .read_no_open_with(ino_empty, 0, 16, &mut invals, |s| s.to_vec())
+            .unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(fs.no_open_readers.lock().unwrap().len(), 1);
+
+        fs.forget_nlookup(ino_a, 1);
+        assert!(fs.no_open_readers.lock().unwrap().is_empty());
+    }
+
+    /// Regression (B1): `readdirplus_fill` must NEVER advertise a positive TTL
+    /// with fabricated parent `mtime`/`uid`/`gid`. Only children whose real
+    /// `FileInfo` is already cached may receive a positive TTL (with real child attrs).
+    #[test]
+    fn regression_readdirplus_never_caches_fabricated_parent_metadata() {
+        let mut child_fi = stable_tar_fi(12);
+        child_fi.mtime = 999_999.0;
+        child_fi.uid = 4242;
+        child_fi.gid = 4343;
+        let base = Arc::new(ReadableMembers(vec![("py.py".into(), child_fi.clone())]))
+            as Arc<dyn MountSource>;
+        let fs = RatarmountFs::new(base, None);
+
+        // Before lookup: child has no cached real FileInfo -> TTL MUST be 0.
+        let mut uncached = None;
+        fs.readdirplus_fill(FUSE_ROOT_ID, 0, |cino, _off, name, ttl, attr| {
+            if name == "py.py" {
+                uncached = Some((cino, *ttl, *attr));
+            }
+            false
+        })
+        .unwrap();
+        let (cino, ttl_uncached, _) = uncached.expect("py.py listed");
+        assert_eq!(
+            ttl_uncached,
+            Duration::ZERO,
+            "uncached readdirplus child must not cache fabricated parent mtime/uid/gid"
+        );
+        fs.forget_nlookup(cino, 1);
+
+        // After lookup caches real FileInfo: readdirplus uses real child mtime/uid/gid and TTL.
+        let (looked_ino, _, _) = fs.lookup_entry(FUSE_ROOT_ID, OsStr::new("py.py")).unwrap();
+        let mut cached = None;
+        fs.readdirplus_fill(FUSE_ROOT_ID, 0, |cino, _off, name, ttl, attr| {
+            if name == "py.py" {
+                cached = Some((cino, *ttl, *attr));
+            }
+            false
+        })
+        .unwrap();
+        let (cino2, ttl_cached, attr_cached) = cached.expect("py.py listed cached");
+        assert_eq!(cino2, looked_ino);
+        assert_eq!(ttl_cached, IMMUTABLE_RO_TTL);
+        assert_eq!(attr_cached.uid, 4242);
+        assert_eq!(attr_cached.gid, 4343);
+        assert_eq!(attr_cached.mtime, UNIX_EPOCH + Duration::from_secs(999_999));
+    }
+
+    /// Regression (B7): virtual `/.ratarmount-control/*` files under
+    /// `FUSE_NO_OPEN_SUPPORT` bypass `no_open_readers`, fire fresh callbacks
+    /// on every read (e.g. `unmount` / `status`), carry TTL 0, and queue
+    /// `KernelInval::Inode` so kernel page cache never serves stale control output.
+    #[test]
+    fn regression_control_files_never_stale_under_no_open_support() {
+        use ratarmount_compositing::{ControlFolderMountSource, ControlFolderOptions};
+        let unmount_calls = Arc::new(AtomicUsize::new(0));
+        let status_calls = Arc::new(AtomicUsize::new(0));
+        let u = Arc::clone(&unmount_calls);
+        let s = Arc::clone(&status_calls);
+        let inner =
+            Arc::new(ReadableMembers(vec![("a".into(), stable_tar_fi(4))])) as Arc<dyn MountSource>;
+        let ctrl = ControlFolderMountSource::new(
+            inner,
+            ControlFolderOptions::enabled().with_on_unmount(Arc::new(move || {
+                u.fetch_add(1, Ordering::SeqCst);
+            })),
+        )
+        .with_on_status(Some(Arc::new(move || {
+            let n = s.fetch_add(1, Ordering::SeqCst) + 1;
+            format!("tick={n}\n")
+        })));
+        let fs = RatarmountFs::new(Arc::new(ctrl), None);
+        let rec = attach_recording(&fs);
+
+        let (ctrl_dir, _, ctrl_dir_ttl) = fs
+            .lookup_entry(FUSE_ROOT_ID, OsStr::new(".ratarmount-control"))
+            .unwrap();
+        assert_eq!(ctrl_dir_ttl, Duration::ZERO);
+        let (unmount_ino, _, unmount_ttl) =
+            fs.lookup_entry(ctrl_dir, OsStr::new("unmount")).unwrap();
+        assert_eq!(unmount_ttl, Duration::ZERO);
+        let (status_ino, _, status_ttl) = fs.lookup_entry(ctrl_dir, OsStr::new("status")).unwrap();
+        assert_eq!(status_ttl, Duration::ZERO);
+
+        for round in 1..=2 {
+            let mut invals = Vec::new();
+            let body = fs
+                .read_no_open_with(unmount_ino, 0, 64, &mut invals, |b| b.to_vec())
+                .unwrap();
+            assert_eq!(body, b"ok\n");
+            assert_eq!(unmount_calls.load(Ordering::SeqCst), round);
+            assert_eq!(invals, vec![KernelInval::Inode(unmount_ino)]);
+            assert!(
+                fs.no_open_readers.lock().unwrap().is_empty(),
+                "control files must never populate no_open_readers"
+            );
+
+            let mut s_invals = Vec::new();
+            let s1 = fs
+                .read_no_open_with(status_ino, 0, 4096, &mut s_invals, |b| {
+                    String::from_utf8(b.to_vec()).unwrap()
+                })
+                .unwrap();
+            assert!(s1.contains("tick="), "{s1}");
+            assert_eq!(s_invals, vec![KernelInval::Inode(status_ino)]);
+        }
+        stop_recording(&fs, rec);
+    }
+
+    /// Regression (O2): `readahead_bytes == 0` reuses `ReadaheadState::scratch`
+    /// across sequential reads without reallocating per read.
+    #[test]
+    fn regression_zero_readahead_reuses_scratch_buffer() {
+        let body: Vec<u8> = (0..(64 * 1024)).map(|i| (i % 199) as u8).collect();
+        let mut reader = io::Cursor::new(body.clone());
+        let mut state = ReadaheadState::default();
+        let mut first_ptr = None;
+        for chunk in 0..8u64 {
+            let off = chunk * 4096;
+            let got =
+                readahead_fill_with(&mut reader, &mut state, 0, off, 4096, |s| s.to_vec()).unwrap();
+            assert_eq!(got, &body[off as usize..(off as usize + 4096)]);
+            let ptr = state.scratch.as_ptr();
+            if let Some(prev) = first_ptr {
+                assert_eq!(ptr, prev, "scratch buffer must be reused in place");
+            } else {
+                first_ptr = Some(ptr);
+            }
+        }
+    }
+
+    /// Regression (alpha-GB10 profile): negotiating `FUSE_NO_OPEN_SUPPORT` and
+    /// `FUSE_NO_OPENDIR_SUPPORT` in `FUSE_INIT` is not enough on Linux — the
+    /// daemon must reply `-ENOSYS` to the first `FUSE_OPEN` / `FUSE_OPENDIR` so
+    /// the kernel latches `fc->no_open = 1` (with `FOPEN_KEEP_CACHE`) and
+    /// `fc->no_opendir = 1` (with `FOPEN_CACHE_DIR | FOPEN_KEEP_CACHE`).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn regression_real_kernel_no_open_and_no_opendir_engage() {
+        if !Path::new("/dev/fuse").exists() {
+            eprintln!("skip: /dev/fuse unavailable");
+            return;
+        }
+        if preflight_mount_backend().is_err() {
+            eprintln!("skip: libfuse3/fusermount3 unavailable");
+            return;
+        }
+        let mnt_dir = tempfile::tempdir().unwrap();
+        let mnt = mnt_dir.path().to_path_buf();
+        let base = Arc::new(ReadableMembers(vec![(
+            "hello.txt".into(),
+            stable_tar_fi(16),
+        )])) as Arc<dyn MountSource>;
+        let fs = RatarmountFs::new(base, None).with_passthrough(PassthroughOptions {
+            mode: PassthroughMode::Off,
+            ..Default::default()
+        });
+        let open_calls = Arc::clone(&fs.test_open_calls);
+        let opendir_calls = Arc::clone(&fs.test_opendir_calls);
+        let read_calls = Arc::clone(&fs.test_read_calls);
+
+        let config = mount_config(false, "", true);
+        let (guard, session) = match mount_session(fs, &mnt, config) {
+            Ok(pair) => pair,
+            Err(e) => {
+                eprintln!("skip: FUSE mount unavailable: {e}");
+                return;
+            }
+        };
+        let worker = thread::spawn(move || {
+            let res = fuse_session_result(session.run());
+            drop(guard);
+            res
+        });
+
+        let result = std::panic::catch_unwind(|| {
+            for _ in 0..25 {
+                let bytes = std::fs::read(mnt.join("hello.txt")).expect("read hello.txt");
+                assert_eq!(bytes, vec![b'a'; 16]);
+            }
+            for _ in 0..25 {
+                let names: Vec<String> = std::fs::read_dir(&mnt)
+                    .expect("read_dir")
+                    .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect();
+                assert_eq!(names, vec!["hello.txt"]);
+            }
+        });
+
+        let _ = unmount(&mnt).or_else(|_| unmount_lazy(&mnt));
+        worker.join().unwrap().unwrap();
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
+        }
+
+        let opens = open_calls.load(Ordering::SeqCst);
+        let opendirs = opendir_calls.load(Ordering::SeqCst);
+        let reads = read_calls.load(Ordering::SeqCst);
+        assert_eq!(
+            opens, 1,
+            "expected exactly 1 FUSE_OPEN (ENOSYS probe) across 25 opens, got {opens}"
+        );
+        assert_eq!(
+            opendirs, 1,
+            "expected exactly 1 FUSE_OPENDIR (ENOSYS probe) across 25 readdirs, got {opendirs}"
+        );
+        assert_eq!(
+            reads, 1,
+            "expected exactly 1 cold FUSE_READ (24 page-cache hits) across 25 reads, got {reads}"
+        );
+    }
+
+    /// Regression (Keystone #1): default multi-threaded FUSE dispatch (`n_threads > 1`
+    /// with `clone_fd`) is enabled ONLY on Linux for immutable, read-only, unjournaled
+    /// mounts; writable overlays, journaled mounts, and mutable RO sources stay serial.
+    #[test]
+    fn regression_fuse_mount_config_multithreaded_only_for_immutable_ro_unjournaled() {
+        let ro_immut = activity_mount_config(false, "", false, true);
+        #[cfg(target_os = "linux")]
+        {
+            let threads = ro_immut.n_threads.expect("linux n_threads");
+            assert!((2..=4).contains(&threads), "n_threads={threads}");
+            assert!(ro_immut.clone_fd);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert_eq!(ro_immut.n_threads, Some(1));
+            assert!(!ro_immut.clone_fd);
+        }
+        assert!(ro_immut.mount_options.contains(&MountOption::RO));
+
+        // Writable overlay, journaled RO, journaled RW, and mutable RO sources all stay serial.
+        for (label, cfg) in [
+            ("writable", activity_mount_config(true, "", false, false)),
+            (
+                "writable_even_if_flag_true",
+                activity_mount_config(true, "", false, true),
+            ),
+            (
+                "journaled_ro",
+                activity_mount_config(false, "", true, false),
+            ),
+            (
+                "journaled_ro_even_if_flag_true",
+                activity_mount_config(false, "", true, true),
+            ),
+            (
+                "mutable_ro_folder",
+                activity_mount_config(false, "", false, false),
+            ),
+            ("mount_config_writable", mount_config(true, "", true)),
+            ("mount_config_mutable_ro", mount_config(false, "", false)),
+        ] {
+            assert_eq!(cfg.n_threads, Some(1), "{label} must stay single-threaded");
+            assert!(!cfg.clone_fd, "{label} must keep clone_fd = false");
+        }
+    }
+
+    /// Regression (Keystone #2): forced 52-bit `st_ino` hash collision resolves
+    /// cleanly via linear probing across lookup, forget, and relookup (including
+    /// wrap-around at `STABLE_INO_MASK` without colliding with reserved 0/1).
+    #[test]
+    fn regression_fuse_st_ino_forced_collision_lookup_forget_relookup() {
+        let base = Arc::new(ReadableMembers(vec![
+            ("alpha".into(), stable_tar_fi(5)),
+            ("beta".into(), stable_tar_fi(9)),
+            ("wrap1".into(), stable_tar_fi(3)),
+            ("wrap2".into(), stable_tar_fi(4)),
+        ])) as Arc<dyn MountSource>;
+        let fs = RatarmountFs::new(base, None);
+        *fs.test_ino_hash_override.lock().unwrap() = Some(Box::new(|path: &str| match path {
+            "/alpha" | "/beta" => 0x12345,
+            "/wrap1" | "/wrap2" => STABLE_INO_MASK,
+            other => stable_ino_for_path(other),
+        }));
+
+        // 1. Both colliding paths resolve to distinct live inodes with accurate metadata.
+        let (ino_a, attr_a, _) = fs.lookup_entry(FUSE_ROOT_ID, OsStr::new("alpha")).unwrap();
+        let (ino_b, attr_b, _) = fs.lookup_entry(FUSE_ROOT_ID, OsStr::new("beta")).unwrap();
+        assert_eq!(ino_a, 0x12345);
+        assert_eq!(ino_b, 0x12346);
+        assert_eq!(attr_a.size, 5);
+        assert_eq!(attr_b.size, 9);
+        assert_eq!(fs.path_for_ino(ino_a).as_deref(), Some("/alpha"));
+        assert_eq!(fs.path_for_ino(ino_b).as_deref(), Some("/beta"));
+        assert_eq!(fs.nlookup_of(ino_a), Some(1));
+        assert_eq!(fs.nlookup_of(ino_b), Some(1));
+
+        // 2. Forgetting the primary slot reclaims `/alpha` without disturbing `/beta`.
+        fs.forget_nlookup(ino_a, 1);
+        assert_eq!(fs.nlookup_of(ino_a), None);
+        assert!(fs.path_for_ino(ino_a).is_none());
+        assert!(fs.path_to_ino.read().unwrap().get("/alpha").is_none());
+        assert_eq!(fs.nlookup_of(ino_b), Some(1));
+        assert_eq!(fs.path_for_ino(ino_b).as_deref(), Some("/beta"));
+        assert_eq!(fs.path_to_ino.read().unwrap().get("/beta"), Some(&ino_b));
+
+        // 3. Re-lookup `/alpha` reclaims its deterministic slot; `/beta` keeps its probed slot.
+        let (ino_a2, _, _) = fs.lookup_entry(FUSE_ROOT_ID, OsStr::new("alpha")).unwrap();
+        let (ino_b2, _, _) = fs.lookup_entry(FUSE_ROOT_ID, OsStr::new("beta")).unwrap();
+        assert_eq!(ino_a2, 0x12345);
+        assert_eq!(ino_b2, 0x12346);
+        assert_eq!(fs.nlookup_of(ino_a2), Some(1));
+        assert_eq!(fs.nlookup_of(ino_b2), Some(2));
+
+        // 4. Wrap-around at STABLE_INO_MASK wraps cleanly to 2 (skipping 0 and root 1).
+        let (ino_w1, _, _) = fs.lookup_entry(FUSE_ROOT_ID, OsStr::new("wrap1")).unwrap();
+        let (ino_w2, _, _) = fs.lookup_entry(FUSE_ROOT_ID, OsStr::new("wrap2")).unwrap();
+        assert_eq!(ino_w1, STABLE_INO_MASK);
+        assert_eq!(ino_w2, 2);
+
+        // 5. Final forgets drain every non-root inode cleanly.
+        fs.forget_batch_pairs(&[(ino_a2, 1), (ino_b2, 2), (ino_w1, 1), (ino_w2, 1)]);
+        assert_eq!(fs.inodes.read().unwrap().len(), 1);
+        assert_eq!(fs.path_to_ino.read().unwrap().len(), 1);
+    }
+
+    /// Regression (Keystone #4): replacing or unlinking an immutable archive's
+    /// path on disk while mounted does not affect reads through the open-fd-backed
+    /// `MountSource` (the mounted archive pins its original inode).
+    #[test]
+    fn regression_fuse_immutable_archive_survives_path_replacement() {
+        use std::os::unix::fs::FileExt;
+        struct PinnedFileSource {
+            file: Arc<std::fs::File>,
+            len_a: u64,
+            len_b: u64,
+        }
+        struct SliceReader {
+            file: Arc<std::fs::File>,
+            start: u64,
+            len: u64,
+            pos: u64,
+        }
+        impl io::Read for SliceReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.pos >= self.len {
+                    return Ok(0);
+                }
+                let want = (self.len - self.pos).min(buf.len() as u64) as usize;
+                let n = self.file.read_at(&mut buf[..want], self.start + self.pos)?;
+                self.pos += n as u64;
+                Ok(n)
+            }
+        }
+        impl io::Seek for SliceReader {
+            fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+                let next = match pos {
+                    io::SeekFrom::Start(n) => n as i64,
+                    io::SeekFrom::End(n) => self.len as i64 + n,
+                    io::SeekFrom::Current(n) => self.pos as i64 + n,
+                };
+                if next < 0 {
+                    return Err(io::Error::new(ErrorKind::InvalidInput, "negative seek"));
+                }
+                self.pos = next as u64;
+                Ok(self.pos)
+            }
+        }
+        impl MountSource for PinnedFileSource {
+            fn list(&self, path: &str) -> Option<ListResult> {
+                (path == "/").then(|| {
+                    let mut m = BTreeMap::new();
+                    m.insert("a.txt".into(), self.lookup("/a.txt", 0).unwrap());
+                    m.insert("b.txt".into(), self.lookup("/b.txt", 0).unwrap());
+                    ListResult::Infos(m)
+                })
+            }
+            fn lookup(&self, path: &str, _: i32) -> Option<FileInfo> {
+                match path {
+                    "/" => Some(ratarmount_core::create_root_file_info()),
+                    "/a.txt" => Some(stable_tar_fi(self.len_a)),
+                    "/b.txt" => {
+                        let mut fi = stable_tar_fi(self.len_b);
+                        fi.userdata = vec![UserData::Other("b".into())];
+                        Some(fi)
+                    }
+                    _ => None,
+                }
+            }
+            fn open(
+                &self,
+                fi: &FileInfo,
+                _: i32,
+            ) -> io::Result<Box<dyn ratarmount_core::ArchiveRead>> {
+                let is_b = fi
+                    .userdata
+                    .iter()
+                    .any(|u| matches!(u, UserData::Other(s) if s == "b"));
+                Ok(Box::new(SliceReader {
+                    file: Arc::clone(&self.file),
+                    start: if is_b { self.len_a } else { 0 },
+                    len: if is_b { self.len_b } else { self.len_a },
+                    pos: 0,
+                }))
+            }
+            fn is_immutable(&self) -> bool {
+                true
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let archive_path = dir.path().join("archive.bin");
+        let body_a = b"ORIGINAL-MEMBER-A";
+        let body_b = b"ORIGINAL-MEMBER-B-UNCACHED";
+        let mut combined = Vec::new();
+        combined.extend_from_slice(body_a);
+        combined.extend_from_slice(body_b);
+        std::fs::write(&archive_path, &combined).unwrap();
+        let pinned = Arc::new(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .open(&archive_path)
+                .unwrap(),
+        );
+        let src = Arc::new(PinnedFileSource {
+            file: pinned,
+            len_a: body_a.len() as u64,
+            len_b: body_b.len() as u64,
+        }) as Arc<dyn MountSource>;
+        let fs = RatarmountFs::new(src, None);
+
+        // Read member A before replacing the path on disk.
+        let (ino_a, _, ttl_a) = fs.lookup_entry(FUSE_ROOT_ID, OsStr::new("a.txt")).unwrap();
+        assert_eq!(ttl_a, IMMUTABLE_RO_TTL);
+        let mut invals = Vec::new();
+        let before = fs
+            .read_no_open_with(ino_a, 0, 64, &mut invals, |s| s.to_vec())
+            .unwrap();
+        assert_eq!(before, body_a);
+
+        // Atomically replace the archive path on disk via rename, then unlink it.
+        let replacement = dir.path().join("replacement.bin");
+        std::fs::write(&replacement, b"COMPLETELY-DIFFERENT-NEW-ARCHIVE").unwrap();
+        std::fs::rename(&replacement, &archive_path).unwrap();
+        assert_eq!(
+            std::fs::read(&archive_path).unwrap(),
+            b"COMPLETELY-DIFFERENT-NEW-ARCHIVE"
+        );
+        std::fs::remove_file(&archive_path).unwrap();
+        assert!(!archive_path.exists());
+
+        // Both already-read member A and never-read member B still serve original pinned bytes.
+        let after_a = fs
+            .read_no_open_with(ino_a, 0, 64, &mut invals, |s| s.to_vec())
+            .unwrap();
+        assert_eq!(after_a, body_a);
+        let (ino_b, _, ttl_b) = fs.lookup_entry(FUSE_ROOT_ID, OsStr::new("b.txt")).unwrap();
+        assert_eq!(ttl_b, IMMUTABLE_RO_TTL);
+        let after_b = fs
+            .read_no_open_with(ino_b, 0, 64, &mut invals, |s| s.to_vec())
+            .unwrap();
+        assert_eq!(after_b, body_b);
     }
 }
 
@@ -9358,10 +11190,10 @@ mod sandbox_attr_tests {
         let fs = RatarmountFs::new(ov.clone(), Some(ov))
             .with_attribute_mapping(AttributeMapping::parse("uid=12345,gid=23456").unwrap());
         let (ino, _, _) = fs.lookup_entry(FUSE_ROOT_ID, OsStr::new("member")).unwrap();
-        fs.handles
-            .lock()
-            .unwrap()
-            .insert(77, OpenBackend::OverlayFd(fd));
+        fs.handles.write().unwrap().insert(
+            77,
+            OpenBackend::OverlayFd(OverlayHandle::from_raw_fd(fd, None)),
+        );
         // Model an already-held descriptor whose name disappeared before the
         // request; the replacement path must never authorize the old inode.
         std::fs::remove_file(directory.path().join("member")).unwrap();

@@ -932,370 +932,377 @@ pub fn open_nested_fn(options: OpenOptions) -> OpenNestedFn {
 /// Other formats fail so AutoMount can fall back to materializing a temp file
 /// and [`open_nested_fn`].
 pub fn open_nested_reader_fn(options: OpenOptions) -> OpenNestedReaderFn {
-    Arc::new(move |mut reader, label, ctx| {
-        use std::io::{Read, Seek, SeekFrom};
+    Arc::new(move |reader, label, ctx| {
+        // Arbitrary parent-member / remote readers are not guaranteed to be
+        // fd-pinned local files; cap immutability fail-closed at the choke point.
+        open_nested_reader_inner(reader, label, &options, &ctx)
+            .map(|src| constrain_immutability(src, false))
+    })
+}
 
-        let mut opts = options.clone();
-        // Nested indexes cannot live next to a virtual label. Use compact-only
-        // file table (string pool + SoA) — no SQLite `files` store for nested.
-        opts.index_file_path = None;
-        opts.index_folders.clear();
-        opts.write_index = false;
-        opts.index_in_memory = false;
-        opts.index_compact_only = true;
-        opts.clear_index_cache = true;
-        opts.index_build.cancel = None;
+fn open_nested_reader_inner(
+    mut reader: Box<dyn ratarmount_core::ArchiveRead>,
+    label: &Path,
+    options: &OpenOptions,
+    ctx: &NestedOpenContext,
+) -> std::io::Result<Arc<dyn MountSource>> {
+    use std::io::{Read, Seek, SeekFrom};
 
-        let mut magic = [0u8; 512];
-        let n = reader.read(&mut magic).map_err(std::io::Error::other)?;
-        reader
-            .seek(SeekFrom::Start(0))
-            .map_err(std::io::Error::other)?;
-        let head = &magic[..n];
+    let mut opts = options.clone();
+    // Nested indexes cannot live next to a virtual label. Use compact-only
+    // file table (string pool + SoA) — no SQLite `files` store for nested.
+    opts.index_file_path = None;
+    opts.index_folders.clear();
+    opts.write_index = false;
+    opts.index_in_memory = false;
+    opts.index_compact_only = true;
+    opts.clear_index_cache = true;
+    opts.index_build.cancel = None;
+
+    let mut magic = [0u8; 512];
+    let n = reader.read(&mut magic).map_err(std::io::Error::other)?;
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(std::io::Error::other)?;
+    let head = &magic[..n];
+    log::debug!(
+        "nested reader open: label={} magic_len={n} passwords={}",
+        label.display(),
+        opts.passwords.len()
+    );
+
+    // 7z magic (not covered by probe_archive_magic)
+    if head.len() >= 6 && &head[..6] == b"7z\xBC\xAF'\x1C" {
         log::debug!(
-            "nested reader open: label={} magic_len={n} passwords={}",
+            "nested reader open: {} detected as 7z (passwords={})",
             label.display(),
             opts.passwords.len()
         );
+        return open_nested_7z_with_durable(reader, label, &opts, ctx);
+    }
 
-        // 7z magic (not covered by probe_archive_magic)
-        if head.len() >= 6 && &head[..6] == b"7z\xBC\xAF'\x1C" {
-            log::debug!(
-                "nested reader open: {} detected as 7z (passwords={})",
-                label.display(),
-                opts.passwords.len()
-            );
-            return open_nested_7z_with_durable(reader, label, &opts, &ctx);
+    // Unix ar
+    #[cfg(feature = "ar")]
+    if head.len() >= 8 && &head[..8] == b"!<arch>\n" {
+        return open_nested_ar_with_durable(reader, label, &opts, ctx);
+    }
+
+    // XAR
+    #[cfg(feature = "xar")]
+    if head.len() >= 4 && &head[..4] == b"xar!" {
+        return map_nested_open("XAR", label, || {
+            XarMountSource::open_from_reader(reader, label, None, &opts, VERSION)
+        });
+    }
+
+    // CAB (MSCF); LZX returns UnsupportedCompression → AutoMount temp spool → libarchive
+    #[cfg(feature = "cab")]
+    if head.len() >= 4 && &head[..4] == b"MSCF" {
+        return map_nested_open("CAB", label, || {
+            CabMountSource::open_from_reader(reader, label, None, &opts, VERSION, true)
+        });
+    }
+
+    // Unencrypted SQLAR / SQLite header
+    #[cfg(feature = "sqlar")]
+    if head.len() >= 16 && &head[..16] == b"SQLite format 3\0" {
+        return map_nested_open("SQLAR", label, || {
+            SqlarMountSource::open_from_reader(reader, label, &opts)
+        });
+    }
+
+    // CPIO newc/crc/odc (ASCII) or binary magic
+    #[cfg(feature = "cpio")]
+    if head_looks_like_cpio(head) {
+        return open_nested_cpio_with_durable(reader, label, &opts, ctx);
+    }
+
+    // WARC
+    #[cfg(feature = "warc")]
+    if head.len() >= 5 && &head[..5] == b"WARC/" {
+        return map_nested_open("WARC", label, || {
+            WarcMountSource::open_from_reader(reader, label, None, &opts, VERSION)
+        });
+    }
+
+    match probe_archive_magic(head) {
+        "gzip" => return open_nested_gzip_tar(reader, label, &opts),
+        "zstd" => {
+            return open_nested_seekable_tar(
+                reader,
+                label,
+                &opts,
+                "zstd",
+                opts.threads_for("zstd"),
+                |r, thr, lab| {
+                    open_seekable_zstd_with_threads_from_reader(r, thr, lab)
+                        .map_err(|e| std::io::Error::other(e.to_string()))
+                },
+            )
         }
-
-        // Unix ar
-        #[cfg(feature = "ar")]
-        if head.len() >= 8 && &head[..8] == b"!<arch>\n" {
-            return open_nested_ar_with_durable(reader, label, &opts, &ctx);
+        "bzip2" => {
+            return open_nested_seekable_tar(
+                reader,
+                label,
+                &opts,
+                "bzip2",
+                opts.threads_for("bzip2"),
+                |r, thr, lab| {
+                    open_seekable_bzip2_with_threads_from_reader(r, thr, lab)
+                        .map_err(|e| std::io::Error::other(e.to_string()))
+                },
+            )
         }
+        "xz" => {
+            return open_nested_seekable_tar(
+                reader,
+                label,
+                &opts,
+                "xz",
+                opts.threads_for("xz"),
+                |r, thr, lab| {
+                    open_seekable_xz_with_threads_from_reader(r, thr, lab)
+                        .map_err(|e| std::io::Error::other(e.to_string()))
+                },
+            )
+        }
+        "zip" => {
+            return open_nested_zip_with_durable(reader, label, &opts, ctx);
+        }
+        "tar" => {
+            return open_nested_tar_with_durable(reader, label, &opts, ctx);
+        }
+        _ => {}
+    }
 
-        // XAR
-        #[cfg(feature = "xar")]
-        if head.len() >= 4 && &head[..4] == b"xar!" {
-            return map_nested_open("XAR", label, || {
-                XarMountSource::open_from_reader(reader, label, None, &opts, VERSION)
+    // Uncompressed TAR by name (no ustar magic in first 512 — rare)
+    if name_suggests_plain_tar(label) {
+        return open_nested_tar_with_durable(reader, label, &opts, ctx);
+    }
+
+    // UDF VRS (NSR02/NSR03) before ISO CD001 so mixed discs stay UDF-primary.
+    #[cfg(feature = "udf")]
+    {
+        let looks_udf = name_suggests_ext(label, &["udf"]) || looks_like_udf_reader(&mut reader);
+        let _ = reader.seek(SeekFrom::Start(0));
+        if looks_udf {
+            return map_nested_open("UDF", label, || {
+                UdfMountSource::open_from_reader(reader, label)
             });
         }
+    }
 
-        // CAB (MSCF); LZX returns UnsupportedCompression → AutoMount temp spool → libarchive
-        #[cfg(feature = "cab")]
-        if head.len() >= 4 && &head[..4] == b"MSCF" {
-            return map_nested_open("CAB", label, || {
-                CabMountSource::open_from_reader(reader, label, None, &opts, VERSION, true)
+    // ISO 9660: PVD at sector 16 (beyond first 512 bytes) — probe stream or name
+    #[cfg(feature = "iso9660")]
+    {
+        let looks_iso = name_suggests_iso(label)
+            || ratarmount_formats_iso9660::looks_like_iso9660_reader(&mut reader);
+        let _ = reader.seek(SeekFrom::Start(0));
+        if looks_iso {
+            return map_nested_open("ISO9660", label, || {
+                Iso9660MountSource::open_from_reader(reader, label, None, &opts, VERSION)
             });
         }
+    }
 
-        // Unencrypted SQLAR / SQLite header
-        #[cfg(feature = "sqlar")]
-        if head.len() >= 16 && &head[..16] == b"SQLite format 3\0" {
-            return map_nested_open("SQLAR", label, || {
-                SqlarMountSource::open_from_reader(reader, label, &opts)
+    // ASAR: extension (header sniff needs full parse; name is the nested-open trigger)
+    #[cfg(feature = "asar")]
+    if name_suggests_asar(label) {
+        return map_nested_open("ASAR", label, || {
+            AsarMountSource::open_from_reader(reader, label, None, &opts, VERSION, true)
+        });
+    }
+
+    // WARC / CPIO by extension when magic was missed
+    #[cfg(feature = "warc")]
+    if name_suggests_ext(label, &["warc"]) {
+        return map_nested_open("WARC", label, || {
+            WarcMountSource::open_from_reader(reader, label, None, &opts, VERSION)
+        });
+    }
+    #[cfg(feature = "cpio")]
+    if name_suggests_ext(label, &["cpio"]) {
+        return map_nested_open("CPIO", label, || {
+            CpioMountSource::open_from_reader(reader, label, None, &opts, VERSION)
+        });
+    }
+    #[cfg(feature = "ar")]
+    if name_suggests_ext(label, &["ar", "a"]) {
+        return map_nested_open("AR", label, || {
+            ArMountSource::open_from_reader(reader, label, None, &opts, VERSION)
+        });
+    }
+    #[cfg(feature = "xar")]
+    if name_suggests_ext(label, &["xar"]) {
+        return map_nested_open("XAR", label, || {
+            XarMountSource::open_from_reader(reader, label, None, &opts, VERSION)
+        });
+    }
+    #[cfg(feature = "cab")]
+    if name_suggests_ext(label, &["cab"]) {
+        return map_nested_open("CAB", label, || {
+            CabMountSource::open_from_reader(reader, label, None, &opts, VERSION, true)
+        });
+    }
+    #[cfg(feature = "sqlar")]
+    if name_suggests_ext(label, &["sqlar"]) {
+        return map_nested_open("SQLAR", label, || {
+            SqlarMountSource::open_from_reader(reader, label, &opts)
+        });
+    }
+
+    // FAT image: boot-sector probe or name (`.img` only if probe matches — ISO checked above)
+    #[cfg(feature = "fat")]
+    {
+        let looks_fat = name_suggests_ext(label, &["fat", "vfat", "fat12", "fat16", "fat32"])
+            || looks_like_fat_reader(&mut reader);
+        let _ = reader.seek(SeekFrom::Start(0));
+        if looks_fat {
+            return map_nested_open("FAT", label, || {
+                FatMountSource::open_from_reader(reader, label)
             });
         }
+    }
 
-        // CPIO newc/crc/odc (ASCII) or binary magic
-        #[cfg(feature = "cpio")]
-        if head_looks_like_cpio(head) {
-            return open_nested_cpio_with_durable(reader, label, &opts, &ctx);
-        }
-
-        // WARC
-        #[cfg(feature = "warc")]
-        if head.len() >= 5 && &head[..5] == b"WARC/" {
-            return map_nested_open("WARC", label, || {
-                WarcMountSource::open_from_reader(reader, label, None, &opts, VERSION)
+    // Superfloppy FS magics at offset 0 immediately after FAT (K7b), before Block.
+    #[cfg(feature = "exfat")]
+    {
+        let looks_exfat =
+            name_suggests_ext(label, &["exfat"]) || looks_like_exfat_reader(&mut reader);
+        let _ = reader.seek(SeekFrom::Start(0));
+        if looks_exfat {
+            return map_nested_open("exFAT", label, || {
+                ExfatMountSource::open_from_reader(reader, label)
             });
         }
-
-        match probe_archive_magic(head) {
-            "gzip" => return open_nested_gzip_tar(reader, label, &opts),
-            "zstd" => {
-                return open_nested_seekable_tar(
-                    reader,
-                    label,
-                    &opts,
-                    "zstd",
-                    opts.threads_for("zstd"),
-                    |r, thr, lab| {
-                        open_seekable_zstd_with_threads_from_reader(r, thr, lab)
-                            .map_err(|e| std::io::Error::other(e.to_string()))
-                    },
-                )
-            }
-            "bzip2" => {
-                return open_nested_seekable_tar(
-                    reader,
-                    label,
-                    &opts,
-                    "bzip2",
-                    opts.threads_for("bzip2"),
-                    |r, thr, lab| {
-                        open_seekable_bzip2_with_threads_from_reader(r, thr, lab)
-                            .map_err(|e| std::io::Error::other(e.to_string()))
-                    },
-                )
-            }
-            "xz" => {
-                return open_nested_seekable_tar(
-                    reader,
-                    label,
-                    &opts,
-                    "xz",
-                    opts.threads_for("xz"),
-                    |r, thr, lab| {
-                        open_seekable_xz_with_threads_from_reader(r, thr, lab)
-                            .map_err(|e| std::io::Error::other(e.to_string()))
-                    },
-                )
-            }
-            "zip" => {
-                return open_nested_zip_with_durable(reader, label, &opts, &ctx);
-            }
-            "tar" => {
-                return open_nested_tar_with_durable(reader, label, &opts, &ctx);
-            }
-            _ => {}
-        }
-
-        // Uncompressed TAR by name (no ustar magic in first 512 — rare)
-        if name_suggests_plain_tar(label) {
-            return open_nested_tar_with_durable(reader, label, &opts, &ctx);
-        }
-
-        // UDF VRS (NSR02/NSR03) before ISO CD001 so mixed discs stay UDF-primary.
-        #[cfg(feature = "udf")]
-        {
-            let looks_udf =
-                name_suggests_ext(label, &["udf"]) || looks_like_udf_reader(&mut reader);
-            let _ = reader.seek(SeekFrom::Start(0));
-            if looks_udf {
-                return map_nested_open("UDF", label, || {
-                    UdfMountSource::open_from_reader(reader, label)
-                });
-            }
-        }
-
-        // ISO 9660: PVD at sector 16 (beyond first 512 bytes) — probe stream or name
-        #[cfg(feature = "iso9660")]
-        {
-            let looks_iso = name_suggests_iso(label)
-                || ratarmount_formats_iso9660::looks_like_iso9660_reader(&mut reader);
-            let _ = reader.seek(SeekFrom::Start(0));
-            if looks_iso {
-                return map_nested_open("ISO9660", label, || {
-                    Iso9660MountSource::open_from_reader(reader, label, None, &opts, VERSION)
-                });
-            }
-        }
-
-        // ASAR: extension (header sniff needs full parse; name is the nested-open trigger)
-        #[cfg(feature = "asar")]
-        if name_suggests_asar(label) {
-            return map_nested_open("ASAR", label, || {
-                AsarMountSource::open_from_reader(reader, label, None, &opts, VERSION, true)
+    }
+    #[cfg(feature = "ntfs")]
+    {
+        let looks_ntfs = name_suggests_ext(label, &["ntfs"]) || looks_like_ntfs_reader(&mut reader);
+        let _ = reader.seek(SeekFrom::Start(0));
+        if looks_ntfs {
+            return map_nested_open("NTFS", label, || {
+                NtfsMountSource::open_from_reader(reader, label)
             });
         }
+    }
 
-        // WARC / CPIO by extension when magic was missed
-        #[cfg(feature = "warc")]
-        if name_suggests_ext(label, &["warc"]) {
-            return map_nested_open("WARC", label, || {
-                WarcMountSource::open_from_reader(reader, label, None, &opts, VERSION)
+    // SquashFS: magic at 0 (or AppImage-style scan); classic LZMA fails → temp spool
+    #[cfg(feature = "squashfs")]
+    {
+        let looks_sqfs = name_suggests_ext(label, &["squashfs", "sqfs", "snap"])
+            || looks_like_squashfs_reader(&mut reader);
+        let _ = reader.seek(SeekFrom::Start(0));
+        if looks_sqfs {
+            return map_nested_open("SquashFS", label, || {
+                SquashFsMountSource::open_from_reader(reader, label)
             });
         }
-        #[cfg(feature = "cpio")]
-        if name_suggests_ext(label, &["cpio"]) {
-            return map_nested_open("CPIO", label, || {
-                CpioMountSource::open_from_reader(reader, label, None, &opts, VERSION)
+    }
+
+    // EXT2/3/4: superblock magic @ 1024+0x38; pure fail → temp spool / debugfs path
+    #[cfg(feature = "ext4")]
+    {
+        let looks_ext4 = name_suggests_ext(label, &["ext2", "ext3", "ext4", "ext4img"])
+            || looks_like_ext4_reader(&mut reader);
+        let _ = reader.seek(SeekFrom::Start(0));
+        if looks_ext4 {
+            return map_nested_open("EXT4", label, || {
+                Ext4MountSource::open_from_reader(reader, label)
             });
         }
-        #[cfg(feature = "ar")]
-        if name_suggests_ext(label, &["ar", "a"]) {
-            return map_nested_open("AR", label, || {
-                ArMountSource::open_from_reader(reader, label, None, &opts, VERSION)
+    }
+
+    #[cfg(feature = "dmg")]
+    {
+        let looks_dmg = name_suggests_ext(label, &["dmg"]) || looks_like_dmg_reader(&mut reader);
+        let _ = reader.seek(SeekFrom::Start(0));
+        if looks_dmg {
+            return map_nested_open("DMG", label, || {
+                DmgMountSource::open_from_reader(reader, label)
             });
         }
-        #[cfg(feature = "xar")]
-        if name_suggests_ext(label, &["xar"]) {
-            return map_nested_open("XAR", label, || {
-                XarMountSource::open_from_reader(reader, label, None, &opts, VERSION)
+    }
+    #[cfg(feature = "wim")]
+    {
+        let looks_wim = name_suggests_ext(label, &["wim"]) || looks_like_wim_reader(&mut reader);
+        let _ = reader.seek(SeekFrom::Start(0));
+        if looks_wim {
+            return map_nested_open("WIM", label, || {
+                WimMountSource::open_from_reader(reader, label)
             });
         }
-        #[cfg(feature = "cab")]
-        if name_suggests_ext(label, &["cab"]) {
-            return map_nested_open("CAB", label, || {
-                CabMountSource::open_from_reader(reader, label, None, &opts, VERSION, true)
+    }
+    #[cfg(feature = "block")]
+    {
+        let looks_block =
+            name_suggests_ext(label, &["gpt"]) || looks_like_block_reader(&mut reader);
+        let _ = reader.seek(SeekFrom::Start(0));
+        if looks_block {
+            return map_nested_open("GPT/MBR", label, || {
+                BlockMountSource::open_from_reader(reader, label)
             });
         }
-        #[cfg(feature = "sqlar")]
-        if name_suggests_ext(label, &["sqlar"]) {
-            return map_nested_open("SQLAR", label, || {
-                SqlarMountSource::open_from_reader(reader, label, &opts)
+    }
+    #[cfg(feature = "qcow2")]
+    {
+        let looks_qcow2 =
+            name_suggests_ext(label, &["qcow2", "qcow"]) || looks_like_qcow2_reader(&mut reader);
+        let _ = reader.seek(SeekFrom::Start(0));
+        if looks_qcow2 {
+            return map_nested_open("QCOW2", label, || {
+                Qcow2MountSource::open_from_reader(reader, label)
             });
         }
+    }
+    #[cfg(feature = "vhd")]
+    {
+        let looks_vhd = name_suggests_ext(label, &["vhd", "vhdx"])
+            || looks_like_vhd_or_vhdx_reader(&mut reader);
+        let _ = reader.seek(SeekFrom::Start(0));
+        if looks_vhd {
+            return map_nested_open("VHD", label, || {
+                VhdMountSource::open_from_reader(reader, label)
+            });
+        }
+    }
+    #[cfg(feature = "vmdk")]
+    {
+        let looks_vmdk = name_suggests_ext(label, &["vmdk"]) || looks_like_vmdk_reader(&mut reader);
+        let _ = reader.seek(SeekFrom::Start(0));
+        if looks_vmdk {
+            return map_nested_open("VMDK", label, || {
+                VmdkMountSource::open_from_reader(reader, label)
+            });
+        }
+    }
 
-        // FAT image: boot-sector probe or name (`.img` only if probe matches — ISO checked above)
-        #[cfg(feature = "fat")]
-        {
-            let looks_fat = name_suggests_ext(label, &["fat", "vfat", "fat12", "fat16", "fat32"])
-                || looks_like_fat_reader(&mut reader);
-            let _ = reader.seek(SeekFrom::Start(0));
-            if looks_fat {
-                return map_nested_open("FAT", label, || {
-                    FatMountSource::open_from_reader(reader, label)
-                });
-            }
+    #[cfg(feature = "tensors")]
+    {
+        let looks_tensors = head.starts_with(b"GGUF")
+            || head.starts_with(b"FUGG")
+            || name_suggests_ext(label, &["safetensors", "gguf"])
+            || looks_like_safetensors_reader(&mut reader);
+        reader.seek(SeekFrom::Start(0))?;
+        if looks_tensors {
+            return map_nested_open("Tensors", label, || {
+                TensorsMountSource::open_from_reader(reader, label, None, &opts, VERSION)
+            });
         }
+    }
 
-        // Superfloppy FS magics at offset 0 immediately after FAT (K7b), before Block.
-        #[cfg(feature = "exfat")]
-        {
-            let looks_exfat =
-                name_suggests_ext(label, &["exfat"]) || looks_like_exfat_reader(&mut reader);
-            let _ = reader.seek(SeekFrom::Start(0));
-            if looks_exfat {
-                return map_nested_open("exFAT", label, || {
-                    ExfatMountSource::open_from_reader(reader, label)
-                });
-            }
-        }
-        #[cfg(feature = "ntfs")]
-        {
-            let looks_ntfs =
-                name_suggests_ext(label, &["ntfs"]) || looks_like_ntfs_reader(&mut reader);
-            let _ = reader.seek(SeekFrom::Start(0));
-            if looks_ntfs {
-                return map_nested_open("NTFS", label, || {
-                    NtfsMountSource::open_from_reader(reader, label)
-                });
-            }
-        }
-
-        // SquashFS: magic at 0 (or AppImage-style scan); classic LZMA fails → temp spool
-        #[cfg(feature = "squashfs")]
-        {
-            let looks_sqfs = name_suggests_ext(label, &["squashfs", "sqfs", "snap"])
-                || looks_like_squashfs_reader(&mut reader);
-            let _ = reader.seek(SeekFrom::Start(0));
-            if looks_sqfs {
-                return map_nested_open("SquashFS", label, || {
-                    SquashFsMountSource::open_from_reader(reader, label)
-                });
-            }
-        }
-
-        // EXT2/3/4: superblock magic @ 1024+0x38; pure fail → temp spool / debugfs path
-        #[cfg(feature = "ext4")]
-        {
-            let looks_ext4 = name_suggests_ext(label, &["ext2", "ext3", "ext4", "ext4img"])
-                || looks_like_ext4_reader(&mut reader);
-            let _ = reader.seek(SeekFrom::Start(0));
-            if looks_ext4 {
-                return map_nested_open("EXT4", label, || {
-                    Ext4MountSource::open_from_reader(reader, label)
-                });
-            }
-        }
-
-        #[cfg(feature = "dmg")]
-        {
-            let looks_dmg =
-                name_suggests_ext(label, &["dmg"]) || looks_like_dmg_reader(&mut reader);
-            let _ = reader.seek(SeekFrom::Start(0));
-            if looks_dmg {
-                return map_nested_open("DMG", label, || {
-                    DmgMountSource::open_from_reader(reader, label)
-                });
-            }
-        }
-        #[cfg(feature = "wim")]
-        {
-            let looks_wim =
-                name_suggests_ext(label, &["wim"]) || looks_like_wim_reader(&mut reader);
-            let _ = reader.seek(SeekFrom::Start(0));
-            if looks_wim {
-                return map_nested_open("WIM", label, || {
-                    WimMountSource::open_from_reader(reader, label)
-                });
-            }
-        }
-        #[cfg(feature = "block")]
-        {
-            let looks_block =
-                name_suggests_ext(label, &["gpt"]) || looks_like_block_reader(&mut reader);
-            let _ = reader.seek(SeekFrom::Start(0));
-            if looks_block {
-                return map_nested_open("GPT/MBR", label, || {
-                    BlockMountSource::open_from_reader(reader, label)
-                });
-            }
-        }
-        #[cfg(feature = "qcow2")]
-        {
-            let looks_qcow2 = name_suggests_ext(label, &["qcow2", "qcow"])
-                || looks_like_qcow2_reader(&mut reader);
-            let _ = reader.seek(SeekFrom::Start(0));
-            if looks_qcow2 {
-                return map_nested_open("QCOW2", label, || {
-                    Qcow2MountSource::open_from_reader(reader, label)
-                });
-            }
-        }
-        #[cfg(feature = "vhd")]
-        {
-            let looks_vhd = name_suggests_ext(label, &["vhd", "vhdx"])
-                || looks_like_vhd_or_vhdx_reader(&mut reader);
-            let _ = reader.seek(SeekFrom::Start(0));
-            if looks_vhd {
-                return map_nested_open("VHD", label, || {
-                    VhdMountSource::open_from_reader(reader, label)
-                });
-            }
-        }
-        #[cfg(feature = "vmdk")]
-        {
-            let looks_vmdk =
-                name_suggests_ext(label, &["vmdk"]) || looks_like_vmdk_reader(&mut reader);
-            let _ = reader.seek(SeekFrom::Start(0));
-            if looks_vmdk {
-                return map_nested_open("VMDK", label, || {
-                    VmdkMountSource::open_from_reader(reader, label)
-                });
-            }
-        }
-
-        #[cfg(feature = "tensors")]
-        {
-            let looks_tensors = head.starts_with(b"GGUF")
-                || head.starts_with(b"FUGG")
-                || name_suggests_ext(label, &["safetensors", "gguf"])
-                || looks_like_safetensors_reader(&mut reader);
-            reader.seek(SeekFrom::Start(0))?;
-            if looks_tensors {
-                return map_nested_open("Tensors", label, || {
-                    TensorsMountSource::open_from_reader(reader, label, None, &opts, VERSION)
-                });
-            }
-        }
-
-        log::debug!(
-            "nested reader open: {} unsupported format (magic={:02x?}); will try temp spool",
-            label.display(),
-            &head[..n.min(16)]
-        );
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            format!(
-                "nested reader open unsupported for {} (will try temp spool)",
-                label.display()
-            ),
-        ))
-    })
+    log::debug!(
+        "nested reader open: {} unsupported format (magic={:02x?}); will try temp spool",
+        label.display(),
+        &head[..n.min(16)]
+    );
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        format!(
+            "nested reader open unsupported for {} (will try temp spool)",
+            label.display()
+        ),
+    ))
 }
 
 /// Stable nested member path for `nestedindexes` keys.
@@ -2235,6 +2242,97 @@ impl MountSource for KeepAliveMount {
     }
     fn is_immutable(&self) -> bool {
         self.inner.is_immutable()
+    }
+    fn exists(&self, path: &str) -> bool {
+        self.inner.exists(path)
+    }
+    fn is_dir(&self, path: &str) -> bool {
+        self.inner.is_dir(path)
+    }
+}
+
+/// Delegating [`MountSource`] wrapper that caps `is_immutable()` by an outer
+/// backing guarantee (e.g. a [`SeekableBody`] or arbitrary reader whose bytes
+/// may not be fd-pinned) while forwarding every [`MountSource`] method.
+struct ImmutabilityBoundedMount {
+    inner: Arc<dyn MountSource>,
+    allow_immutable: bool,
+}
+
+fn constrain_immutability(
+    inner: Arc<dyn MountSource>,
+    allow_immutable: bool,
+) -> Arc<dyn MountSource> {
+    if allow_immutable || !inner.is_immutable() {
+        inner
+    } else {
+        Arc::new(ImmutabilityBoundedMount {
+            inner,
+            allow_immutable: false,
+        })
+    }
+}
+
+impl MountSource for ImmutabilityBoundedMount {
+    fn list(&self, path: &str) -> Option<ratarmount_core::ListResult> {
+        self.inner.list(path)
+    }
+    fn list_mode(&self, path: &str) -> Option<ratarmount_core::ListModeResult> {
+        self.inner.list_mode(path)
+    }
+    fn list_dirents(&self, path: &str) -> Option<Vec<ratarmount_core::CheapDirent>> {
+        self.inner.list_dirents(path)
+    }
+    fn lookup(&self, path: &str, file_version: i32) -> Option<ratarmount_core::FileInfo> {
+        self.inner.lookup(path, file_version)
+    }
+    fn search_cheap(&self, pattern: &str) -> Option<Vec<ratarmount_core::CheapSearchHit>> {
+        self.inner.search_cheap(pattern)
+    }
+    fn open(
+        &self,
+        file_info: &ratarmount_core::FileInfo,
+        buffering: i32,
+    ) -> std::io::Result<Box<dyn ratarmount_core::ArchiveRead>> {
+        self.inner.open(file_info, buffering)
+    }
+    fn supports_backing_extents(&self) -> bool {
+        self.inner.supports_backing_extents()
+    }
+    fn backing_extent(
+        &self,
+        fi: &ratarmount_core::FileInfo,
+    ) -> Option<ratarmount_core::BackingExtent> {
+        self.inner.backing_extent(fi)
+    }
+    fn member_seek_is_cheap(&self, file_info: &ratarmount_core::FileInfo) -> bool {
+        self.inner.member_seek_is_cheap(file_info)
+    }
+    fn content_generation(&self) -> u64 {
+        self.inner.content_generation()
+    }
+    fn read(
+        &self,
+        file_info: &ratarmount_core::FileInfo,
+        size: usize,
+        offset: u64,
+    ) -> std::io::Result<Vec<u8>> {
+        self.inner.read(file_info, size, offset)
+    }
+    fn versions(&self, path: &str) -> u32 {
+        self.inner.versions(path)
+    }
+    fn statfs(&self) -> ratarmount_core::StatFs {
+        self.inner.statfs()
+    }
+    fn is_immutable(&self) -> bool {
+        self.allow_immutable && self.inner.is_immutable()
+    }
+    fn list_xattr(&self, file_info: &ratarmount_core::FileInfo) -> Vec<String> {
+        self.inner.list_xattr(file_info)
+    }
+    fn get_xattr(&self, file_info: &ratarmount_core::FileInfo, key: &str) -> Option<Vec<u8>> {
+        self.inner.get_xattr(file_info, key)
     }
     fn exists(&self, path: &str) -> bool {
         self.inner.exists(path)
@@ -4047,6 +4145,25 @@ fn try_open_formats_from_seekable_body(
 }
 
 fn try_open_formats_from_seekable_body_with_index(
+    label: &Path,
+    body: Arc<dyn SeekableBody>,
+    resolve_index: &mut dyn FnMut() -> Result<Option<PathBuf>, String>,
+    options: &OpenOptions,
+    recreate: bool,
+) -> Result<Option<Arc<dyn MountSource>>, String> {
+    // Secondary format backends opened via `open_from_reader` do not know
+    // whether `body` is fd-pinned or path-reopening/remote; cap their
+    // `is_immutable()` by `body.is_immutable()` at this choke point.
+    let body_immutable = body.is_immutable();
+    let Some(src) =
+        try_open_formats_from_seekable_body_inner(label, body, resolve_index, options, recreate)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(constrain_immutability(src, body_immutable)))
+}
+
+fn try_open_formats_from_seekable_body_inner(
     label: &Path,
     body: Arc<dyn SeekableBody>,
     resolve_index: &mut dyn FnMut() -> Result<Option<PathBuf>, String>,
@@ -9909,6 +10026,286 @@ mod tests {
         assert!(!ratarmount_formats_sqlar::looks_like_encrypted_sqlar(&path));
         assert!(other_process_sees_lock(&path));
         drop(h);
+    }
+
+    /// Regression (Keystone follow-up): secondary formats opened over a
+    /// [`SeekableBody`] (e.g. `.cpio.gz`, `.cpio.xz`, remote `.cpio.zst`) must
+    /// inherit the body's `is_immutable()` guarantee rather than hard-coding
+    /// `true`, while local plain `.cpio`, `.tar`, `.tar.zst`, and fd-pinned
+    /// `.cpio.zst` keep `true`.
+    #[cfg(feature = "cpio")]
+    #[test]
+    fn regression_factory_compressed_secondary_formats_inherit_body_immutability() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let mode = ratarmount_core::S_IFREG | 0o644;
+        let cpio_v1 = build_newc_cpio("a.txt", b"hello", mode);
+        let cpio_v2 = build_newc_cpio("a.txt", b"world", mode);
+        let opts = OpenOptions {
+            index_in_memory: true,
+            ..Default::default()
+        };
+
+        // 1. Keystone's exact repro: local `.cpio.gz` via `SharedSeekableGzip` +
+        //    `try_open_formats_from_seekable_body` AND `open_path` -> `is_immutable() == false`,
+        //    and replacing the `.cpio.gz` on disk is observed on subsequent reads.
+        let encode_gz = |data: &[u8]| {
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            enc.write_all(data).unwrap();
+            enc.finish().unwrap()
+        };
+        let gz_path = dir.path().join("x.cpio.gz");
+        std::fs::write(&gz_path, encode_gz(&cpio_v1)).unwrap();
+        let body: Arc<dyn SeekableBody> =
+            ratarmount_compress::SharedSeekableGzip::open_with_threads(&gz_path, 4096, 1).unwrap();
+        assert!(!body.is_immutable());
+        let src = try_open_formats_from_seekable_body(
+            Path::new("x.cpio.gz"),
+            Arc::clone(&body),
+            None,
+            &opts,
+            true,
+        )
+        .unwrap()
+        .expect("cpio.gz body must open as CPIO");
+        assert!(
+            !src.is_immutable(),
+            "cpio-from-gzip-body source must inherit body.is_immutable() == false"
+        );
+        assert_eq!(read_all(src.as_ref(), "/a.txt"), b"hello");
+
+        let opened_gz = open_path(&gz_path, &opts, true).unwrap();
+        assert!(
+            !opened_gz.is_immutable(),
+            "open_path on local .cpio.gz must report is_immutable() == false"
+        );
+        assert_eq!(read_all(opened_gz.as_ref(), "/a.txt"), b"hello");
+
+        // Replace `x.cpio.gz` on disk via rename: `SharedSeekableGzip::open_reader`
+        // reopens the host path and serves v2 (proving the body is not fd-pinned).
+        let gz_next = dir.path().join("x.cpio.gz.next");
+        std::fs::write(&gz_next, encode_gz(&cpio_v2)).unwrap();
+        std::fs::rename(&gz_next, &gz_path).unwrap();
+        let src_after =
+            try_open_formats_from_seekable_body(Path::new("x.cpio.gz"), body, None, &opts, true)
+                .unwrap()
+                .expect("cpio.gz body after rename");
+        assert!(!src_after.is_immutable());
+        assert_eq!(read_all(src_after.as_ref(), "/a.txt"), b"world");
+
+        // 2. Local `.cpio.xz` (`SeekableXz` reopens path) -> `is_immutable() == false`.
+        if let Ok(mut child) = std::process::Command::new("xz")
+            .args(["-1", "-c"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+        {
+            child.stdin.take().unwrap().write_all(&cpio_v1).unwrap();
+            let out = child.wait_with_output().unwrap();
+            if out.status.success() {
+                let xz_path = dir.path().join("x.cpio.xz");
+                std::fs::write(&xz_path, &out.stdout).unwrap();
+                let opened_xz = open_path(&xz_path, &opts, true).unwrap();
+                assert!(
+                    !opened_xz.is_immutable(),
+                    "open_path on local .cpio.xz must report is_immutable() == false"
+                );
+            }
+        }
+
+        // 3. Multi-frame `.cpio.zst`: local fd-pinned `ZstdBackend::File` -> `true`,
+        //    shared/remote reader `ZstdBackend::Shared` -> `false`.
+        let mut zst_bytes = Vec::new();
+        for chunk in cpio_v1.chunks(cpio_v1.len() / 2) {
+            zst_bytes.extend_from_slice(&ratarmount_compress::encode_zstd_frame(chunk, 1).unwrap());
+        }
+        let zst_path = dir.path().join("x.cpio.zst");
+        std::fs::write(&zst_path, &zst_bytes).unwrap();
+        let opened_zst = open_path(&zst_path, &opts, true).unwrap();
+        assert!(
+            opened_zst.is_immutable(),
+            "local fd-pinned multi-frame .cpio.zst must report is_immutable() == true"
+        );
+        let remote_zst_body = ratarmount_compress::open_seekable_zstd_from_reader(
+            std::io::Cursor::new(zst_bytes),
+            "https://example.invalid/x.cpio.zst",
+        )
+        .unwrap();
+        assert!(!remote_zst_body.is_immutable());
+        let remote_cpio_zst = try_open_formats_from_seekable_body(
+            Path::new("https://example.invalid/x.cpio.zst"),
+            remote_zst_body,
+            None,
+            &opts,
+            true,
+        )
+        .unwrap()
+        .expect("remote cpio.zst");
+        assert!(
+            !remote_cpio_zst.is_immutable(),
+            "remote/shared .cpio.zst must report is_immutable() == false"
+        );
+
+        // 4. Local plain `.cpio`, local plain `.tar`, and local `.tar.zst` stay `true`.
+        let cpio_path = dir.path().join("plain.cpio");
+        std::fs::write(&cpio_path, &cpio_v1).unwrap();
+        let plain_cpio = open_path(&cpio_path, &opts, true).unwrap();
+        assert!(plain_cpio.is_immutable());
+
+        let tar_path = make_tiny_plain_tar(dir.path());
+        let tar_bytes = std::fs::read(&tar_path).unwrap();
+        let plain_tar = open_path(&tar_path, &opts, true).unwrap();
+        assert!(plain_tar.is_immutable());
+
+        let mut tarzst_bytes = Vec::new();
+        for chunk in tar_bytes.chunks(tar_bytes.len() / 2) {
+            tarzst_bytes
+                .extend_from_slice(&ratarmount_compress::encode_zstd_frame(chunk, 1).unwrap());
+        }
+        let tarzst_path = dir.path().join("plain.tar.zst");
+        std::fs::write(&tarzst_path, &tarzst_bytes).unwrap();
+        let plain_tarzst = open_path(&tarzst_path, &opts, true).unwrap();
+        assert!(plain_tarzst.is_immutable());
+    }
+
+    /// Regression (Keystone follow-up): secondary formats opened through the
+    /// `open_nested_reader_fn` reader choke point (cpio, iso9660, squashfs, ar)
+    /// must report `is_immutable() == false` while preserving full `MountSource`
+    /// delegation.
+    #[test]
+    fn regression_factory_reader_choke_point_is_not_immutable() {
+        let opts = OpenOptions {
+            index_in_memory: true,
+            ..Default::default()
+        };
+        let opener = open_nested_reader_fn(opts);
+
+        #[cfg(feature = "cpio")]
+        {
+            let mode = ratarmount_core::S_IFREG | 0o644;
+            let bytes = build_newc_cpio("a.txt", b"reader-cpio", mode);
+            let src = opener(
+                Box::new(std::io::Cursor::new(bytes)),
+                Path::new("inner.cpio"),
+                NestedOpenContext::default(),
+            )
+            .expect("reader cpio");
+            assert!(!src.is_immutable(), "reader-backed cpio must be mutable");
+            assert!(src.exists("/a.txt"));
+            assert!(!src.is_dir("/a.txt"));
+            assert!(src.is_dir("/"));
+            assert_eq!(src.versions("/a.txt"), 1);
+            assert!(src.list_mode("/").is_some());
+            assert!(src.list_dirents("/").is_some());
+            assert_eq!(read_all(src.as_ref(), "/a.txt"), b"reader-cpio");
+        }
+
+        #[cfg(feature = "iso9660")]
+        {
+            // Minimal valid ISO 9660 (PVD at sector 16 + root dir + one data extent).
+            const SECTOR: usize = 2048;
+            let payload = b"reader-iso";
+            let mut img = vec![0u8; 20 * SECTOR];
+            let dir_rec = |extent: u32, size: u32, is_dir: bool, name: &[u8]| {
+                let mut len = 33 + name.len();
+                if len % 2 == 1 {
+                    len += 1;
+                }
+                let mut rec = vec![0u8; len];
+                rec[0] = len as u8;
+                rec[2..6].copy_from_slice(&extent.to_le_bytes());
+                rec[6..10].copy_from_slice(&extent.to_be_bytes());
+                rec[10..14].copy_from_slice(&size.to_le_bytes());
+                rec[14..18].copy_from_slice(&size.to_be_bytes());
+                rec[25] = if is_dir { 0x02 } else { 0 };
+                rec[28..30].copy_from_slice(&1u16.to_le_bytes());
+                rec[30..32].copy_from_slice(&1u16.to_be_bytes());
+                rec[32] = name.len() as u8;
+                rec[33..33 + name.len()].copy_from_slice(name);
+                rec
+            };
+            let pvd = 16 * SECTOR;
+            img[pvd] = 1;
+            img[pvd + 1..pvd + 6].copy_from_slice(b"CD001");
+            img[pvd + 6] = 1;
+            let root_rec = dir_rec(18, SECTOR as u32, true, &[0]);
+            img[pvd + 156..pvd + 156 + root_rec.len()].copy_from_slice(&root_rec);
+            let mut off = 18 * SECTOR;
+            for r in [
+                dir_rec(18, SECTOR as u32, true, &[0]),
+                dir_rec(18, SECTOR as u32, true, &[1]),
+                dir_rec(19, payload.len() as u32, false, b"A.TXT;1"),
+            ] {
+                img[off..off + r.len()].copy_from_slice(&r);
+                off += r.len();
+            }
+            img[19 * SECTOR..19 * SECTOR + payload.len()].copy_from_slice(payload);
+
+            let src = opener(
+                Box::new(std::io::Cursor::new(img)),
+                Path::new("remote.iso"),
+                NestedOpenContext::default(),
+            )
+            .expect("reader iso");
+            assert!(!src.is_immutable(), "reader-backed iso must be mutable");
+            assert_eq!(read_all(src.as_ref(), "/A.TXT"), payload);
+        }
+
+        #[cfg(feature = "ar")]
+        {
+            let bytes = synthetic_ar("member.txt", b"reader-ar");
+            let src = opener(
+                Box::new(std::io::Cursor::new(bytes)),
+                Path::new("inner.a"),
+                NestedOpenContext::default(),
+            )
+            .expect("reader ar");
+            assert!(!src.is_immutable(), "reader-backed ar must be mutable");
+        }
+
+        #[cfg(feature = "squashfs")]
+        {
+            let which = std::env::var_os("PATH").and_then(|p| {
+                std::env::split_paths(&p)
+                    .map(|d| d.join("mksquashfs"))
+                    .find(|p| p.is_file())
+            });
+            if let Some(mks) = which {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path().join("root");
+                std::fs::create_dir(&root).unwrap();
+                std::fs::write(root.join("f"), b"reader-sqfs").unwrap();
+                let img = dir.path().join("inner.squashfs");
+                let status = std::process::Command::new(mks)
+                    .args([
+                        root.to_str().unwrap(),
+                        img.to_str().unwrap(),
+                        "-comp",
+                        "gzip",
+                        "-noappend",
+                    ])
+                    .status()
+                    .unwrap();
+                if status.success() {
+                    let bytes = std::fs::read(&img).unwrap();
+                    let src = opener(
+                        Box::new(std::io::Cursor::new(bytes)),
+                        Path::new("inner.squashfs"),
+                        NestedOpenContext::default(),
+                    )
+                    .expect("reader squashfs");
+                    assert!(
+                        !src.is_immutable(),
+                        "reader-backed squashfs must be mutable"
+                    );
+                    assert_eq!(read_all(src.as_ref(), "/f"), b"reader-sqfs");
+                } else {
+                    eprintln!("skip: mksquashfs failed");
+                }
+            } else {
+                eprintln!("skip: mksquashfs not available");
+            }
+        }
     }
 }
 
