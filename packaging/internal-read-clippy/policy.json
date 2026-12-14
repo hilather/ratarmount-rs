@@ -485,6 +485,12 @@
       "reason": "Reviewed Linux/macOS setxattr ABI alternatives; other platforms return Unsupported for journal marking."
     },
     {
+      "file": "ratarmount/src/kernel_overlay.rs",
+      "reviewer": "PR 8 shared-RO kernel overlay review",
+      "provenance": "perf/shared-ro-kernel-overlay-and-pyc Linux userns overlayfs runner",
+      "reason": "Reviewed Linux-only unprivileged userns and kernel overlayfs mount/exec runner; non-Linux builds return an explicit unsupported error without acquiring any files or descriptors."
+    },
+    {
       "file": "ratarmount/src/main.rs",
       "reviewer": "#201 implementation review",
       "provenance": "584311c1 target alternatives reviewed during N4 migration",

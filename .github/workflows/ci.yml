@@ -118,6 +118,15 @@ jobs:
           RATARMOUNT_REQUIRE_XORRISO: "1"
         run: CARGO_BUILD_JOBS=2 flock /tmp/muse-cargo.lock cargo test --workspace --no-fail-fast
 
+      - name: kernel overlay real-kernel tests (unprivileged userns + FUSE)
+        env:
+          RATARMOUNT_REQUIRE_KERNEL_OVERLAY_TESTS: "1"
+        run: |
+          if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          CARGO_BUILD_JOBS=2 flock /tmp/muse-cargo.lock cargo test -p ratarmount --test kernel_overlay -- --nocapture
+
       - name: packaging systemd/autofs helper
         run: |
           chmod +x packaging/test-systemd-unit.sh
