@@ -97,19 +97,19 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 """
 
 stale_lock = """[[package]]
 name = "ratarmount"
-version = "0.2.1"
+version = "0.3.0"
 
 [[package]]
 name = "ratarmount-core"
-version = "0.2.1"
+version = "0.3.0"
 """
 
-fresh_lock = stale_lock.replace("0.2.1", "0.3.0")
+fresh_lock = stale_lock.replace("0.3.0", "0.4.0")
 
 try:
     assert_lock_matches(good_toml, stale_lock, "synthetic stale lock")
